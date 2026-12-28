@@ -631,7 +631,7 @@ impl Vision {
             false
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
-        let to = votes.pick(agreed.is_ok_and(|ok| ok));
+        let to = votes.pick(agreed.as_ref().is_ok_and(|ok| *ok));
         let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);

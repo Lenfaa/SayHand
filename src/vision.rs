@@ -183,6 +183,11 @@ pub struct Vision {
     pub line: Option<Line>,
 }
 
+/// What a line of an event stream carries. The space after "data:" may be left out, as Alibaba Cloud Model Studio does.
+pub fn sse_json(line: &[u8]) -> Option<Value> {
+    serde_json::from_slice(line.strip_prefix(b"data:")?).ok()
+}
+
 /// Where the pieces of an answer come from.
 enum Pieces {
     Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
@@ -197,7 +202,7 @@ impl Pieces {
             Self::Http { buf, stream } => loop {
                 while let Some(p) = buf.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=p).collect();
-                    if let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) {
+                    if let Some(v) = sse_json(&line) {
                         return Ok(Some(v));
                     }
                 }
@@ -1143,6 +1148,18 @@ mod tests {
         // what the plan refuses, from OpenAI's list
         let no = ["background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "previous_response_id", "prompt_cache_retention", "temperature", "top_p", "truncation", "user"];
         assert!(no.iter().all(|k| b.get(k).is_none()));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_without_the_space_after_data_too() {
+        for (name, from, to) in [("no-space", "data: ", "data:"), ("crlf", "\n", "\r\n")] {
+            let (out, ..) = on_plan(name, 1, move |_| (200, a_click().1.replace(from, to))).await;
+            assert_eq!(out, ["click(10, 20)", "end 0"], "{name}");
+        }
+        assert_eq!(sse_json(b"data:{\"a\":1}\r\n"), Some(json!({"a": 1})));
+        for other in [&b"\n"[..], b"event: x\n", b": data:{}\n", b"data:\n", b"data: [DONE]\n"] {
+            assert_eq!(sse_json(other), None);
+        }
     }
 
     #[tokio::test]

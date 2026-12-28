@@ -919,7 +919,11 @@ async fn pretend_deepseek(script: Vec<Vec<(&'static str, Value)>>) -> (String, m
                     let call = |name: &str, args: Value| json!({"type": "function_call", "name": name, "arguments": args.to_string()});
                     // one of three is far off, and it is the first to answer
                     let odd = looks.fetch_add(1, Ordering::Relaxed) % 3 == 0;
-                    let call = if about.contains("找不到") { call("not_here", json!({})) } else { call("point", if odd { json!({"x": 100, "y": 500}) } else { json!({"x": 500, "y": 280}) }) };
+                    let call = if about.contains("找不到") || (odd && about.contains("漏一个")) {
+                        call("not_here", json!({}))
+                    } else {
+                        call("point", if odd { json!({"x": 100, "y": 500}) } else { json!({"x": 500, "y": 280}) })
+                    };
                     let answer = json!({"output": [call], "usage": {"input_tokens": 700, "output_tokens": 12}}).to_string();
                     let status = if about.contains("出错") { "400 Bad Request" } else { "200 OK" };
                     let _ = tx.send(body);
@@ -1076,10 +1080,27 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
     assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small, and three times each");
     assert!(looks[0]["input"].to_string().contains("要点的是：保存图标") && pictures(looks[0]) == 1 && looks[0]["reasoning"]["effort"] == "none");
     let log = r.written();
-    assert!(log.contains("\"second_looks\":[") && log.contains("\"agreed\":true") && log.contains("HTTP 400"), "{log}");
+    assert!(log.contains("\"second_looks\":[") && log.contains("\"agreed\":true") && log.contains("\"agreed\":false") && log.contains("\"not_here\":3") && log.contains("HTTP 400"), "{log}");
     assert!(log.contains("\"small\":true") && log.contains("\"small\":false"));
     // told in words, it still says what was pressed
     assert!(r.log().contains(" on \"保存图标\" -> done"), "{}", r.log());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_not_here_does_not_short_circuit_the_other_second_looks() {
+    let mut r = held("not-here", None);
+    let click = |what: &str, x: i32| ("click", json!({"target": what, "small": true, "x": x, "y": 300}));
+    let (url, mut asked) = pretend_deepseek(vec![vec![click("漏一个的图标", 400)], vec![("done", json!({}))]]).await;
+    deepseek(&mut r, url);
+    r.type_in("点一下图标");
+    let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+    let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0 };
+    let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
+    assert_eq!(did, [there(x, y)], "two agreeing points still win after a fast not_here");
+    let looks = std::iter::from_fn(|| asked.try_recv().ok()).filter(|q| q["tools"][0]["name"] == "point").count();
+    assert_eq!(looks, 3);
+    let log = r.written();
+    assert!(log.contains("\"agreed\":true") && log.contains("\"not_here\":1"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

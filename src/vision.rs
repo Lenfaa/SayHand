@@ -604,9 +604,8 @@ impl Vision {
     async fn look_twice(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, target: Target, holds: Vec<Hold>, looked: Looked) -> ModelEv {
         let (t0, at) = (Instant::now(), action.point().unwrap_or_default());
         let (near, quality) = (whole.near(at), self.quality);
-        let near_by = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= AGREE && (a.1 - b.1).abs() <= AGREE;
         // what each answer says, and what went wrong
-        let (mut said, mut trouble) = (vec![], vec![]);
+        let (mut votes, mut trouble) = (SecondLook::new(at), vec![]);
         let asking = async {
             let part = near.clone();
             let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| url(&j))).await {
@@ -618,30 +617,26 @@ impl Vision {
             };
             let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, &target.what, h)).collect();
             while let Some(r) = all.next().await {
-                let to = match r {
-                    Ok(Some(p)) => whole.on_whole(&near, p),
-                    Ok(None) => at,
+                let found = match r {
+                    Ok(p) => p.map(|p| whole.on_whole(&near, p)),
                     Err(e) => {
                         trouble.push(self.auth.redact(&format!("{e:#}")));
                         continue;
                     }
                 };
-                said.push(to);
-                if near_by(to, at) {
-                    said = vec![to];
-                    return true;
-                }
-                if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
-                    said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
+                if votes.take(found) {
                     return true;
                 }
             }
             false
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
-        // if no two of them agree, the one closest to the first look
-        let to = said.iter().copied().min_by_key(|p: &(i32, i32)| (p.0 - at.0).abs() + (p.1 - at.1).abs()).unwrap_or(at);
-        looked.lock().unwrap().push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
+        let to = votes.pick(agreed.is_ok_and(|ok| ok));
+        let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
+        if votes.missed > 0 {
+            entry["not_here"] = json!(votes.missed);
+        }
+        looked.lock().unwrap().push(entry);
         ModelEv::Call { action: action.with_points(|_| to), call, target: Some(target) }
     }
 
@@ -789,6 +784,49 @@ impl Vision {
     }
 }
 
+/// Votes from the second look: `Some` is a coordinate on the whole image, `None` is `not_here` or unreadable.
+struct SecondLook {
+    at: (i32, i32),
+    said: Vec<(i32, i32)>,
+    missed: usize,
+}
+
+impl SecondLook {
+    fn new(at: (i32, i32)) -> Self {
+        Self { at, said: vec![], missed: 0 }
+    }
+
+    fn near_by(a: (i32, i32), b: (i32, i32)) -> bool {
+        (a.0 - b.0).abs() <= AGREE && (a.1 - b.1).abs() <= AGREE
+    }
+
+    /// Records one answer; true once two looks (including the first) agree on a point.
+    fn take(&mut self, found: Option<(i32, i32)>) -> bool {
+        let Some(to) = found else {
+            self.missed += 1;
+            return false;
+        };
+        if Self::near_by(to, self.at) {
+            self.said = vec![to];
+            return true;
+        }
+        if let Some(o) = self.said.iter().find(|o| Self::near_by(**o, to)) {
+            self.said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
+            return true;
+        }
+        self.said.push(to);
+        false
+    }
+
+    /// Final coordinate: the agreed point, or — unless `not_here` was at least as common as points — the one closest to the first look.
+    fn pick(&self, agreed: bool) -> (i32, i32) {
+        if !agreed && self.missed > 0 && self.missed >= self.said.len() {
+            return self.at;
+        }
+        self.said.iter().copied().min_by_key(|p| (p.0 - self.at.0).abs() + (p.1 - self.at.1).abs()).unwrap_or(self.at)
+    }
+}
+
 /// The places one answer presses. Several close together, such as the keys of a calculator, are where the model is off by one:
 /// it goes on in even steps from the last place instead of looking.
 #[derive(Default)]
@@ -868,6 +906,41 @@ mod tests {
     }
 
     const LABEL: &str = r#"{"id":"t1","x":700,"y":80,"with":"c1","size":"auto","color":"auto","plate":"auto","stay":"keep","text":"点这里"}"#;
+
+    #[test]
+    fn second_look_not_here_does_not_short_circuit_or_fake_agreement() {
+        // a fast not_here must not stop two later answers that agree on the real point
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(None));
+        assert!(!s.take(Some((409, 304))));
+        assert!(s.take(Some((411, 306))));
+        assert_eq!((s.pick(true), s.missed), ((410, 305), 1));
+
+        // all not_here: no agreement, falls back to the first look
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(None) && !s.take(None) && !s.take(None));
+        assert_eq!((s.pick(false), s.missed), ((400, 300), 3));
+
+        // two not_here plus one distant outlier: keep the first look rather than jumping to the outlier
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(Some((100, 500))) && !s.take(None) && !s.take(None));
+        assert_eq!((s.pick(false), s.missed), ((400, 300), 2));
+
+        // one not_here plus one answer near the first look: still agrees on that refined point
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(None) && s.take(Some((403, 298))));
+        assert_eq!((s.pick(true), s.missed), ((403, 298), 1));
+
+        // one not_here plus two disagreeing points: pick the one closest to the first look
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(None) && !s.take(Some((100, 500))) && !s.take(Some((420, 310))));
+        assert_eq!((s.pick(false), s.missed), ((420, 310), 1));
+
+        // two request errors plus one valid point (no not_here): keep the valid point
+        let mut s = SecondLook::new((400, 300));
+        assert!(!s.take(Some((409, 304))));
+        assert_eq!((s.pick(false), s.missed), ((409, 304), 0));
+    }
 
     #[test]
     fn how_sure_a_yes_is() {

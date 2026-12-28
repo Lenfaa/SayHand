@@ -160,7 +160,7 @@ struct Pictures {
 
 /// Every request brings its own credentials.
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(crate::proxy::client()
         // the APIs never redirect; whatever does shall not get a screenshot
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))

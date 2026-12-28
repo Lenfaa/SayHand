@@ -159,7 +159,7 @@ impl Line {
         let connect = async {
             let (mut req, auth) = (self.url.as_str().into_client_request()?, self.auth.header().await?);
             req.headers_mut().insert(AUTHORIZATION, auth.clone());
-            let c = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await.context("连接超时")?;
+            let c = tokio::time::timeout(Duration::from_secs(10), crate::proxy::connect(req)).await.context("连接超时")?;
             if let (Err(tungstenite::Error::Http(r)), Some(p)) = (&c, self.auth.plan())
                 && r.status() == 401
             {

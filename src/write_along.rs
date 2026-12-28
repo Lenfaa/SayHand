@@ -146,7 +146,7 @@ impl Worker {
     async fn connect(&self) -> Result<Socket> {
         let mut req = at(&self.to.url, "realtime?intent=transcription").replacen("http", "ws", 1).into_client_request()?;
         req.headers_mut().insert("Authorization", self.key.bearer());
-        let (mut ws, _) = tokio::time::timeout(CONNECT, tokio_tungstenite::connect_async(req)).await.context("连接超时")?.context("连接失败")?;
+        let (mut ws, _) = tokio::time::timeout(CONNECT, crate::proxy::connect(req)).await.context("连接超时")?.context("连接失败")?;
         ws.send(Message::text(self.session().to_string())).await?;
         Ok(ws)
     }

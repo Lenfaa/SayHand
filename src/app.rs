@@ -224,6 +224,7 @@ impl App {
 
     /// The settings are different from now on.
     pub fn changed(&self, now: bool) {
+        self.accounts().apply_proxy();
         let _ = self.orders.send(Order::Changed { now });
     }
 
@@ -417,6 +418,7 @@ pub fn start(guide: bool) -> Result<()> {
         tray: AtomicIsize::new(0),
         runtime: runtime.handle().clone(),
     });
+    app.accounts().apply_proxy();
     app.speak();
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));

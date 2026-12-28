@@ -167,7 +167,7 @@ fn signed_out(code: &str) -> bool {
 
 fn http() -> Result<Client> {
     // a redirect could carry a token to another place
-    Ok(Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build()?)
+    Ok(crate::proxy::client().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build()?)
 }
 
 fn bearer(token: &str) -> Result<HeaderValue> {

@@ -37,6 +37,7 @@ mod overlay;
 mod phrases;
 mod pointer_lease;
 mod prompts;
+mod proxy;
 mod replay;
 mod settings_window;
 mod sim;
@@ -586,6 +587,7 @@ async fn command(mut args: Args) -> Result<()> {
     }
     let (provider, auth) = (args.value("--provider")?, args.value("--auth")?.map(|a| auth_mode(&a)).transpose()?);
     let cfg = config::Config::load(&settings, provider.as_deref(), auth)?.beside(&home.0);
+    proxy::set(cfg.proxy.clone());
     if own.is_none() {
         for f in home.prepare_for(&cfg.provider.name, cfg.provider.api)? {
             println!("{f}");

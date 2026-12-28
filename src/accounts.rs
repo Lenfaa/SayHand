@@ -194,6 +194,12 @@ impl Accounts {
         if own && cfg.provider.auth == AuthMode::ApiKey { cfg.key(&cfg.provider.key_env).is_ok() } else { Has::of(&cfg).has(needs(&cfg.provider)) }
     }
 
+    pub fn apply_proxy(&self) {
+        if let Ok(cfg) = Config::load(&self.0.settings(), None, None) {
+            crate::proxy::set(cfg.proxy);
+        }
+    }
+
     pub fn lang(&self) -> Lang {
         self.config().lang()
     }
@@ -347,7 +353,7 @@ const BAD_KEY: (&str, &str) = ("API Key 无效", "Invalid API key");
 const NO_LINE: (&str, &str) = ("无法连接", "Can’t connect");
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()?)
+    Ok(crate::proxy::client().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()?)
 }
 
 /// Asks for the list of models, which costs nothing.

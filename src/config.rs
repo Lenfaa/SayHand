@@ -93,7 +93,7 @@ impl Lang {
     }
 }
 
-section!(App { language: Language = Language::Auto });
+section!(App { language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
@@ -304,6 +304,8 @@ section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool =
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub app: App,
+    #[serde(skip)]
+    pub proxy: crate::proxy::Mode,
     pub memory: Memory,
     pub hotkeys: Hotkeys,
     pub audio: Audio,
@@ -381,6 +383,7 @@ impl Config {
 
     /// Find the provider that is wanted, and look whether it all can work.
     fn settle(mut self, auth: Option<AuthMode>) -> Result<Self, String> {
+        self.proxy = crate::proxy::parse(&self.app.proxy)?;
         self.provider = self.named(&self.model.provider)?;
         self.provider.auth = auth.unwrap_or(self.provider.auth);
         self.check()?;
@@ -806,6 +809,17 @@ mod tests {
         let e = read("[app]\nlanguage = \"fr\"").unwrap_err();
         assert!(e.contains("line 2") && e.contains("`zh`") && e.contains("`en`"), "{e}");
         assert_eq!((read("").unwrap().memory.keep_days, read("[memory]\nkeep_days = 0").unwrap().memory.keep_days), (7, 0));
+    }
+
+    #[test]
+    fn proxy_follows_windows_by_default_and_can_be_overridden_or_disabled() {
+        assert_eq!(read("").unwrap().proxy, crate::proxy::Mode::System);
+        assert_eq!(read("[app]\nproxy = \"none\"").unwrap().proxy, crate::proxy::Mode::Direct);
+        assert_eq!(
+            read("[app]\nproxy = \"127.0.0.1:7890\"").unwrap().proxy,
+            crate::proxy::Mode::Fixed(reqwest::Url::parse("http://127.0.0.1:7890").unwrap()),
+        );
+        assert!(read("[app]\nproxy = \"socks5://127.0.0.1:1080\"").is_err());
     }
 
     #[test]

@@ -44,6 +44,7 @@ Defaults are in brackets.
 ### [app]
 
 - `language` (`"auto"`): the language of the interface and of what it writes to the user. `auto` follows Windows, `zh`, `en`.
+- `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path; loopback, the external browser and WebRTC media are excluded.
 
 ### [memory]
 

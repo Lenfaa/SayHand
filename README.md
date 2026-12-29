@@ -56,6 +56,10 @@ API key 按用量收费，和 ChatGPT 订阅分开计算，账户里要有余额
 | <img src="docs/images/ball-confirm.png" width="283" alt="清空回收站？取消，确认"> | 需要你决定。点按钮，或说“确认”“不要” |
 | <img src="docs/images/ball-done.png" width="170" alt="已完成"> | 做完了 |
 
+收到语音转写结果后，小球旁会短暂显示“听到：…”，方便核对识别内容。有流式结果时会随识别更新；较长的话只显示最近部分，约 5 秒后自动收起。
+
+![小球下方显示“听到：打开 QQ”](docs/images/ball-transcript.png)
+
 | 想做什么 | 怎么做 |
 |---|---|
 | 说话 | 按住 `F8`。可以换成右 `Ctrl`、鼠标侧键、`Ctrl+Alt` 等，也可以改为一直开着麦克风直接说 |

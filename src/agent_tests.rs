@@ -12,6 +12,76 @@ use serde_json::Value;
 mod live_decisions_agent_tests;
 use std::sync::mpsc::{Receiver, channel};
 
+/// Run in isolation: the real interface callback is process-wide. No microphone or cloud service is used.
+#[tokio::test]
+#[ignore = "installs the process-wide UI callback; run this test alone"]
+async fn speech_transcripts_reach_the_overlay() {
+    let (send, received) = channel();
+    ui::set_front(move |event| {
+        if let ui::Front::Transcript(text) = event {
+            let _ = send.send(text);
+        }
+    });
+    let take = || received.try_iter().collect::<Vec<_>>();
+    let mut r = rig("transcript-overlay");
+    r.a.deaf_until -= Duration::from_secs(60);
+    r.a.on(Ev::Listen(1, ListenEv::Heard { event: None, text: "打开".into(), end_ms: 0 }));
+    r.a.on(Ev::Listen(1, ListenEv::Heard { event: None, text: " QQ".into(), end_ms: 0 }));
+    assert_eq!(take(), ["打开", "打开 QQ"], "Live deltas accumulate into one utterance");
+    r.a.task.last_heard -= Duration::from_secs(2);
+    r.a.on_heard("再打开记事本", 0);
+    assert_eq!(take(), ["再打开记事本"], "a pause starts a new utterance");
+    r.a.deaf_until = Instant::now() + Duration::from_secs(60);
+    r.a.on_heard("刚才被取消的话", 0);
+    r.a.on(Ev::Listen(999, ListenEv::Heard { event: None, text: "旧会话".into(), end_ms: 0 }));
+    assert!(take().is_empty(), "discarded and old-session speech never appears");
+
+    r.a.deaf_until -= Duration::from_secs(120);
+    r.a.task.last_heard -= Duration::from_secs(2);
+    r.a.hearing = Hearing::Open(Arc::new(crate::transcriber::Transcriber::new(crate::transcriber::tests::to(crate::config::Api::DeepSeek, "http://127.0.0.1:9/"), Key::fake("test")).unwrap()));
+    let ended = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "打开 QQ".into(), began: ended - Duration::from_millis(500), ended, more: false });
+    assert_eq!(take(), ["打开 QQ"], "pause-based transcription uses the same display path");
+    let ended = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "再打开记事本".into(), began: ended, ended, more: false });
+    assert_eq!(take(), ["打开 QQ再打开记事本"], "adjacent recognized segments stay in one utterance");
+    r.a.on(Ev::Listen(999, ListenEv::Words { text: "旧会话".into(), began: ended, ended, more: false }));
+    assert!(take().is_empty());
+    r.a.stop_task(HOTKEY_STOP);
+    assert_eq!(take(), [""], "an explicit stop clears the caption without waiting for another face");
+
+    r.a.hearing = Hearing::Held(None);
+    r.a.task = Task::new(1, true);
+    let first = r.a.talk_begins(false, Some(oneshot::channel().0), None);
+    assert_eq!(take(), [""], "a new recording clears the previous caption");
+    let second = r.a.talk_begins(false, Some(oneshot::channel().0), None);
+    r.a.on_so_far(first, "打开扣扣".into());
+    r.a.on_so_far(second, "然后打开记事本".into());
+    assert_eq!(take(), ["打开扣扣"], "queued partials do not overwrite the first recording");
+    r.a.on_written(first, Ok("打开 QQ".into()), None);
+    assert_eq!(take(), ["打开 QQ", "然后打开记事本"], "the corrected final result replaces its partial before the next recording");
+    r.a.on_written(second, Ok("然后打开记事本。".into()), None);
+    assert_eq!(take(), ["然后打开记事本。"]);
+    r.a.on_so_far(first, "迟到的中间结果".into());
+    r.a.on_written(first, Ok("迟到的最终结果".into()), None);
+    assert!(take().is_empty());
+    let batch = r.a.talk_begins(false, None, None);
+    assert_eq!(take(), [""]);
+    r.a.on_written(batch, Ok("打开计算器".into()), None);
+    assert_eq!(take(), ["打开计算器"], "batch-only recognition also displays its final result");
+    let cancelled = r.a.talk_begins(false, None, None);
+    take();
+    r.a.talks.clear();
+    r.a.on_so_far(cancelled, "已取消的中间结果".into());
+    r.a.on_written(cancelled, Ok("已取消的最终结果".into()), None);
+    assert!(take().is_empty());
+    r.a.on_typed(crate::console_input::Typed::Line("这是键盘输入".into()));
+    assert!(take().is_empty(), "typed text is not labeled as recognized speech");
+    ui::transcript(&format!("{}\n打开\tQQ", "很长的语音内容🙂".repeat(100)));
+    let text = take().pop().unwrap();
+    assert!(text.chars().count() <= 120 && !text.contains(['\n', '\t']) && text.ends_with("打开 QQ"));
+}
+
 struct Rig {
     a: Agent,
     jobs: Receiver<Job>,

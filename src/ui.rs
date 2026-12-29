@@ -84,6 +84,8 @@ pub enum Front {
     Done,
     /// A few words for the user. They go away by themselves.
     Note(String),
+    /// The latest recognized utterance, replacing its earlier partial result; empty: clear it.
+    Transcript(String),
     /// Something is wrong that the user can do something about; None: not any more.
     Trouble(Option<Trouble>),
 }
@@ -122,6 +124,13 @@ pub fn front(f: Front) {
 
 pub fn note(text: &str) {
     front(Front::Note(text.into()));
+}
+
+/// Display only: keep a bounded tail of the recognition result, without sending or recording it again.
+pub fn transcript(text: &str) {
+    if has_front() {
+        front(Front::Transcript(tail(text, 120).split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
 }
 
 #[macro_export]

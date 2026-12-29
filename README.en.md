@@ -56,6 +56,10 @@ Most of the time there is only the ball at the top of the screen. (These picture
 | <img src="docs/images/ball-confirm.png" width="283" alt="Empty the recycle bin? Cancel, confirm"> | It needs your decision, here about emptying the recycle bin. Click a button, or say "confirm" or "no" |
 | <img src="docs/images/ball-done.png" width="170" alt="Done"> | "Done" |
 
+As speech recognition results arrive, a brief "Heard: …" line beside the ball lets you check what was recognized. Streaming results update as they arrive; longer speech shows only its latest words. The line disappears after about 5 seconds without an update.
+
+![Speech recognition feedback beside the ball: Heard: Open QQ, shown in Chinese](docs/images/ball-transcript.png)
+
 | To | Do this |
 |---|---|
 | Talk | Hold `F8`. You can choose another key, such as the right `Ctrl`, a side button of the mouse or `Ctrl+Alt`, or keep the microphone open and just talk |

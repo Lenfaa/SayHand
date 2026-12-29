@@ -1556,6 +1556,7 @@ impl Agent {
         }
         t.talked = t.talked.saturating_add((ended - began).max(ended.saturating_duration_since(t.last_heard).min(PIECE)));
         t.utterance += text;
+        ui::transcript(&t.utterance);
         t.heard += text;
         t.phrase_checked = false;
         if !t.nothing_new(text) {
@@ -3357,6 +3358,7 @@ impl Agent {
         (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
         if by_user {
+            ui::transcript("");
             // not even a look whether the texts on the screen are still needed
             (self.stopped, self.tidy.0) = (true, 0);
             self.tell("用户叫停了。用户说新的话之前，不用叫我");

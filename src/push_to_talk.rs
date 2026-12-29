@@ -281,6 +281,9 @@ impl Agent {
     }
 
     pub(super) fn talk_begins(&mut self, typed: bool, held: Option<oneshot::Sender<()>>, words: Option<Result<String, String>>) -> u64 {
+        if !typed && self.talks.is_empty() {
+            ui::transcript("");
+        }
         let id = self.next_id();
         self.talks.push_back(Talk { id, since: Instant::now(), typed, held, open: false, words, so_far: String::new(), passed: String::new(), stop: None });
         id
@@ -323,7 +326,11 @@ impl Agent {
 
     /// The user is still talking, and this much of it is written down.
     pub(super) fn on_so_far(&mut self, id: u64, words: String) {
+        let first = self.talks.front().is_some_and(|t| t.id == id);
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.words.is_none()) else { return };
+        if first && !t.typed {
+            ui::transcript(&words);
+        }
         t.stop = rest(&words, &t.passed).is_some_and(phrases::ends_in_stop).then(Instant::now);
         t.so_far = words;
         self.last_voice = Instant::now();
@@ -477,6 +484,9 @@ impl Agent {
             match t.words {
                 Some(Ok(words)) => {
                     say!("{}：{words}", if t.typed { "输入" } else { "语音" });
+                    if !t.typed {
+                        ui::transcript(&words);
+                    }
                     self.on_said(&words, t.since, &t.passed);
                 }
                 Some(Err(why)) => {
@@ -496,6 +506,9 @@ impl Agent {
             }
         }
         // the next one may have begun already
+        if let Some(t) = self.talks.front().filter(|t| !t.typed && !t.so_far.is_empty()) {
+            ui::transcript(&t.so_far);
+        }
         self.follow();
     }
 

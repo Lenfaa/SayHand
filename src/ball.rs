@@ -64,6 +64,7 @@ const SLATE: Rgb = Rgb(74, 79, 91);
 
 /// How long a few words stay, the mark that something is done, and how to begin.
 const NOTE_STAYS: Duration = Duration::from_secs(5);
+const TRANSCRIPT_STAYS: Duration = Duration::from_secs(5);
 const DONE_STAYS: Duration = Duration::from_millis(1100);
 const TROUBLE_STAYS: Duration = Duration::from_secs(12);
 const HINT_STAYS: Duration = Duration::from_millis(3600);
@@ -129,6 +130,7 @@ enum Pose {
 struct Look {
     text: String,
     note: String,
+    transcript: String,
     right: Right,
     pose: Pose,
     /// There is a button that opens the microphone.
@@ -138,7 +140,7 @@ struct Look {
 
 impl Look {
     fn ball(pose: Pose) -> Self {
-        Self { text: String::new(), note: String::new(), right: Right::Nothing, pose, mic: false, typing: None }
+        Self { text: String::new(), note: String::new(), transcript: String::new(), right: Right::Nothing, pose, mic: false, typing: None }
     }
 
     fn words(text: &str, right: Right, pose: Pose) -> Self {
@@ -147,7 +149,7 @@ impl Look {
 
     /// The ball stands alone, without anything white behind it.
     fn bare(&self) -> bool {
-        self.text.is_empty() && self.note.is_empty() && self.typing.is_none()
+        self.text.is_empty() && self.note.is_empty() && self.transcript.is_empty() && self.typing.is_none()
     }
 }
 
@@ -156,6 +158,7 @@ struct State {
     face: Face,
     engine: Engine,
     note: Option<(String, Instant)>,
+    transcript: Option<(String, Instant)>,
     done: Option<Instant>,
     hint: Option<(String, Instant)>,
     trouble: Option<(Trouble, Instant)>,
@@ -184,6 +187,12 @@ impl State {
         };
         if let Some((text, _)) = self.note.as_ref().filter(|n| look.note.is_empty() && fresh(n.1, NOTE_STAYS)) {
             look.note = text.clone();
+        }
+        if self.engine == Engine::On && f.open && f.up && !f.lost && f.question.is_none()
+            && !self.trouble.is_some_and(|(_, at)| fresh(at, TROUBLE_STAYS)) && look.note.is_empty()
+            && let Some((text, _)) = self.transcript.as_ref().filter(|(_, at)| fresh(*at, TRANSCRIPT_STAYS))
+        {
+            look.transcript = text.clone();
         }
         // whoever is listened to can see it, always
         (!self.hidden || !look.bare() || f.mic).then_some(look)
@@ -224,12 +233,15 @@ impl State {
     fn next(&self, now: Instant) -> Option<Duration> {
         let left = |since: Option<Instant>, stays: Duration| since.and_then(|s| (s + stays).checked_duration_since(now));
         let stopped = self.stopped.as_ref().map(|s| s.0);
-        [left(stopped, PRESSED_FOR), left(stopped, STOPPED_STAYS), left(self.note.as_ref().map(|n| n.1), NOTE_STAYS), left(self.done, DONE_STAYS), left(self.trouble.map(|x| x.1), TROUBLE_STAYS), left(self.hint.as_ref().map(|h| h.1), HINT_STAYS)].into_iter().flatten().min()
+        [left(stopped, PRESSED_FOR), left(stopped, STOPPED_STAYS), left(self.note.as_ref().map(|n| n.1), NOTE_STAYS), left(self.transcript.as_ref().map(|n| n.1), TRANSCRIPT_STAYS), left(self.done, DONE_STAYS), left(self.trouble.map(|x| x.1), TROUBLE_STAYS), left(self.hint.as_ref().map(|h| h.1), HINT_STAYS)].into_iter().flatten().min()
     }
 
     fn told(&mut self, f: Front) {
         match f {
             Front::Face(face) => {
+                if !face.open || !face.up || face.lost {
+                    self.transcript = None;
+                }
                 if let Some(b) = face.bar.as_ref().filter(|b| b.stop && face.named) {
                     self.last = b.text.clone();
                 } else if face.bar.as_ref().is_some_and(|b| b.stop) && self.face.bar.is_none() {
@@ -252,6 +264,7 @@ impl State {
             Front::Trouble(x) => self.trouble = x.map(|x| (x, Instant::now())),
             Front::Done => self.done = Some(Instant::now()),
             Front::Note(text) => self.note = Some((text, Instant::now())),
+            Front::Transcript(text) => self.transcript = (!text.is_empty()).then(|| (text, Instant::now())),
         }
     }
 
@@ -262,6 +275,7 @@ impl State {
         {
             self.stopped = Some((now, Look { pose: Pose::Off, ..was }));
         }
+        self.transcript = None;
     }
 
     /// Nothing is being done that the user has to see, so the ball may go.
@@ -323,6 +337,17 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     }
     let wide = |s: &str| m.text(s, FONT * k, 1e4).0 / k;
     let (mut text, mut note) = (l.text.clone(), l.note.clone());
+    if note.is_empty() && !l.transcript.is_empty() {
+        let mut heard = l.transcript.as_str();
+        let mut prefix = t("听到：", "Heard: ").to_string();
+        if wide(&format!("{prefix}{heard}")) > NOTE_WIDE {
+            prefix.push('…');
+            while !heard.is_empty() && wide(&format!("{prefix}{heard}")) > NOTE_WIDE {
+                heard = &heard[heard.chars().next().unwrap().len_utf8()..];
+            }
+        }
+        note = format!("{prefix}{heard}");
+    }
     // what the user has to agree to is never cut off
     if l.right == Right::Answer && wide(&text) > WIDE {
         note = std::mem::replace(&mut text, t("需要确认", "Please confirm").into());
@@ -992,7 +1017,7 @@ impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, transcript: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1111,6 +1136,7 @@ impl Stage {
             Cmd::Engine(e) => {
                 if e != Engine::On {
                     self.state.face = Face::default();
+                    self.state.transcript = None;
                     self.flight.stays = false;
                     self.flight.leave(self.home(now), now);
                 }
@@ -1135,6 +1161,7 @@ impl Stage {
                 self.state.hidden = yes;
                 if yes {
                     self.state.stopped = None;
+                    self.state.transcript = None;
                 }
             }
             Cmd::From(mid, side) => {
@@ -1480,7 +1507,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, transcript: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -1532,6 +1559,88 @@ mod tests {
         assert!(s.look(now + NOTE_STAYS * 2).unwrap().bare());
         s.engine = Engine::Off;
         assert_eq!(s.look(now), None);
+    }
+
+    #[test]
+    fn transcript_replaces_partial_results_and_expires() {
+        let mut s = state(Face { open: true, up: true, bar: bar("执行中", true, true), ..Default::default() });
+        s.told(Front::Transcript("打开扣扣".into()));
+        s.told(Front::Transcript("打开 QQ".into()));
+        let at = s.transcript.as_ref().unwrap().1;
+        let l = s.look(at).unwrap();
+        assert_eq!((l.text.as_str(), l.transcript.as_str(), l.right), ("执行中", "打开 QQ", Right::Stop));
+        assert_eq!(s.next(at), Some(TRANSCRIPT_STAYS), "expiry wakes an otherwise still overlay");
+        assert!(!s.look(at + TRANSCRIPT_STAYS - Duration::from_millis(1)).unwrap().transcript.is_empty());
+        assert!(s.look(at + TRANSCRIPT_STAYS).unwrap().transcript.is_empty());
+        assert_eq!(s.look(at + TRANSCRIPT_STAYS).unwrap().text, "执行中");
+        s.told(Front::Transcript(String::new()));
+        assert!(s.transcript.is_none());
+    }
+
+    #[test]
+    fn transcript_yields_to_questions_notes_trouble_and_typing() {
+        let face = Face { open: true, up: true, ..Default::default() };
+        let mut s = state(face.clone());
+        s.told(Front::Transcript("打开 QQ".into()));
+        let at = s.transcript.as_ref().unwrap().1;
+        s.told(Front::Note("麦克风已静音".into()));
+        let l = s.look(at).unwrap();
+        assert_eq!(l.note, "麦克风已静音");
+        assert!(l.transcript.is_empty());
+        s.note = None;
+        for trouble in [Trouble::Budget, Trouble::Money(crate::config::Api::DeepSeek)] {
+            s.told(Front::Trouble(Some(trouble)));
+            assert!(s.look(at).unwrap().transcript.is_empty());
+        }
+        s.trouble = None;
+        s.told(Front::Face(Face { question: Some("发送这封邮件？".into()), ..face.clone() }));
+        let l = s.look(at).unwrap();
+        assert_eq!((l.text.as_str(), l.right), ("发送这封邮件？", Right::Answer));
+        assert!(l.transcript.is_empty());
+        s.told(Front::Face(Face { bar: bar("整理照片", true, false), named: true, paused: true, ..face.clone() }));
+        let l = s.look(at).unwrap();
+        assert!(!l.note.is_empty() && l.transcript.is_empty(), "the takeover instructions stay");
+        s.typing = Some(Room { long: false, rows: 1, row: 19 });
+        assert!(s.look(at).unwrap().transcript.is_empty());
+        s.typing = None;
+        s.told(Front::Face(face));
+        s.engine = Engine::Trouble { text: "未能启动".into(), button: "重试".into(), why: "麦克风不可用".into() };
+        assert!(s.look(at).unwrap().transcript.is_empty());
+    }
+
+    #[test]
+    fn transcript_is_cleared_when_listening_ends_or_the_user_stops() {
+        let face = Face { open: true, up: true, ..Default::default() };
+        for off in [Face::default(), Face { lost: true, ..face.clone() }, Face { up: false, ..face.clone() }] {
+            let mut s = state(face.clone());
+            s.told(Front::Transcript("打开 QQ".into()));
+            s.told(Front::Face(off));
+            s.told(Front::Face(face.clone()));
+            assert!(s.transcript.is_none(), "reconnecting must not revive old speech");
+        }
+        let mut s = state(face.clone());
+        s.told(Front::Transcript("打开 QQ".into()));
+        s.told(Front::Face(Face { mic: false, hears: false, ..face }));
+        assert!(s.transcript.is_some(), "letting go of the talk key keeps the final result visible");
+        let at = Instant::now();
+        s.stop(at);
+        assert!(s.transcript.is_none());
+        assert!(s.look(at + STOPPED_STAYS).unwrap().bare());
+    }
+
+    #[test]
+    fn a_long_transcript_stays_on_one_line_and_keeps_the_latest_words() {
+        let transcript = format!("{}，最后打开 QQ", "先查找这段很长的中文和 English 还有 emoji🙂".repeat(8));
+        for k in [1.0, 1.25, 1.5, 2.0] {
+            let l = layout(&Look { transcript: transcript.clone(), ..Look::words("执行中", Right::Stop, Pose::Think) }, &Even, k);
+            assert!(l.note.starts_with("听到：…") && l.note.ends_with("最后打开 QQ"), "{}", l.note);
+            assert!(l.note_at[2] <= NOTE_WIDE + 1.0 && l.note_at[3] <= FONT * 1.6 + 0.01);
+            assert!(l.h > HIGH && l.h < HIGH * 2.0);
+            let [x, y, w, h] = l.buttons.iter().find(|b| b.0 == Press::Stop).unwrap().1;
+            assert!(x >= WORDS + l.text_w && y == 0.0 && x + w <= l.w && y + h <= l.h);
+            let question = layout(&Look { transcript: transcript.clone(), ..Look::words("发送这封很长很长很长很长很长很长很长的邮件？", Right::Answer, Pose::Rest) }, &Even, k);
+            assert!(question.note.starts_with("发送这封") && !question.note.contains("听到："));
+        }
     }
 
     #[test]
@@ -1676,7 +1785,7 @@ mod tests {
                 let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {})).unwrap();
                 s.move_to([0, 0, (460.0 * k) as i32, (110.0 * k) as i32], k);
                 let (cw, ch) = ((460.0 * k) as u32, (110.0 * k) as u32);
-                let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 8));
+                let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 10));
                 let mut row = 0;
                 let mut take = |s: &mut Stage| {
                     s.settle();
@@ -1708,6 +1817,12 @@ mod tests {
                     s.flight.at = None;
                     s.out = false;
                 }
+                s.on(Cmd::Told(Front::Face(live.clone())));
+                s.on(Cmd::Told(Front::Transcript("打开 QQ".into())));
+                take(&mut s);
+                s.on(Cmd::Told(Front::Transcript("先帮我找到昨天的会议记录，然后打开 QQ，把整理好的内容发给小王，发送前先让我确认。".into())));
+                take(&mut s);
+                s.on(Cmd::Told(Front::Transcript(String::new())));
                 s.on(Cmd::Told(Front::Face(live.clone())));
                 s.on(Cmd::Told(Front::Done));
                 take(&mut s);

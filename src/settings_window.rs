@@ -105,8 +105,10 @@ pub fn show(what: &str) {
             if what == "key-kimi-cn" { "https://platform.moonshot.cn/console/api-keys" } else { "https://platform.moonshot.ai/console/api-keys" }
         }
         "key-api" => "https://platform.openai.com/api-keys",
+        "key-qwen" => "https://platform.qianwenai.com/home/api-keys",
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
         "pay-kimi" => "https://platform.moonshot.ai/console/billing",
+        "pay-qwen" => "https://platform.qianwenai.com/home/analytics/token-plan/individual",
         "pay-api" => "https://platform.openai.com/settings/organization/billing/overview",
         "usage" => chatgpt::USAGE,
         "webview2" => "https://developer.microsoft.com/microsoft-edge/webview2/",
@@ -555,6 +557,7 @@ fn s_of(who: Who) -> &'static str {
     match who {
         Who::DeepSeek => "deepseek",
         Who::Kimi => "kimi",
+        Who::Qwen => "qwen",
         Who::Plan => "plan",
         Who::Api => "api",
     }

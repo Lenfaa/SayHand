@@ -9,7 +9,7 @@ proxy = ""                         # "": follow the Windows system proxy | "none
 keep_days = 7                      # delete what you did with it after this many days; it is looked up when you ask about it. 0: record nothing. Your preferences stay
 
 [model]
-provider = "openai"                # openai | deepseek | kimi | the name of a custom [provider.<name>]
+provider = "openai"                # openai | deepseek | kimi | qwen | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
 # Lines starting with "# " are not the same for OpenAI and for DeepSeek; without the "# " a line counts for both
 # quick = true                     # openai: false. Open apps through a text-only request, about 0.5 s faster
@@ -63,9 +63,25 @@ key_env = "MOONSHOT_API_KEY"       # the key itself is never stored here; the se
 live = ""                          # "": hold the talk key; "deepseek" or "openai": keep listening and transcribe with the selected fallback
 transcribe = "deepseek"            # speech-to-text fallback for Kimi: deepseek | openai (each needs its own key)
 
+[provider.qwen]                    # Qwen personal Token Plan over OpenAI-compatible Chat Completions. Configure this visually in Settings > Account
+model = "qwen3.8-flash"            # qwen3.8-flash | qwen3.8-max | qwen4-max | qwen4-35b-a3b | qwen3.7-plus | qwen3.6-flash | your own image-capable model ID
+effort = "medium"                  # reasoning effort sent as reasoning_effort: none (thinking off) | low | medium | high; the service maps it per model
+think = "high"                     # internal planning gate; Qwen requests still use the effort selected above
+small_height = 0                   # 0: keep the native/largest picture and attach enlarged parts where useful
+show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
+ahead = true                       # think about the first step while it is still being decided whether you have said enough
+second_look = true                 # look once more at an enlarged crop before pressing something narrow
+twice = false                      # optional duplicate request for speed; doubles usage cost
+plain_after_ms = 4000              # re-ask quickly with reasoning off after this long; 0: off
+keep_tokens = 48000                # the whole conversation and all tool calls/results are sent every time
+url = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"   # the personal Token Plan endpoint; a Token Plan key does not work at the pay-as-you-go address
+key_env = "DASHSCOPE_API_KEY"      # the key itself is never stored here; the settings window seals it with Windows DPAPI in %USERPROFILE%\.sayhand
+live = ""                          # "": hold the talk key; "qwen", "deepseek" or "openai": keep listening and transcribe with the selected service
+transcribe = "qwen"                # speech to text: qwen (its own Token Plan recognition) | deepseek | openai (the others need their own key)
+
 # Custom provider: any name, unset keys come from `api`. Its prompts are created in prompts/<name>/.
 # [provider.cheap]
-# api = "openai"                   # protocol: openai | deepseek | kimi
+# api = "openai"                   # protocol: openai | deepseek | kimi | qwen
 # model = "gpt-6-luna"
 # price = { input = 0.1, cached = 0.01, written = 0.125, output = 0.5 }   # USD per 1M tokens, for unknown models
 
@@ -93,6 +109,10 @@ keywords = []                      # names to spell correctly, e.g. ["DaVinci Re
 
 [transcribe.deepseek]
 usd_per_hour = 0.058               # for cost tracking only
+
+# [transcribe.qwen]                # Qwen's own recognition: qwen-audio-3.0-asr-flash at the native Token Plan endpoint, same key;
+# usd_per_hour = 0                 # the plan counts Credits and publishes no per-hour price; set your own estimate here if you like
+# languages = ["zh", "en"]         # language hints, at most 4; []: detect
 
 [mouse]
 size = 20                          # pointer overlay size in px at 100% scaling

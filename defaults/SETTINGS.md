@@ -54,7 +54,7 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 
 ### [model]
 
-- `provider` (`"openai"`): which model works. `openai`, `deepseek`, `kimi`, or the name of a custom `[provider.<name>]`.
+- `provider` (`"openai"`): which model works. `openai`, `deepseek`, `kimi`, `qwen`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
 - `quick` (GPT false, DeepSeek true): open apps with a separate request without a screenshot, about 0.5 s faster.
 - `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
@@ -64,15 +64,15 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 ### [provider.openai] and [provider.deepseek]
 
 - `auth` (`"api_key"`): GPT only. `chatgpt` uses a ChatGPT plan; the user signs in in the settings window first.
-- `model` (`"gpt-6.1-terra"`, `"deepseek-flash"`, `"kimi-k3.2-flash"`): the model. It must be able to see images. Kimi also offers `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` and a custom model ID in the settings window.
-- `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Kimi: `low`, `medium`, `high`, sent as the top-level `reasoning_effort` field. Higher is slower.
+- `model` (`"gpt-6.1-terra"`, `"deepseek-flash"`, `"kimi-k3.2-flash"`, `"qwen3.8-flash"`): the model. It must be able to see images. Kimi also offers `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` and a custom model ID in the settings window. Qwen offers `qwen3.8-max`, `qwen4-max`, `qwen3.7-plus`, `qwen3.6-flash`, `qwen4-35b-a3b` and a custom model ID.
+- `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Kimi: `low`, `medium`, `high`, sent as the top-level `reasoning_effort` field. Qwen: `none`, `low`, `medium`, `high`, also sent as `reasoning_effort`; `none` turns thinking off. Higher is slower.
 - `think` (`"medium"`, `"high"`): how long it thinks before the first step when that needs a plan. `none` turns it off.
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode.
 - `small_height` (600, 0): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes.
-- `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek and Kimi are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
+- `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek, Kimi and Qwen are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
-- `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek, or for Kimi when the selected fallback is DeepSeek, nothing is sent while nobody speaks. Kimi can likewise use `"openai"` for its OpenAI transcription fallback.
-- `transcribe` (`"openai"`, `"deepseek"`): who writes down what is said. Not used with `live = "gpt-live-1.2"`. For Kimi this is the fallback chosen in Settings > Account and defaults to `deepseek`.
+- `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek, or for Kimi/Qwen when the selected fallback is DeepSeek, nothing is sent while nobody speaks. Kimi and Qwen can likewise use `"openai"` for their OpenAI transcription fallback; Qwen with its own recognition uses `"qwen"`.
+- `transcribe` (`"openai"`, `"deepseek"`, `"qwen"`): who writes down what is said. Not used with `live = "gpt-live-1.2"`. For Kimi this is the fallback chosen in Settings > Account and defaults to `deepseek`; Qwen defaults to `qwen` (its own recognition) and can fall back to `deepseek` or `openai`.
 
 Kimi (Moonshot AI):
 
@@ -80,6 +80,15 @@ Kimi (Moonshot AI):
 - `key_env` defaults to `MOONSHOT_API_KEY`. The settings window never writes the key to `settings.toml`: it seals it with Windows DPAPI in `%USERPROFILE%\.sayhand\MOONSHOT_API_KEY.dat`. Environment variables and `.env` remain supported as fallbacks.
 - Kimi uses OpenAI-compatible Chat Completions at `<url>/chat/completions`. Images are sent as base64 data URIs, all `tools`, `tool_calls` and tool results are retained in the full conversation, and sampling fields such as `temperature`, `top_p`, `presence_penalty` and `frequency_penalty` are omitted.
 - `transcribe` accepts `deepseek` or `openai`; each needs its own API key. Kimi itself is not a transcription service.
+
+Qwen (personal Token Plan):
+
+- `url` defaults to `https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1`, the Token Plan endpoint from the Qwen console. It is not the pay-as-you-go address; a Token Plan key (`sk-sp-…`) only works there.
+- `key_env` defaults to `DASHSCOPE_API_KEY`. The settings window never writes the key to `settings.toml`: it seals it with Windows DPAPI in `%USERPROFILE%\.sayhand\DASHSCOPE_API_KEY.dat`. Environment variables and `.env` remain supported as fallbacks.
+- Qwen uses OpenAI-compatible Chat Completions at `<url>/chat/completions`, through the same adapter as Kimi. Images are sent as base64 `image/jpeg` data URIs; `tools`, `tool_calls`, tool results and later messages are retained in full, and `reasoning_content` is returned with assistant tool-call history as the API requires. `tool_choice = "required"` is sent as `"auto"`, the output limit is `max_completion_tokens`, and fixed or unsupported sampling fields are omitted.
+- The plan is metered in Credits with no public per-token price and no balance query API, so no balance is shown; check the quota in the Qwen console. The cost ledger uses a conservative estimate; `price` overrides it.
+- `transcribe` defaults to `qwen`: Qwen's own non-realtime recognition model `qwen-audio-3.0-asr-flash` at the native endpoint `https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation` (outside the compatible mode), with the same Token Plan key. The recording goes as a base64 data URI inside JSON; a piece is at most 5 minutes (the program's pieces are far shorter). There is no write-along streaming; it writes at every pause. `deepseek` or `openai` remain available as fallbacks, each needing its own API key.
+- Screenshots and transcribed speech are sent to the Qwen endpoint configured here; review the provider's data policy before use.
 
 DeepSeek only:
 
@@ -94,7 +103,7 @@ DeepSeek only:
 
 ### A model of your own
 
-Choose any name and write `[provider.<name>]` with `api = "openai"`, `"deepseek"` or `"kimi"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
+Choose any name and write `[provider.<name>]` with `api = "openai"`, `"deepseek"`, `"kimi"` or `"qwen"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
 
 ### [live]
 
@@ -112,7 +121,7 @@ When it starts to act. "Just talk" means: only when `live` is not empty.
 - `task_talk_s` (120): after so many seconds of talk that has nothing to do with the task, `gate` decides again. 0: never.
 - `task_quiet_s` (600): after so many seconds of silence a task with a name is over. 0: never.
 
-### [transcribe.openai] and [transcribe.deepseek]
+### [transcribe.openai], [transcribe.deepseek] and [transcribe.qwen]
 
 - `streaming_model` (`"gpt-live-transcribe"`): writes while the user speaks. `""`: write at every pause instead.
 - `streaming_delay` (`"low"`): `minimal`, `low`, `medium`, `high`, `xhigh`. Less is quicker and mishears more.
@@ -167,10 +176,10 @@ These go by the estimated cost, not by the bill.
 
 - `dir` (`"logs"`): where the logs are, relative to `settings.toml`.
 - `text` (false): write what was said and typed into the log.
-- `thoughts` (false): write what DeepSeek or Kimi thinks into the log. That includes what is on the screen.
+- `thoughts` (false): write what DeepSeek, Kimi or Qwen thinks into the log. That includes what is on the screen.
 - `keep_days` (14): how many days logs are kept. 0: for ever.
 - `max_total_mb` (200): delete the oldest logs beyond so many MB. 0: no limit.
 
 ## Prompts
 
-`prompts\openai\`, `prompts\deepseek\`, `prompts\kimi\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the preferences are enough, so there is rarely a reason to edit the prompts.
+`prompts\openai\`, `prompts\deepseek\`, `prompts\kimi\`, `prompts\qwen\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the preferences are enough, so there is rarely a reason to edit the prompts.

@@ -118,14 +118,36 @@ fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
         }
         // nothing can be chosen there
         Api::DeepSeek => (at(&to.url, "v1/tools/asr"), vec![]),
-        // Kimi is no speech service; config::Config::transcriber rejects it before a request can be built.
+        // Qwen is asked by `qwen_ask` instead; Kimi is no speech service, and config::Config::transcriber rejects it before a request can be built.
+        Api::Qwen => unreachable!("Qwen is asked through qwen_ask"),
         Api::Kimi => unreachable!("Kimi cannot transcribe speech"),
     }
 }
 
+/// Qwen's Token Plan recognition is the native multimodal endpoint: the recording goes as a base64 data URI inside JSON, not as a form. The pieces
+/// `pieces` cuts are far shorter than the five minutes it takes at most.
+fn qwen_ask(to: &Transcribe, sound: &[i16]) -> (String, Vec<u8>) {
+    use base64::Engine;
+    let data = format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(wav(sound)));
+    let mut parameters = json!({"format": "wav", "sample_rate": RATE});
+    if !to.languages.is_empty() {
+        parameters["language_hints"] = json!(to.languages.iter().take(4).collect::<Vec<_>>());
+    }
+    let body = json!({
+        "model": to.model,
+        "input": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data}}]}]},
+        "parameters": parameters,
+    });
+    (to.url.clone(), body.to_string().into_bytes())
+}
+
 /// The words in the answer.
-fn text(answer: &Value) -> Option<String> {
-    Some(answer["text"].as_str()?.trim().into())
+fn text(answer: &Value, api: Api) -> Option<String> {
+    let t = match api {
+        Api::Qwen => answer["output"]["text"].as_str()?,
+        _ => answer["text"].as_str()?,
+    };
+    Some(t.trim().into())
 }
 
 /// After so many failures in a row, and no success, nobody writes along any more: whatever stands between us and OpenAI does not let it through.
@@ -202,10 +224,16 @@ impl Transcriber {
     }
 
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
-        let (url, fields) = request(&self.to);
-        let body = bytes::Bytes::from(form(&fields, &wav(sound)));
+        let (url, body, kind) = if self.to.api == Api::Qwen {
+            let (url, body) = qwen_ask(&self.to, sound);
+            (url, bytes::Bytes::from(body), "application/json")
+        } else {
+            let (url, fields) = request(&self.to);
+            (url, bytes::Bytes::from(form(&fields, &wav(sound))), "multipart/form-data")
+        };
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
-            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}")).body(body.clone()).send();
+            let ctype = if kind == "application/json" { kind.to_string() } else { format!("multipart/form-data; boundary={BOUNDARY}") };
+            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", ctype).body(body.clone()).send();
             let r = tokio::time::timeout(PATIENCE, r).await.context("请求超时")??;
             Ok((r.status(), tokio::time::timeout(PATIENCE, r.text()).await.context("回答中断")??))
         };
@@ -221,7 +249,7 @@ impl Transcriber {
         }
         let seconds = sound.len() as f64 / RATE as f64;
         ledger.charge("transcribe", seconds / 3600.0 * self.to.usd_per_hour, json!({"model": self.name(), "seconds": seconds}));
-        serde_json::from_str(&answer).ok().as_ref().and_then(text).context("响应中没有文字")
+        serde_json::from_str(&answer).ok().as_ref().and_then(|a| text(a, self.to.api)).context("响应中没有文字")
     }
 }
 
@@ -400,6 +428,89 @@ pub mod tests {
         assert_eq!(t, first.iter().map(|n| format!("第{n}段。")).collect::<String>());
         assert_eq!(first.len(), 3);
         assert!((d.ledger.spent().0 - sound.len() as f64 / S as f64 / 1000.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn qwen_sends_the_recording_as_a_data_uri_and_reads_output_text() {
+        use base64::Engine;
+        let d = desk("qwen");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asr", server.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+        tokio::spawn(async move {
+            let (mut s, _) = server.accept().await.unwrap();
+            let mut b = vec![];
+            let head = loop {
+                if s.read_buf(&mut b).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break String::from_utf8_lossy(&b[..p]).to_lowercase();
+                }
+            };
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |v| v.trim().parse().unwrap());
+            while b.len() < head.len() + 4 + len {
+                if s.read_buf(&mut b).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            let body: Value = serde_json::from_slice(&b[head.len() + 4..]).unwrap();
+            let _ = tx.send((head, body));
+            let answer = r#"{"output":{"text":" 打开记事本。 "},"usage":{"duration":1}}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer).as_bytes()).await;
+        });
+        let mut t = to(Api::Qwen, &url);
+        t.model = "qwen-audio-3.0-asr-flash".into();
+        t.usd_per_hour = 0.0;
+        let s = Transcriber::new(t, Key::fake("sk-sp-fake-test-key")).unwrap();
+        let sound = speech(1.0);
+        assert_eq!(s.write_down(&sound, &d.ledger, &d.log).await.unwrap(), "打开记事本。");
+        let (head, body) = rx.recv().await.unwrap();
+        assert!(head.starts_with("post /asr ") && head.contains("authorization: bearer sk-sp-fake-test-key") && head.contains("content-type: application/json"), "{head}");
+        assert_eq!(body["model"], json!("qwen-audio-3.0-asr-flash"));
+        assert_eq!(body["parameters"]["format"], json!("wav"));
+        assert_eq!(body["parameters"]["sample_rate"], json!(RATE));
+        assert_eq!(body["parameters"]["language_hints"], json!(["zh", "en"]));
+        let data = body["input"]["messages"][0]["content"][0]["input_audio"]["data"].as_str().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:audio/wav;base64,").unwrap()).unwrap();
+        assert_eq!(&raw[..4], b"RIFF");
+        let samples: Vec<i16> = raw[44..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+        assert_eq!(samples, sound, "the whole recording, sample for sample");
+        assert_eq!(d.ledger.spent().0, 0.0, "the Token Plan has no published per-hour price; nothing is made up");
+
+        // a refusal is told without the key, and only asked once
+        let d = desk("qwen-bad");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asr", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut b = vec![];
+                    let head = loop {
+                        if s.read_buf(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let head_text = String::from_utf8_lossy(&b[..head]).to_lowercase();
+                    let len: usize = head_text.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |v| v.trim().parse().unwrap());
+                    while b.len() < head + 4 + len {
+                        if s.read_buf(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let answer = "bad key sk-sp-fake-test-key";
+                    let _ = s.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer).as_bytes()).await;
+                });
+            }
+        });
+        let mut t = to(Api::Qwen, &url);
+        t.usd_per_hour = 0.0;
+        let s = Transcriber::new(t, Key::fake("sk-sp-fake-test-key")).unwrap();
+        let e = format!("{:#}", s.write_down(&speech(0.5), &d.ledger, &d.log).await.unwrap_err());
+        assert!(e.contains("401") && e.contains("[key]") && !e.contains("sk-sp-fake-test-key"), "{e}");
     }
 
     #[tokio::test]

@@ -161,6 +161,22 @@ mod tests {
     }
 
     #[test]
+    fn qwen_token_plan_key_is_dpapi_sealed_to_the_dashscope_dat_file_and_read_back() {
+        let root = std::env::temp_dir().join(format!("sayhand-qwen-dpapi-{}", std::process::id()));
+        let safe = Safe(root.join(".sayhand"));
+        let fake = "sk-sp-fake-test-key-not-a-real-token";
+        safe.put("DASHSCOPE_API_KEY", fake).unwrap();
+        let at = safe.0.join("DASHSCOPE_API_KEY.dat");
+        assert!(at.is_file(), "{}", at.display());
+        let sealed = std::fs::read(&at).unwrap();
+        assert!(!sealed.windows(fake.len()).any(|w| w == fake.as_bytes()), "the key must not be plaintext");
+        assert_eq!(safe.get("DASHSCOPE_API_KEY").as_deref(), Some(fake));
+        safe.put("DASHSCOPE_API_KEY", "").unwrap();
+        assert_eq!(safe.get("DASHSCOPE_API_KEY").as_deref(), Some(""), "cut, which is more than never entered");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn redacts() {
         let k = Key::fake("secret-value");
         assert_eq!(k.redact("a secret-value b sk-proj-Ab_1*** c"), "a [key] b [key] c");

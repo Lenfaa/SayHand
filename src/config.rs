@@ -109,6 +109,7 @@ pub const OPENAI: &str = "openai";
 pub const GPT_LIVE: &str = "gpt-live-1.2";
 pub const DEEPSEEK: &str = "deepseek";
 pub const KIMI: &str = "kimi";
+pub const QWEN: &str = "qwen";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -118,16 +119,18 @@ pub enum Api {
     DeepSeek,
     /// Kimi speaks OpenAI-compatible Chat Completions and, like DeepSeek, is sent the whole conversation each time.
     Kimi,
+    /// Qwen (the personal Token Plan) speaks the same Chat Completions, through `chat.rs` with its own dialect.
+    Qwen,
 }
 
 impl Api {
     pub fn named(name: &str) -> Option<Self> {
-        [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek), (KIMI, Self::Kimi)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
+        [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek), (KIMI, Self::Kimi), (QWEN, Self::Qwen)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
     }
 
-    /// The services that can turn a recording into text. Kimi is only used to look at the screen and act.
+    /// The services that can turn a recording into text. Kimi is only used to look at the screen and act; Qwen does it through its native endpoint.
     pub fn speech(name: &str) -> Option<Self> {
-        [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
+        [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek), (QWEN, Self::Qwen)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
     }
 
     pub fn name(self) -> &'static str {
@@ -135,6 +138,7 @@ impl Api {
             Self::OpenAi => OPENAI,
             Self::DeepSeek => DEEPSEEK,
             Self::Kimi => KIMI,
+            Self::Qwen => QWEN,
         }
     }
 }
@@ -153,6 +157,10 @@ pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub const KIMI_URL: &str = "https://api.moonshot.ai/v1";
 pub const KIMI_URL_CN: &str = "https://api.moonshot.cn/v1";
+/// The personal Token Plan endpoint. It is not the pay-as-you-go address; its key only works here.
+pub const QWEN_URL: &str = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1";
+/// Qwen's speech recognition is not in the compatible mode: it is the native multimodal endpoint, with the same key.
+pub const QWEN_ASR_URL: &str = "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation";
 
 lines!(ProviderLines {
     api: String,
@@ -239,6 +247,10 @@ impl Provider {
             Api::Kimi => Self {
                 name: s(KIMI), api, auth: AuthMode::ApiKey, model: s("kimi-k3.2-flash"), effort: s("medium"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: false, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(KIMI_URL), key_env: s("MOONSHOT_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
+            },
+            Api::Qwen => Self {
+                name: s(QWEN), api, auth: AuthMode::ApiKey, model: s("qwen3.8-flash"), effort: s("medium"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: false, plain_after_ms: 4000, keep_tokens: 48_000,
+                url: s(QWEN_URL), key_env: s("DASHSCOPE_API_KEY"), live: String::new(), transcribe: s(QWEN), price: Price::default(), loose: Arc::default(),
             },
         }
     }
@@ -415,12 +427,12 @@ impl Config {
         let Some(api) = found.and_then(|(_, l)| l.api.as_deref()).map_or_else(|| Api::named(name), Api::named) else {
             return Err(match found {
                 None => {
-                    let mut all: Vec<_> = [OPENAI, DEEPSEEK, KIMI].map(String::from).into_iter().chain(self.providers.keys().cloned()).collect();
+                    let mut all: Vec<_> = [OPENAI, DEEPSEEK, KIMI, QWEN].map(String::from).into_iter().chain(self.providers.keys().cloned()).collect();
                     all.sort();
                     all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                     format!("[model] provider = \"{name}\" 未定义，可用：{}", all.join("、"))
                 }
-                Some((n, _)) => format!("[provider.{n}] api 应为 {OPENAI}、{DEEPSEEK} 或 {KIMI}"),
+                Some((n, _)) => format!("[provider.{n}] api 应为 {OPENAI}、{DEEPSEEK}、{KIMI} 或 {QWEN}"),
             });
         };
         let (base, l) = (Provider::of(api), found.map(|f| f.1.clone()).unwrap_or_default());
@@ -439,10 +451,10 @@ impl Config {
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
-            second_look: l.second_look.unwrap_or(base.second_look) && matches!(api, Api::DeepSeek | Api::Kimi),
-            ahead: l.ahead.unwrap_or(base.ahead) && matches!(api, Api::DeepSeek | Api::Kimi),
+            second_look: l.second_look.unwrap_or(base.second_look) && matches!(api, Api::DeepSeek | Api::Kimi | Api::Qwen),
+            ahead: l.ahead.unwrap_or(base.ahead) && matches!(api, Api::DeepSeek | Api::Kimi | Api::Qwen),
             twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
-            plain_after_ms: if matches!(api, Api::DeepSeek | Api::Kimi) { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
+            plain_after_ms: if matches!(api, Api::DeepSeek | Api::Kimi | Api::Qwen) { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -456,7 +468,7 @@ impl Config {
     /// The microphone is always open, and what is said is written down by the transcription service at every pause.
     pub fn hears_all(&self) -> bool {
         self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
-            || (self.provider.api == Api::Kimi && [DEEPSEEK, OPENAI].iter().any(|n| self.provider.live.eq_ignore_ascii_case(n)))
+            || (matches!(self.provider.api, Api::Kimi | Api::Qwen) && [DEEPSEEK, OPENAI].iter().any(|n| self.provider.live.eq_ignore_ascii_case(n)))
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed.
@@ -485,14 +497,21 @@ impl Config {
     /// are written down.
     pub fn transcriber(&self) -> Result<Transcribe, String> {
         let name = self.provider.transcribe.trim();
-        let api = Api::speech(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
+        let api = Api::speech(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}、{QWEN}", self.provider.name))?;
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
         let home = if self.provider.api == api { self.provider.clone() } else { self.named(api.name())? };
-        let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
+        let (model, usd, streaming) = match api {
+            Api::OpenAi => ("gpt-transcribe", 0.27, "gpt-live-transcribe"),
+            // The Token Plan counts Credits and publishes no per-hour price: nothing is made up, and `usd_per_hour` can still be written down.
+            Api::Qwen => ("qwen-audio-3.0-asr-flash", 0.0, ""),
+            _ => ("asr", 0.058, ""),
+        };
+        // Qwen's recognition lives at the native endpoint, not beside the chat address; the key is the same one.
+        let url = l.url.unwrap_or(if api == Api::Qwen && home.url.trim_end_matches('/') == QWEN_URL { QWEN_ASR_URL.into() } else { home.url });
         Ok(Transcribe {
             api,
             model: l.model.unwrap_or(model.into()),
-            url: l.url.unwrap_or(home.url),
+            url,
             key_env: l.key_env.unwrap_or(home.key_env),
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
@@ -508,11 +527,11 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
         let section = format!("[provider.{}]", b.name);
-        if self.hears_all() && !matches!(b.api, Api::DeepSeek | Api::Kimi) {
-            return Err(format!("{section} live = \"{DEEPSEEK}\" 只用于 DeepSeek 或 Kimi；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
+        if self.hears_all() && !matches!(b.api, Api::DeepSeek | Api::Kimi | Api::Qwen) {
+            return Err(format!("{section} live = \"{DEEPSEEK}\" 只用于 DeepSeek、Kimi 或 Qwen；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
         }
         if let Some(n) = self.transcribe.keys().find(|n| Api::speech(n).is_none()) {
-            return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
+            return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}、{QWEN}"));
         }
         for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -541,6 +560,17 @@ impl Config {
             }
             if !matches!(b.transcribe.as_str(), OPENAI | DEEPSEEK) {
                 return Err(format!("{section} transcribe 只支持 {DEEPSEEK} 或 {OPENAI}，当前为 \"{}\"", b.transcribe));
+            }
+        }
+        if b.api == Api::Qwen {
+            // The Token Plan takes none (thinking off) as well; the service maps the strengths per model.
+            for (name, value) in [("effort", b.effort.as_str()), ("think", b.think.as_str())] {
+                if !matches!(value, "none" | "low" | "medium" | "high") {
+                    return Err(format!("{section} {name} 只支持 none、low、medium 或 high，当前为 \"{value}\""));
+                }
+            }
+            if !matches!(b.transcribe.as_str(), OPENAI | DEEPSEEK | QWEN) {
+                return Err(format!("{section} transcribe 只支持 {QWEN}、{DEEPSEEK} 或 {OPENAI}，当前为 \"{}\"", b.transcribe));
             }
         }
         if b.api == Api::OpenAi && (b.halves || b.show_press) {
@@ -662,7 +692,7 @@ pub fn renew(own: &str, old: &str, new: &str) -> String {
 pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String> {
     let (theirs, before) = (entries(own), entries(old));
     let mut text = new;
-    for provider in [OPENAI, DEEPSEEK, KIMI] {
+    for provider in [OPENAI, DEEPSEEK, KIMI, QWEN] {
         let live = |all: &[Entry]| all.iter().find(|e| e.on && e.path == ["provider", provider, "live"]).map(|e| e.value.clone());
         let Some(was) = live(&theirs).or_else(|| live(&before)) else { continue };
         if live(&entries(&text)).as_ref() != Some(&was) {
@@ -897,12 +927,53 @@ mod tests {
     }
 
     #[test]
+    fn qwen_defaults_custom_models_base_url_and_transcription_fallback() {
+        let c = read("[model]\nprovider = \"qwen\"").unwrap();
+        let q = &c.provider;
+        assert_eq!((q.api, q.name.as_str(), q.model.as_str()), (Api::Qwen, "qwen", "qwen3.8-flash"));
+        assert_eq!((q.url.as_str(), q.key_env.as_str(), q.transcribe.as_str()), (QWEN_URL, "DASHSCOPE_API_KEY", QWEN));
+        assert_eq!((q.effort.as_str(), q.think.as_str(), q.strict()), ("medium", "high", None));
+        assert!(q.show_press && q.second_look && q.ahead && !q.twice && q.plain_after_ms == 4000);
+        let speech = c.transcriber().unwrap();
+        assert_eq!((speech.api, speech.url.as_str(), speech.key_env.as_str()), (Api::Qwen, QWEN_ASR_URL, "DASHSCOPE_API_KEY"));
+        assert_eq!((speech.model.as_str(), speech.streaming_model.as_str(), speech.usd_per_hour), ("qwen-audio-3.0-asr-flash", "", 0.0));
+
+        // Qwen transcribes by itself; the fallbacks are still there, and a custom chat address keeps its own speech address
+        let c = read("[model]\nprovider = \"qwen\"\n[provider.qwen]\ntranscribe = \"deepseek\"").unwrap();
+        assert_eq!(c.transcriber().unwrap().api, Api::DeepSeek);
+        let c = read("[model]\nprovider = \"qwen\"\n[provider.qwen]\nurl = \"https://proxy.example/v1\"").unwrap();
+        assert_eq!(c.transcriber().unwrap().url, "https://proxy.example/v1");
+        let c = read("[model]\nprovider = \"qwen\"\n[transcribe.qwen]\nurl = \"http://127.0.0.1:9/v1\"").unwrap();
+        assert_eq!(c.transcriber().unwrap().url, "http://127.0.0.1:9/v1");
+
+        let c = read("[model]\nprovider = \"qwen\"\n[provider.qwen]\nmodel = \"qwen3.8-max\"\nurl = \"https://proxy.example/v1\"\neffort = \"high\"\nthink = \"none\"\ntranscribe = \"openai\"\nlive = \"deepseek\"").unwrap();
+        let (q, speech) = (&c.provider, c.transcriber().unwrap());
+        assert_eq!((q.model.as_str(), q.url.as_str(), q.effort.as_str()), ("qwen3.8-max", "https://proxy.example/v1", "high"));
+        assert!(c.hears_all() && c.duplex().is_none());
+        assert_eq!((speech.api, speech.url.as_str(), speech.key_env.as_str()), (Api::OpenAi, OPENAI_URL, "OPENAI_API_KEY"));
+
+        let custom = read("[model]\nprovider = \"my-qwen\"\n[provider.\"my-qwen\"]\napi = \"qwen\"\nmodel = \"qwen4-max\"\nprice = { input = 1.0, output = 2.0 }").unwrap();
+        assert_eq!((custom.provider.name.as_str(), custom.provider.api, custom.provider.model.as_str()), ("my-qwen", Api::Qwen, "qwen4-max"));
+        assert_eq!((custom.provider.url.as_str(), custom.provider.key_env.as_str()), (QWEN_URL, "DASHSCOPE_API_KEY"));
+
+        for bad in [
+            "[model]\nprovider = \"qwen\"\n[provider.qwen]\neffort = \"minimal\"",
+            "[model]\nprovider = \"qwen\"\n[provider.qwen]\nthink = \"max\"",
+            "[model]\nprovider = \"qwen\"\n[provider.qwen]\ntranscribe = \"kimi\"",
+            "[model]\nprovider = \"qwen\"\n[provider.qwen]\ntier = \"fast\"",
+            "[model]\nprovider = \"qwen\"\n[provider.qwen]\nkey_env = \"sk-sp-not-a-variable\"",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_custom_provider() {
         let luna = "[model]\nprovider = \"cheap\"\n[provider.\"cheap\"]\napi = \"openai\"\nmodel = \"gpt-6-luna\"\n";
         let c = read(luna).unwrap();
         assert_eq!((c.provider.name.as_str(), c.provider.api, c.provider.model.as_str(), c.provider.small_height), ("cheap", Api::OpenAi, "gpt-6-luna", 600));
         assert!(read(&luna.replace("api = \"openai\"\n", "")).unwrap_err().contains("api 应为"));
-        assert!(read("[model]\nprovider = \"Claude\"").unwrap_err().contains("deepseek、kimi、openai"));
+        assert!(read("[model]\nprovider = \"Claude\"").unwrap_err().contains("deepseek、kimi、openai、qwen"));
         assert!(read(&luna.replace("cheap", "a/b")).unwrap_err().contains("prompts/"));
     }
 

@@ -183,9 +183,12 @@ pub struct Vision {
     pub line: Option<Line>,
 }
 
+/// Upper bound on the SSE line buffer to prevent unbounded memory growth on malformed streams.
+const MAX_SSE_BUF: usize = 16 << 20;
+
 /// Where the pieces of an answer come from.
 enum Pieces {
-    Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
+    Http { buf: Vec<u8>, pos: usize, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
     Line(Answer),
 }
 
@@ -194,15 +197,31 @@ impl Pieces {
     async fn next(&mut self) -> Result<Option<Value>> {
         match self {
             Self::Line(a) => Ok(Some(a.events.recv().await.context("连接已断开")?)),
-            Self::Http { buf, stream } => loop {
-                while let Some(p) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=p).collect();
+            Self::Http { buf, pos, stream } => loop {
+                while let Some(rel) = buf[*pos..].iter().position(|&b| b == b'\n') {
+                    let end = *pos + rel;
+                    let line = &buf[*pos..=end];
+                    *pos = end + 1;
                     if let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) {
+                        if *pos > 4096 || *pos == buf.len() {
+                            buf.drain(..*pos);
+                            *pos = 0;
+                        }
                         return Ok(Some(v));
                     }
                 }
+                if *pos > 0 && (*pos > 4096 || buf.len() > MAX_SSE_BUF / 2) {
+                    buf.drain(..*pos);
+                    *pos = 0;
+                }
                 match stream.next().await {
-                    Some(chunk) => buf.extend_from_slice(&chunk?),
+                    Some(chunk) => {
+                        let chunk = chunk?;
+                        if buf.len() - *pos + chunk.len() > MAX_SSE_BUF {
+                            bail!("SSE 响应过大");
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
                     None => return Ok(None),
                 }
             },
@@ -565,7 +584,7 @@ impl Vision {
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
         }
-        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) };
+        let mut pieces = Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(self.send(body).await?.bytes_stream()) };
         let mut change = None;
         while let Some(e) = pieces.next().await? {
             match e["type"].as_str().unwrap_or("") {
@@ -707,7 +726,7 @@ impl Vision {
                 let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
                 server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
                 headers = Some(t0.elapsed().as_millis() as u64);
-                Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
+                Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(resp.bytes_stream()) }
             }
         };
 
@@ -776,7 +795,7 @@ impl Vision {
                         };
                         match (e, twice.as_ref().filter(|_| small)) {
                             (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
+                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 1)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
                             {
                                 later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
                             }

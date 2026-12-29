@@ -290,11 +290,18 @@ impl Line {
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
+                const MAX_SSE_BUF: usize = 16 << 20;
+                let (mut buf, mut pos, mut stream) = (vec![], 0usize, r.bytes_stream());
                 while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
+                    let chunk = chunk?;
+                    if buf.len() - pos + chunk.len() > MAX_SSE_BUF {
+                        bail!("SSE 响应过大");
+                    }
+                    buf.extend_from_slice(&chunk);
+                    while let Some(rel) = buf[pos..].iter().position(|&c| c == b'\n') {
+                        let end = pos + rel;
+                        let line = &buf[pos..=end];
+                        pos = end + 1;
                         let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) else { continue };
                         if v["type"] == "response.completed" {
                             me.keep(number, &v["response"], std::mem::take(&mut said));
@@ -303,6 +310,10 @@ impl Line {
                         if tx.send(v).is_err() {
                             return Ok(());
                         }
+                    }
+                    if pos > 0 && (pos > 4096 || pos == buf.len()) {
+                        buf.drain(..pos);
+                        pos = 0;
                     }
                 }
                 anyhow::Ok(())

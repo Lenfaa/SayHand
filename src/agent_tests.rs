@@ -3552,6 +3552,7 @@ async fn sys_audio_auto_in_task_wakes_active_task_but_not_idle() {
     ));
     let (fut, _) = r.a.grab_sys_audio("next step").expect("next step consumes sys_audio when system_auto_in_task=true");
     assert_eq!(fut.await.as_deref(), Some("把预算改成八千"));
+}
 
 // Live decisions are tied to the source transcript; these events never operate the real desktop.
 fn live_heard(r: &mut Rig, event: &str, text: &str) {

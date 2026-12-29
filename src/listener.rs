@@ -29,15 +29,15 @@ const HOW_LATE: Duration = Duration::from_millis(500);
 pub enum ListenEv {
     /// `sees`: Live also gets the screen and calls when something has to be done.
     Up { ms: u64, sees: bool },
-    Heard { text: String, end_ms: u64 },
+    Heard { event: Option<String>, text: String, end_ms: u64 },
     /// What was said between two pauses, by somebody who writes it down afterwards. `more`: somebody is speaking already, or more is on its way.
     Words { text: String, began: Instant, ended: Instant, more: bool },
     /// Somebody speaks, or what they said is not written down yet.
     Coming(bool),
     /// `think`: what is asked takes finding out or planning before the first step.
-    Decision { addressed: f64, actionable: f64, think: bool },
+    Decision { source: Option<String>, addressed: f64, actionable: f64, think: bool },
     /// The program Live thinks has to be opened now, and how probable it is that it has to be, and that the words are for us.
-    App { name: String, sure: f64, addressed: f64 },
+    App { source: Option<String>, name: String, sure: f64, addressed: f64 },
     /// Live wants the executor to do something now, because of what was said or of what it sees.
     Handed { think: bool },
     /// What Live says to itself. Often a short order; names and numbers in it may be wrong.
@@ -306,6 +306,7 @@ impl Listener {
                             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64, sees });
                         }
                         "session.input_transcript.delta" => on(ListenEv::Heard {
+                            event: e["event_id"].as_str().map(str::to_string),
                             text: e["delta"].as_str().unwrap_or("").into(),
                             end_ms: e["end_ms"].as_u64().unwrap_or(0),
                         }),
@@ -319,13 +320,14 @@ impl Listener {
                                 handed = None;
                                 on(ListenEv::Handed { think });
                             } else if let (Some(addressed), Some(actionable)) = (p("addressed"), p("actionable")) {
+                                let source = e["source_event_id"].as_str().map(str::to_string);
                                 // first, so that nobody is asked with a picture about a program that is being opened already
                                 match a("open_app").map(chosen) {
-                                    Some(Some((name, sure))) => on(ListenEv::App { name, sure, addressed }),
+                                    Some(Some((name, sure))) => on(ListenEv::App { source: source.clone(), name, sure, addressed }),
                                     Some(None) => self.log.ev("live_app", json!({"name": null})),
                                     None => {}
                                 }
-                                on(ListenEv::Decision { addressed, actionable, think });
+                                on(ListenEv::Decision { source, addressed, actionable, think });
                             }
                         }
                         "session.delegation.created" => {
@@ -442,9 +444,9 @@ mod tests {
 
         // what Live decides comes back, how to go about it included
         let how = |choice: &str| json!({"name": "how", "choice": choice});
-        let decided = |id: Value, answers: Value| json!({"type": "decision.event", "delegation_id": id, "event": {"decision": {"answers": answers}}});
+        let decided = |id: Value, answers: Value| json!({"type": "decision.event", "source_event_id":"heard-1", "delegation_id": id, "event": {"decision": {"answers": answers}}});
         for v in [
-            json!({"type": "session.input_transcript.delta", "delta": "查一下", "end_ms": 5}),
+            json!({"type": "session.input_transcript.delta", "event_id":"heard-1", "delta": "查一下", "end_ms": 5}),
             decided(json!(null), json!([{"name": "addressed", "probability": 0.9}, {"name": "actionable", "probability": 0.7}, how("think")])),
             json!({"type": "session.delegation.created", "delegation": {"id": "a"}}),
             decided(json!("a"), json!([how("think")])),
@@ -456,8 +458,8 @@ mod tests {
         let mut names = vec![];
         for _ in 0..5 {
             names.push(match tokio::time::timeout(soon, evs.recv()).await.unwrap().unwrap() {
-                ListenEv::Heard { text, .. } => text,
-                ListenEv::Decision { addressed, actionable, think } => format!("{addressed} {actionable} {think}"),
+                ListenEv::Heard { event, text, .. } => { assert_eq!(event.as_deref(), Some("heard-1")); text },
+                ListenEv::Decision { source, addressed, actionable, think } => { assert_eq!(source.as_deref(), Some("heard-1")); format!("{addressed} {actionable} {think}") },
                 ListenEv::Handed { think } => format!("handed {think}"),
                 ListenEv::Said(t) => t,
                 _ => "?".into(),

@@ -8,6 +8,8 @@ use crate::prompts::Case;
 use crate::action::ACT;
 use crate::displays::View;
 use serde_json::Value;
+#[path = "live_decisions_agent_tests.rs"]
+mod live_decisions_agent_tests;
 use std::sync::mpsc::{Receiver, channel};
 
 struct Rig {
@@ -172,7 +174,7 @@ async fn a_long_request_is_looked_at_before_it_ends() {
     // Live says all the time that nothing can be done yet, and that it takes planning
     let say = |r: &mut Rig, text: &str| {
         r.a.on_heard(text, 0);
-        r.a.on_listen(ListenEv::Decision { addressed: 0.99, actionable: 0.02, think: true });
+        r.a.on_listen(ListenEv::Decision { source: None, addressed: 0.99, actionable: 0.02, think: true });
         r.a.on_tick();
     };
     say(&mut r, "帮我去查一下");
@@ -1440,7 +1442,7 @@ async fn what_takes_planning_is_thought_through_once() {
     let mut r = rig("think");
     r.watching();
     r.a.on_heard("查一下最近为什么老蓝屏", 0);
-    r.a.on_listen(ListenEv::Decision { addressed: 0.9, actionable: 0.9, think: true });
+    r.a.on_listen(ListenEv::Decision { source: None, addressed: 0.9, actionable: 0.9, think: true });
     let id = r.flight();
     assert!(r.a.flights[&id].think);
     // it takes as long as it takes: no twin, and no look because of the silence
@@ -1454,10 +1456,10 @@ async fn what_takes_planning_is_thought_through_once() {
     let next = r.flight();
     assert!(!r.a.flights[&next].think, "the plan is made, the steps go fast");
     // the same words judged again do not start it anew, new ones do
-    r.a.on_listen(ListenEv::Decision { addressed: 0.9, actionable: 0.9, think: true });
+    r.a.on_listen(ListenEv::Decision { source: None, addressed: 0.9, actionable: 0.9, think: true });
     assert!(!r.a.task.think);
     r.a.on_heard("顺便比较一下三种修法", 0);
-    r.a.on_listen(ListenEv::Decision { addressed: 0.9, actionable: 0.9, think: true });
+    r.a.on_listen(ListenEv::Decision { source: None, addressed: 0.9, actionable: 0.9, think: true });
     assert!(r.a.task.think);
 }
 
@@ -1863,7 +1865,7 @@ async fn words_after_forgotten_talk_are_new_whatever_their_length() {
         assert_eq!(r.a.task.heard, "点一下左边");
         let id = r.flight();
         r.a.on_heard(new, 0);
-        r.a.on(Ev::Listen(1, ListenEv::Decision { addressed: 0.9, actionable: 0.9, think: true }));
+        r.a.on(Ev::Listen(1, ListenEv::Decision { source: None, addressed: 0.9, actionable: 0.9, think: true }));
         assert!(r.a.task.think, "{new}: these words have not been dealt with");
         assert_eq!(r.asked(), Some("speech"), "{new}: so they are asked about");
         assert_eq!(r.a.task.heard, format!("点一下左边{new}"));
@@ -2666,6 +2668,8 @@ mod push_to_talk_tests;
 mod open_mic_tests;
 #[path = "kept_tests.rs"]
 mod kept_tests;
+#[path = "overtaken_tests.rs"]
+mod overtaken_tests;
 
 #[test]
 fn the_size_of_a_text_is_said_where_the_usual_one_is_far_off() {
@@ -2775,7 +2779,7 @@ fn opening(name: &str) -> Rig {
 }
 
 fn app(r: &mut Rig, name: &str, sure: f64) -> Vec<String> {
-    r.a.on_listen(ListenEv::App { name: name.into(), sure, addressed: 0.95 });
+    r.a.on_listen(ListenEv::App { source: None, name: name.into(), sure, addressed: 0.95 });
     r.presses()
 }
 
@@ -2836,7 +2840,7 @@ async fn where_live_is_in_doubt_the_quick_question_is_asked() {
 async fn talk_and_a_live_that_is_not_asked_open_nothing() {
     let mut r = opening("app-talk");
     r.a.on_heard("他说打开计算器就行", 0);
-    r.a.on_listen(ListenEv::App { name: "计算器".into(), sure: 0.95, addressed: 0.3 });
+    r.a.on_listen(ListenEv::App { source: None, name: "计算器".into(), sure: 0.95, addressed: 0.3 });
     assert!(r.presses().is_empty() && r.a.task.named.is_empty());
     let mut r = rig("app-off");
     r.a.on_heard("打开计算器", 0);
@@ -3548,4 +3552,84 @@ async fn sys_audio_auto_in_task_wakes_active_task_but_not_idle() {
     ));
     let (fut, _) = r.a.grab_sys_audio("next step").expect("next step consumes sys_audio when system_auto_in_task=true");
     assert_eq!(fut.await.as_deref(), Some("把预算改成八千"));
+
+// Live decisions are tied to the source transcript; these events never operate the real desktop.
+fn live_heard(r: &mut Rig, event: &str, text: &str) {
+    r.a.on_listen(ListenEv::Heard { event: Some(event.into()), text: text.into(), end_ms: 0 });
+}
+
+fn live_decided(r: &mut Rig, source: &str, addressed: f64, actionable: f64) {
+    r.a.on_listen(ListenEv::Decision { source: Some(source.into()), addressed, actionable, think: true });
+}
+
+#[tokio::test]
+async fn live_decisions_newer_negative_cannot_be_overwritten_by_a_late_positive() {
+    let mut r = rig("live-source-newest");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "打开记事本");
+    live_heard(&mut r, "b", "，这句话是给同事举的例子");
+    live_decided(&mut r, "b", 0.05, 0.01);
+    let judged = r.a.task.judged;
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert_eq!((r.a.task.addressed, r.a.task.judged), (0.05, judged));
+    assert!(r.a.flights.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn live_decisions_prefix_does_not_judge_or_authorize_the_newer_words() {
+    let mut r = rig("live-source-prefix");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "打开记事本");
+    let prefix = r.a.task.heard.len();
+    live_heard(&mut r, "b", "，不是让你真的打开");
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert_eq!(r.a.task.judged, prefix);
+    assert_eq!(r.a.task.addressed, 0.0);
+    assert!(r.a.flights.is_empty() && r.presses().is_empty());
+    live_decided(&mut r, "b", 0.05, 0.01);
+    assert_eq!(r.a.task.judged, r.a.task.heard.len());
+}
+
+#[tokio::test]
+async fn live_decisions_can_act_before_a_later_transcript_arrives() {
+    let mut r = rig("live-source-early");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "打开记事本");
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert!(r.asked().is_some(), "source matching must not wait for silence or another decision");
+    let first = r.flight();
+    r.reply(first, Action::OpenApp { name: "记事本".into() });
+    assert_eq!(r.presses().len(), 1);
+    live_heard(&mut r, "b", "，接下来我还会告诉你内容");
+    assert!(r.a.acting.is_some(), "new speech alone does not pause the running step");
+}
+
+#[tokio::test]
+async fn live_decisions_duplicate_unknown_and_previous_task_sources_do_nothing() {
+    let mut r = rig("live-source-unknown");
+    r.a.cfg.model.quick = false;
+    live_heard(&mut r, "a", "打开记事本");
+    live_heard(&mut r, "a", "打开记事本");
+    assert_eq!(r.a.task.heard, "打开记事本");
+    live_decided(&mut r, "unknown", 0.99, 0.98);
+    assert!(r.a.flights.is_empty());
+    live_decided(&mut r, "a", 0.99, 0.98);
+    let before = r.a.counter;
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert_eq!(r.a.counter, before);
+    r.a.stop_task("test new task");
+    live_heard(&mut r, "b", "不要执行");
+    live_decided(&mut r, "a", 0.99, 0.98);
+    assert!(r.a.flights.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn live_decisions_old_app_suggestions_cannot_bypass_source_checks() {
+    let mut r = rig("live-source-app");
+    if let Hearing::Always { live, .. } = &mut r.a.hearing { live.apps = Arc::new(vec!["记事本".into()]); }
+    live_heard(&mut r, "a", "打开记事本");
+    live_heard(&mut r, "b", "，这句话是给同事举的例子");
+    live_decided(&mut r, "b", 0.05, 0.01);
+    r.a.on_listen(ListenEv::App { source: Some("a".into()), name: "记事本".into(), sure: 0.99, addressed: 0.99 });
+    assert!(r.a.flights.is_empty() && r.presses().is_empty());
 }

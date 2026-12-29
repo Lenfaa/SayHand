@@ -36,5 +36,10 @@ bytes = "1.12.2"
 [profile.dev.package."*"]
 opt-level = 3
 
+# Several existing end-to-end tests use tight wall-clock budgets. Optimizing the test binary keeps those checks about the
+# behavior they exercise on slower machines as well; release settings are unaffected.
+[profile.test]
+opt-level = 2
+
 [profile.release]
 lto = "thin"

@@ -6,7 +6,8 @@ use crate::config::{Api, Provider};
 use crate::frame::{FULL, Frame};
 use crate::ledger::{Hold, token_cost};
 use crate::memory::{self, Change};
-use crate::conversation::{Answer, Line, ONCE, as_sent, post};
+use crate::chat::Dialect;
+use crate::conversation::{Answer, Line, ONCE, as_sent, once_chat, post};
 use crate::prompts::{Case, Prompts};
 use crate::crops::{self, Strip, View, Whole};
 use anyhow::{Context, Result, bail};
@@ -393,13 +394,13 @@ impl Vision {
         match self.provider.api {
             _ if small => f.size_in(self.provider.small_height),
             Api::OpenAi => f.size_in(FULL),
-            Api::DeepSeek => crops::kept(f.w, f.h, 1.0),
+            Api::DeepSeek | Api::Kimi => crops::kept(f.w, f.h, 1.0),
         }
     }
 
     /// It may write steps that do not exist, and can be told so.
     pub fn lenient(&self) -> bool {
-        self.provider.api == Api::DeepSeek
+        matches!(self.provider.api, Api::DeepSeek | Api::Kimi)
     }
 
     /// What to tell it about a step that could not be read.
@@ -448,13 +449,33 @@ impl Vision {
         bail!("请求多次被拒绝")
     }
 
+    /// A non-streaming Chat Completions helper request, normalized to the Responses-shaped JSON the callers already read.
+    async fn chat_json(&self, d: Dialect, body: Value) -> Result<Value> {
+        let wire = crate::chat::wire(d, &body);
+        let raw: Value = self.send(wire).await?.json().await?;
+        crate::chat::response_from_chat(d, &raw).with_context(|| format!("{} 回答格式错误", d.brand))
+    }
+
     fn body(&self, a: &Ask, see: &Pictures) -> Value {
         let m = &self.provider;
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
         let remembers = m.api == Api::OpenAi;
+        let dialect = Dialect::of(m.api);
         // a quick question has to be quick
-        let effort = if !remembers && (a.frame.is_none() || a.plain) { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
-        let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
+        let effort = if let Some(d) = dialect {
+            if a.frame.is_none() || a.plain { d.helper_effort } else { (d.effort)(&m.effort).unwrap_or("medium") }
+        } else if !remembers && (a.frame.is_none() || a.plain) {
+            "none"
+        } else if a.think && (a.link.is_none() || !remembers) {
+            &m.think
+        } else {
+            &m.effort
+        };
+        let mut b = if dialect.is_some() {
+            json!({"model": m.model, "stream": true, "reasoning_effort": effort, "tool_choice": "required"})
+        } else {
+            json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"})
+        };
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
         if remembers {
             set("store", json!(false));
@@ -519,12 +540,17 @@ impl Vision {
 
     /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
     pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
-            "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")});
+        let dialect = Dialect::of(self.provider.api);
+        let body = if let Some(d) = dialect {
+            json!({"model": self.provider.model, "reasoning_effort": d.helper_effort, "max_output_tokens": 8, "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")})
+        } else {
+            json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
+                "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")})
+        };
         let ask = async {
             // the strict address is for functions, and what it may not like here would count against it everywhere
             let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
-            let r: Value = self.send_by(&usual, body).await?.json().await?;
+            let r: Value = if let Some(d) = dialect { self.chat_json(d, body).await? } else { self.send_by(&usual, body).await?.json().await? };
             hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "meant": true, "usage": r["usage"]}));
             says_yes(&r).context("回答既不是“是”也不是“否”")
         };
@@ -533,9 +559,14 @@ impl Vision {
 
     /// Whether somebody who has said so much, and is still talking, can be helped already.
     pub async fn clear(&self, words: &str, hold: Hold) -> Result<bool, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
+        let dialect = Dialect::of(self.provider.api);
+        let body = if let Some(d) = dialect {
+            json!({"model": self.provider.model, "reasoning_effort": d.helper_effort, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")})
+        } else {
+            json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")})
+        };
         let ask = async {
-            let r: Value = self.send(body).await?.json().await?;
+            let r: Value = if let Some(d) = dialect { self.chat_json(d, body).await? } else { self.send(body).await?.json().await? };
             hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "clear": true, "usage": r["usage"]}));
             let said = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten().filter_map(|c| c["text"].as_str()).collect::<String>();
             anyhow::Ok(said.trim().starts_with('能'))
@@ -556,15 +587,25 @@ impl Vision {
     async fn wished(&self, text: String, hold: Hold) -> Result<Change> {
         let (m, openai) = (&self.provider, self.provider.api == Api::OpenAi);
         // the plan answers in no other way than piece by piece
-        let mut body = json!({"model": m.model, "stream": true, "reasoning": {"effort": if openai { &m.effort } else { "none" }}, "tool_choice": "required",
-            "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text});
+        let dialect = Dialect::of(m.api);
+        let mut body = if let Some(d) = dialect {
+            json!({"model": m.model, "stream": true, "reasoning_effort": (d.effort)(&m.effort).unwrap_or("medium"), "tool_choice": "required",
+                "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text})
+        } else {
+            json!({"model": m.model, "stream": true, "reasoning": {"effort": if openai { &m.effort } else { "none" }}, "tool_choice": "required",
+                "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text})
+        };
         if openai {
             (body["store"], body["service_tier"]) = (json!(false), json!(m.tier));
         }
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
         }
-        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) };
+        let mut pieces = if dialect.is_some() {
+            Pieces::Line(once_chat(m, self.auth.clone(), self.http.clone(), body)?)
+        } else {
+            Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) }
+        };
         let mut change = None;
         while let Some(e) = pieces.next().await? {
             match e["type"].as_str().unwrap_or("") {
@@ -595,9 +636,15 @@ impl Vision {
         let p = &self.prompts;
         let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
             {"type": "input_image", "image_url": picture, "detail": "original"}]);
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
-            "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
-        let r: Value = self.send(body).await?.json().await?;
+        let dialect = Dialect::of(self.provider.api);
+        let body = if let Some(d) = dialect {
+            json!({"model": self.provider.model, "reasoning_effort": d.helper_effort, "tool_choice": "required", "instructions": p.tool("second_look"),
+                "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]})
+        } else {
+            json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
+                "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]})
+        };
+        let r: Value = if let Some(d) = dialect { self.chat_json(d, body).await? } else { self.send(body).await?.json().await? };
         hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
         let call = r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == "point");
         let Some(f) = call.and_then(|c| c["arguments"].as_str()).map(|a| fields(a).closed) else { return Ok(None) };
@@ -696,6 +743,7 @@ impl Vision {
         let (mut server, mut headers) = (None, None);
         let mut pieces = match &a.link {
             Some(l) => Pieces::Line(self.line.as_ref().context("长连接不可用")?.ask(l.conn, body, l.from.as_ref().map(|p| p.lane.as_str()))?),
+            None if Dialect::of(self.provider.api).is_some() => Pieces::Line(once_chat(&self.provider, self.auth.clone(), self.http.clone(), body)?),
             None => {
                 if let Some(input) = body["input"].as_array_mut() {
                     input.iter_mut().for_each(as_sent);

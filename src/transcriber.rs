@@ -118,6 +118,8 @@ fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
         }
         // nothing can be chosen there
         Api::DeepSeek => (at(&to.url, "v1/tools/asr"), vec![]),
+        // Kimi is no speech service; config::Config::transcriber rejects it before a request can be built.
+        Api::Kimi => unreachable!("Kimi cannot transcribe speech"),
     }
 }
 

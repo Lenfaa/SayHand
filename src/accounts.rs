@@ -1,6 +1,6 @@
 //! What the settings window shows and changes: the accounts, which of them is used, and how the user is heard. Everything else is in the
 //! settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, KIMI, KIMI_URL, KIMI_URL_CN, Lang, OPENAI, Provider, STANDARD, Speed, with_line};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
 use crate::prompts::{Home, read_text, write_text};
@@ -15,6 +15,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Who {
     DeepSeek,
+    Kimi,
     /// A ChatGPT plan.
     Plan,
     /// A key for OpenAI's API.
@@ -25,6 +26,7 @@ impl Who {
     pub fn named(s: &str) -> Option<Self> {
         Some(match s {
             "deepseek" => Self::DeepSeek,
+            "kimi" => Self::Kimi,
             "plan" => Self::Plan,
             "api" => Self::Api,
             _ => return None,
@@ -34,13 +36,18 @@ impl Who {
     fn name(self) -> &'static str {
         match self {
             Self::DeepSeek => "deepseek",
+            Self::Kimi => "kimi",
             Self::Plan => "plan",
             Self::Api => "api",
         }
     }
 
     fn api(self) -> Api {
-        if self == Self::DeepSeek { Api::DeepSeek } else { Api::OpenAi }
+        match self {
+            Self::DeepSeek => Api::DeepSeek,
+            Self::Kimi => Api::Kimi,
+            Self::Plan | Self::Api => Api::OpenAi,
+        }
     }
 }
 
@@ -48,6 +55,7 @@ impl Who {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Has {
     deepseek: bool,
+    kimi: bool,
     plan: bool,
     api: bool,
 }
@@ -55,12 +63,13 @@ struct Has {
 impl Has {
     fn of(cfg: &Config) -> Self {
         let key = |api: &str| cfg.named(api).is_ok_and(|p| cfg.key(&p.key_env).is_ok());
-        Self { deepseek: key(DEEPSEEK), plan: chatgpt::signed_in(), api: key(OPENAI) }
+        Self { deepseek: key(DEEPSEEK), kimi: key(KIMI), plan: chatgpt::signed_in(), api: key(OPENAI) }
     }
 
     fn has(&self, who: Who) -> bool {
         match who {
             Who::DeepSeek => self.deepseek,
+            Who::Kimi => self.kimi,
             Who::Plan => self.plan,
             Who::Api => self.api,
         }
@@ -71,6 +80,7 @@ impl Has {
 fn needs(p: &Provider) -> Who {
     match (p.api, p.auth) {
         (Api::DeepSeek, _) => Who::DeepSeek,
+        (Api::Kimi, _) => Who::Kimi,
         (Api::OpenAi, AuthMode::Chatgpt) => Who::Plan,
         (Api::OpenAi, AuthMode::ApiKey) => Who::Api,
     }
@@ -108,9 +118,10 @@ pub fn fit(cfg: &mut Config) {
 /// What can be used if this account is gone, the most similar one first.
 fn instead(gone: Who, has: Has) -> Option<Who> {
     let order = match gone {
-        Who::Plan => [Who::Api, Who::DeepSeek],
-        Who::Api => [Who::Plan, Who::DeepSeek],
-        Who::DeepSeek => [Who::Plan, Who::Api],
+        Who::Plan => [Who::Api, Who::DeepSeek, Who::Kimi],
+        Who::Api => [Who::Plan, Who::DeepSeek, Who::Kimi],
+        Who::DeepSeek => [Who::Plan, Who::Api, Who::Kimi],
+        Who::Kimi => [Who::Plan, Who::Api, Who::DeepSeek],
     };
     order.into_iter().find(|w| has.has(*w))
 }
@@ -122,9 +133,14 @@ fn text(s: &str) -> String {
     Value::from(s).to_string()
 }
 
+fn valid_kimi_model(value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty() && v.len() <= 128 && v != "__custom__" && v.chars().all(|c| c.is_ascii_graphic()) && !v.starts_with("--")
+}
+
 fn use_it(who: Who) -> Lines {
     let mut l = vec![("model".into(), "provider", text(who.api().name()))];
-    if who != Who::DeepSeek {
+    if matches!(who, Who::Plan | Who::Api) {
         l.push(("provider.openai".into(), "auth", text(if who == Who::Plan { "chatgpt" } else { "api_key" })));
     }
     l
@@ -150,10 +166,11 @@ fn talk(always: bool, cfg: &Config) -> Lines {
             Api::OpenAi if !p.live.is_empty() => &p.live,
             Api::OpenAi => GPT_LIVE,
             Api::DeepSeek => DEEPSEEK,
+            Api::Kimi => &p.transcribe,
         };
         Some((format!("provider.{name}"), "live", text(live)))
     };
-    [OPENAI, DEEPSEEK].into_iter().chain(own).filter_map(one).collect()
+    [OPENAI, DEEPSEEK, KIMI].into_iter().chain(own).filter_map(one).collect()
 }
 
 /// What was pressed, as lines of the settings. None: there is no such thing.
@@ -162,7 +179,13 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
     Some(match (id, value) {
         ("use", "gpt") => line("model", "provider", OPENAI),
         ("use", "deepseek") => line("model", "provider", DEEPSEEK),
-        ("voice", _) => hear_with(Who::named(value).filter(|w| *w != Who::Plan)?),
+        ("use", "kimi") => line("model", "provider", KIMI),
+        ("voice", _) => hear_with(Who::named(value).filter(|w| matches!(w, Who::Api | Who::DeepSeek))?),
+        ("kimi-model", _) if valid_kimi_model(value) => line("provider.kimi", "model", value.trim()),
+        ("kimi-site", "intl") => line("provider.kimi", "url", KIMI_URL),
+        ("kimi-site", "cn") => line("provider.kimi", "url", KIMI_URL_CN),
+        ("kimi-effort", value @ ("low" | "medium" | "high")) => line("provider.kimi", "effort", value),
+        ("kimi-transcribe", value @ (DEEPSEEK | OPENAI)) => line("provider.kimi", "transcribe", value),
         // only OpenAI has two speeds
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
@@ -220,24 +243,37 @@ impl Accounts {
         let has = Has::of(&cfg);
         let openai = cfg.named(OPENAI).unwrap_or_default();
         let account = needs(&openai);
-        let gives = |id: &str, name: &str, value: &str, options: [[&str; 2]; 2]| json!({"id": id, "name": name, "value": value, "options": options});
+        let gives = |id: &str, name: &str, value: &str, options: Vec<(&str, &str)>| json!({"id": id, "name": name, "value": value, "options": options});
         // what comes of it with the accounts there are
         let mut now = cfg.provider.clone();
         fit_to(&mut now, has);
         let mic = &cfg.audio.microphone;
         // the settings may name only a part of it
         let mic = mics.iter().find(|m| !mic.is_empty() && m.to_lowercase().contains(&mic.to_lowercase())).unwrap_or(mic);
-        let mut rows = vec![gives("use", "model", if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" }, [["gpt", "GPT"], ["deepseek", "DeepSeek"]])];
+        let use_now = match cfg.provider.api {
+            Api::OpenAi => "gpt",
+            Api::DeepSeek => "deepseek",
+            Api::Kimi => "kimi",
+        };
+        let mut rows = vec![gives("use", "model", use_now, vec![("gpt", "GPT"), ("deepseek", "DeepSeek"), ("kimi", "Kimi")])];
         if cfg.provider.api == Api::OpenAi {
-            rows.push(gives("speed", "speed", if [FAST, "priority"].contains(&cfg.provider.tier.as_str()) { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]));
+            rows.push(gives("speed", "speed", if [FAST, "priority"].contains(&cfg.provider.tier.as_str()) { "fast" } else { "normal" }, vec![("normal", "normal"), ("fast", "quick")]));
         }
-        rows.push(gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]));
+        rows.push(gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, vec![("slow", "slow"), ("fast", "fast")]));
+        let kimi = cfg.named(KIMI).unwrap_or_default();
+        let kimi_url = kimi.url.trim_end_matches('/');
+        let kimi_site = if kimi_url.eq_ignore_ascii_case(KIMI_URL.trim_end_matches('/')) { "intl" } else if kimi_url.eq_ignore_ascii_case(KIMI_URL_CN.trim_end_matches('/')) { "cn" } else { "custom" };
+        let speech_ready = if kimi.transcribe.eq_ignore_ascii_case(DEEPSEEK) { has.deepseek } else { has.api };
         json!({
-            "use": if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" },
+            "use": use_now,
             "gpt": account.name(),
             "registered": chatgpt::registered(),
             "voice": voice(&openai, has).map_or("", Who::name),
-            "acc": {"deepseek": has.deepseek, "plan": has.plan, "api": has.api},
+            "acc": {"deepseek": has.deepseek, "kimi": has.kimi, "plan": has.plan, "api": has.api},
+            "kimi": {
+                "connected": has.kimi, "model": kimi.model, "models": ["kimi-k3.2-flash", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"],
+                "url": kimi.url, "site": kimi_site, "effort": kimi.effort, "transcribe": kimi.transcribe, "transcribe_ready": speech_ready,
+            },
             "lang": cfg.lang().name(),
             "rows": rows,
             "talk": {
@@ -281,7 +317,7 @@ impl Accounts {
     }
 
     pub fn set(&self, id: &str, value: &str) -> Result<()> {
-        if id == "gpt" && let Some(who) = Who::named(value).filter(|w| *w != Who::DeepSeek) {
+        if id == "gpt" && let Some(who) = Who::named(value).filter(|w| matches!(w, Who::Plan | Who::Api)) {
             return self.write(self.switch(who));
         }
         self.write(chosen(id, value, &self.config()).with_context(|| format!("{id} = {value}"))?)
@@ -313,8 +349,8 @@ impl Accounts {
         let keep = || -> Result<()> {
             Safe::usual().context(NO_HOME)?.put(&p.key_env, key)?;
             self.write(match to {
-                "voice" => hear_with(who),
-                "open" => [hear_with(who), talk(true, &self.config())].concat(),
+                "voice" if who != Who::Kimi => hear_with(who),
+                "open" if who != Who::Kimi => [hear_with(who), talk(true, &self.config())].concat(),
                 _ => self.switch(who),
             })
         };
@@ -387,9 +423,12 @@ fn left(v: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::Language;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
     fn after(lines: Lines) -> Config {
-        let folder = std::env::temp_dir().join(format!("sayhand-accounts-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("sayhand-accounts-{}-{}", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
         let a = Accounts(Home(folder.clone()));
         a.0.prepare().unwrap();
         a.write(lines).unwrap();
@@ -450,8 +489,8 @@ mod tests {
     fn the_plan_is_heard_by_whoever_there_is() {
         let plan = || Provider { auth: AuthMode::Chatgpt, live: GPT_LIVE.into(), ..Default::default() };
         for (has, live, by) in [
-            (Has { plan: true, api: true, deepseek: true }, true, OPENAI),
-            (Has { plan: true, api: false, deepseek: true }, false, DEEPSEEK),
+            (Has { plan: true, api: true, deepseek: true, kimi: true }, true, OPENAI),
+            (Has { plan: true, api: false, deepseek: true, kimi: true }, false, DEEPSEEK),
             (Has { plan: true, ..Default::default() }, false, OPENAI),
         ] {
             let mut p = plan();
@@ -460,7 +499,7 @@ mod tests {
         }
         // whoever has chosen DeepSeek keeps it, and with a key of one's own nothing is changed
         let mut p = Provider { live: String::new(), transcribe: DEEPSEEK.into(), ..plan() };
-        assert_eq!(voice(&p, Has { plan: true, api: true, deepseek: true }), Some(Who::DeepSeek));
+        assert_eq!(voice(&p, Has { plan: true, api: true, deepseek: true, kimi: true }), Some(Who::DeepSeek));
         p.auth = AuthMode::ApiKey;
         p.live = "x".into();
         fit_to(&mut p, Has::default());
@@ -469,10 +508,47 @@ mod tests {
 
     #[test]
     fn another_account_takes_over() {
-        let all = Has { deepseek: true, plan: true, api: true };
+        let all = Has { deepseek: true, kimi: true, plan: true, api: true };
         assert_eq!(instead(Who::Plan, Has { plan: false, ..all }), Some(Who::Api));
         assert_eq!(instead(Who::DeepSeek, Has { deepseek: true, ..Default::default() }), None);
         assert_eq!(instead(Who::Api, Has { deepseek: true, ..Default::default() }), Some(Who::DeepSeek));
+        assert_eq!(instead(Who::DeepSeek, Has { kimi: true, ..Default::default() }), Some(Who::Kimi));
+    }
+
+    #[test]
+    fn kimi_choices_round_trip_without_storing_a_key() {
+        let new = Config::delivered();
+        assert_eq!(new.named(KIMI).unwrap().model, "kimi-k3.2-flash");
+        let lines: Lines = [("use", "kimi"), ("kimi-site", "cn"), ("kimi-effort", "high"), ("kimi-transcribe", "openai"), ("kimi-model", "moonshot/custom-k3")]
+            .into_iter().flat_map(|(id, value)| chosen(id, value, &new).unwrap()).collect();
+        let c = after(lines);
+        let k = c.named(KIMI).unwrap();
+        assert_eq!((c.provider.api, k.model.as_str(), k.url.as_str()), (Api::Kimi, "moonshot/custom-k3", "https://api.moonshot.cn/v1"));
+        assert_eq!((k.effort.as_str(), k.transcribe.as_str(), k.key_env.as_str()), ("high", "openai", "MOONSHOT_API_KEY"));
+        for (id, value) in [("kimi-model", ""), ("kimi-model", "__custom__"), ("kimi-model", "has space"), ("kimi-site", "other"), ("kimi-effort", "none"), ("kimi-transcribe", "kimi")] {
+            assert!(chosen(id, value, &new).is_none(), "{id} {value}");
+        }
+    }
+
+    #[test]
+    fn kimi_page_state_exposes_the_visual_controls() {
+        let folder = std::env::temp_dir().join(format!("sayhand-kimi-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let a = Accounts(Home(folder.clone()));
+        a.0.prepare().unwrap();
+        a.set("use", "kimi").unwrap();
+        a.set("kimi-site", "cn").unwrap();
+        a.set("kimi-effort", "high").unwrap();
+        a.set("kimi-transcribe", "openai").unwrap();
+        a.set("kimi-model", "kimi-k3.1-pro-highspeed").unwrap();
+        let s = a.state(&[]);
+        assert_eq!((&s["use"], &s["rows"][0]["value"]), (&json!("kimi"), &json!("kimi")));
+        assert_eq!((&s["kimi"]["model"], &s["kimi"]["site"], &s["kimi"]["url"]), (&json!("kimi-k3.1-pro-highspeed"), &json!("cn"), &json!(KIMI_URL_CN)));
+        assert_eq!((&s["kimi"]["effort"], &s["kimi"]["transcribe"]), (&json!("high"), &json!("openai")));
+        assert_eq!(s["kimi"]["models"].as_array().unwrap().len(), 3);
+        let saved = std::fs::read_to_string(a.0.settings()).unwrap();
+        assert!(saved.contains("provider = \"kimi\"") && !saved.contains("sk-test"), "settings only choose the provider");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

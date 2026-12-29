@@ -101,8 +101,12 @@ pub fn show(what: &str) {
     let url = match what {
         "privacy" => t(concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.zh-CN.md#%E9%9A%90%E7%A7%81"), concat!("https://github.com/Lenfaa/sayhand", "/blob/main/README.md#privacy")),
         "key-deepseek" => "https://platform.deepseek.com/api_keys",
+        "key-kimi" | "key-kimi-cn" => {
+            if what == "key-kimi-cn" { "https://platform.moonshot.cn/console/api-keys" } else { "https://platform.moonshot.ai/console/api-keys" }
+        }
         "key-api" => "https://platform.openai.com/api-keys",
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
+        "pay-kimi" => "https://platform.moonshot.ai/console/billing",
         "pay-api" => "https://platform.openai.com/settings/organization/billing/overview",
         "usage" => chatgpt::USAGE,
         "webview2" => "https://developer.microsoft.com/microsoft-edge/webview2/",
@@ -550,6 +554,7 @@ impl Window {
 fn s_of(who: Who) -> &'static str {
     match who {
         Who::DeepSeek => "deepseek",
+        Who::Kimi => "kimi",
         Who::Plan => "plan",
         Who::Api => "api",
     }

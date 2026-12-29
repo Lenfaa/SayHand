@@ -108,6 +108,7 @@ pub const OPENAI: &str = "openai";
 /// What listens all the time when OpenAI does it.
 pub const GPT_LIVE: &str = "gpt-live-1.2";
 pub const DEEPSEEK: &str = "deepseek";
+pub const KIMI: &str = "kimi";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -115,15 +116,26 @@ pub enum Api {
     OpenAi,
     /// Remembers nothing: every question brings the whole conversation along.
     DeepSeek,
+    /// Kimi speaks OpenAI-compatible Chat Completions and, like DeepSeek, is sent the whole conversation each time.
+    Kimi,
 }
 
 impl Api {
     pub fn named(name: &str) -> Option<Self> {
+        [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek), (KIMI, Self::Kimi)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
+    }
+
+    /// The services that can turn a recording into text. Kimi is only used to look at the screen and act.
+    pub fn speech(name: &str) -> Option<Self> {
         [(OPENAI, Self::OpenAi), (DEEPSEEK, Self::DeepSeek)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, a)| a)
     }
 
     pub fn name(self) -> &'static str {
-        if self == Self::OpenAi { OPENAI } else { DEEPSEEK }
+        match self {
+            Self::OpenAi => OPENAI,
+            Self::DeepSeek => DEEPSEEK,
+            Self::Kimi => KIMI,
+        }
     }
 }
 
@@ -139,6 +151,8 @@ pub enum AuthMode {
 /// The only address a ChatGPT token may be sent to.
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+pub const KIMI_URL: &str = "https://api.moonshot.ai/v1";
+pub const KIMI_URL_CN: &str = "https://api.moonshot.cn/v1";
 
 lines!(ProviderLines {
     api: String,
@@ -221,6 +235,10 @@ impl Provider {
             Api::DeepSeek => Self {
                 name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
+            },
+            Api::Kimi => Self {
+                name: s(KIMI), api, auth: AuthMode::ApiKey, model: s("kimi-k3.2-flash"), effort: s("medium"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: false, plain_after_ms: 4000, keep_tokens: 48_000,
+                url: s(KIMI_URL), key_env: s("MOONSHOT_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
             },
         }
     }
@@ -397,12 +415,12 @@ impl Config {
         let Some(api) = found.and_then(|(_, l)| l.api.as_deref()).map_or_else(|| Api::named(name), Api::named) else {
             return Err(match found {
                 None => {
-                    let mut all: Vec<_> = [OPENAI, DEEPSEEK].map(String::from).into_iter().chain(self.providers.keys().cloned()).collect();
+                    let mut all: Vec<_> = [OPENAI, DEEPSEEK, KIMI].map(String::from).into_iter().chain(self.providers.keys().cloned()).collect();
                     all.sort();
                     all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                     format!("[model] provider = \"{name}\" 未定义，可用：{}", all.join("、"))
                 }
-                Some((n, _)) => format!("[provider.{n}] api 应为 {OPENAI} 或 {DEEPSEEK}"),
+                Some((n, _)) => format!("[provider.{n}] api 应为 {OPENAI}、{DEEPSEEK} 或 {KIMI}"),
             });
         };
         let (base, l) = (Provider::of(api), found.map(|f| f.1.clone()).unwrap_or_default());
@@ -421,10 +439,10 @@ impl Config {
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
-            second_look: l.second_look.unwrap_or(base.second_look) && api == Api::DeepSeek,
-            ahead: l.ahead.unwrap_or(base.ahead) && api == Api::DeepSeek,
+            second_look: l.second_look.unwrap_or(base.second_look) && matches!(api, Api::DeepSeek | Api::Kimi),
+            ahead: l.ahead.unwrap_or(base.ahead) && matches!(api, Api::DeepSeek | Api::Kimi),
             twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
-            plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
+            plain_after_ms: if matches!(api, Api::DeepSeek | Api::Kimi) { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -438,6 +456,7 @@ impl Config {
     /// The microphone is always open, and what is said is written down by the transcription service at every pause.
     pub fn hears_all(&self) -> bool {
         self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
+            || (self.provider.api == Api::Kimi && [DEEPSEEK, OPENAI].iter().any(|n| self.provider.live.eq_ignore_ascii_case(n)))
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed.
@@ -466,7 +485,7 @@ impl Config {
     /// are written down.
     pub fn transcriber(&self) -> Result<Transcribe, String> {
         let name = self.provider.transcribe.trim();
-        let api = Api::named(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
+        let api = Api::speech(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
         let home = if self.provider.api == api { self.provider.clone() } else { self.named(api.name())? };
         let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
@@ -478,7 +497,8 @@ impl Config {
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
             usd_per_hour: l.usd_per_hour.unwrap_or(usd),
-            streaming_model: l.streaming_model.unwrap_or(streaming.into()).trim().into(),
+            // only OpenAI writes along while the key is held
+            streaming_model: if api == Api::OpenAi { l.streaming_model.unwrap_or(streaming.into()).trim().into() } else { String::new() },
             streaming_delay: l.streaming_delay.unwrap_or("low".into()),
             streaming_usd_per_hour: l.streaming_usd_per_hour.unwrap_or(1.02),
         })
@@ -488,10 +508,10 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
         let section = format!("[provider.{}]", b.name);
-        if self.hears_all() && b.api != Api::DeepSeek {
-            return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 DeepSeek 的模型；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
+        if self.hears_all() && !matches!(b.api, Api::DeepSeek | Api::Kimi) {
+            return Err(format!("{section} live = \"{DEEPSEEK}\" 只用于 DeepSeek 或 Kimi；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
         }
-        if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
+        if let Some(n) = self.transcribe.keys().find(|n| Api::speech(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
         for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
@@ -510,8 +530,18 @@ impl Config {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
         }
-        if b.api == Api::DeepSeek && !b.tier.is_empty() {
+        if b.api != Api::OpenAi && !b.tier.is_empty() {
             return Err(format!("{section} tier 只用于 {OPENAI}"));
+        }
+        if b.api == Api::Kimi {
+            for (name, value) in [("effort", b.effort.as_str()), ("think", b.think.as_str())] {
+                if !matches!(value, "low" | "medium" | "high") {
+                    return Err(format!("{section} {name} 只支持 low、medium 或 high，当前为 \"{value}\""));
+                }
+            }
+            if !matches!(b.transcribe.as_str(), OPENAI | DEEPSEEK) {
+                return Err(format!("{section} transcribe 只支持 {DEEPSEEK} 或 {OPENAI}，当前为 \"{}\"", b.transcribe));
+            }
         }
         if b.api == Api::OpenAi && (b.halves || b.show_press) {
             return Err(format!("{section} halves 和 show_press 只用于 {DEEPSEEK}"));
@@ -632,7 +662,7 @@ pub fn renew(own: &str, old: &str, new: &str) -> String {
 pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String> {
     let (theirs, before) = (entries(own), entries(old));
     let mut text = new;
-    for provider in [OPENAI, DEEPSEEK] {
+    for provider in [OPENAI, DEEPSEEK, KIMI] {
         let live = |all: &[Entry]| all.iter().find(|e| e.on && e.path == ["provider", provider, "live"]).map(|e| e.value.clone());
         let Some(was) = live(&theirs).or_else(|| live(&before)) else { continue };
         if live(&entries(&text)).as_ref() != Some(&was) {
@@ -837,12 +867,42 @@ mod tests {
     }
 
     #[test]
+    fn kimi_defaults_cn_endpoint_custom_models_and_transcription_fallback() {
+        let c = read("[model]\nprovider = \"kimi\"").unwrap();
+        let k = &c.provider;
+        assert_eq!((k.api, k.name.as_str(), k.model.as_str()), (Api::Kimi, "kimi", "kimi-k3.2-flash"));
+        assert_eq!((k.url.as_str(), k.key_env.as_str(), k.transcribe.as_str()), (KIMI_URL, "MOONSHOT_API_KEY", DEEPSEEK));
+        assert_eq!((k.effort.as_str(), k.strict()), ("medium", None));
+        let speech = c.transcriber().unwrap();
+        assert_eq!((speech.api, speech.url.as_str(), speech.key_env.as_str()), (Api::DeepSeek, "https://api.deepseek.com", "DEEPSEEK_API_KEY"));
+
+        let c = read("[model]\nprovider = \"kimi\"\n[provider.kimi]\nmodel = \"moonshot/team-model\"\nurl = \"https://api.moonshot.cn/v1\"\neffort = \"high\"\nthink = \"low\"\ntranscribe = \"openai\"\nlive = \"openai\"").unwrap();
+        let (k, speech) = (&c.provider, c.transcriber().unwrap());
+        assert_eq!((k.model.as_str(), k.url.as_str(), k.effort.as_str()), ("moonshot/team-model", KIMI_URL_CN, "high"));
+        assert!(c.hears_all() && c.duplex().is_none());
+        assert_eq!((speech.api, speech.url.as_str(), speech.key_env.as_str()), (Api::OpenAi, OPENAI_URL, "OPENAI_API_KEY"));
+
+        let custom = read("[model]\nprovider = \"moonshot-team\"\n[provider.\"moonshot-team\"]\napi = \"kimi\"\nmodel = \"kimi-k3.1-pro\"\nprice = { input = 1.0, output = 2.0 }").unwrap();
+        assert_eq!((custom.provider.name.as_str(), custom.provider.api, custom.provider.model.as_str()), ("moonshot-team", Api::Kimi, "kimi-k3.1-pro"));
+        assert_eq!((custom.provider.url.as_str(), custom.provider.key_env.as_str()), (KIMI_URL, "MOONSHOT_API_KEY"));
+
+        for bad in [
+            "[model]\nprovider = \"kimi\"\n[provider.kimi]\neffort = \"none\"",
+            "[model]\nprovider = \"kimi\"\n[provider.kimi]\nthink = \"max\"",
+            "[model]\nprovider = \"kimi\"\n[provider.kimi]\ntranscribe = \"kimi\"",
+            "[model]\nprovider = \"kimi\"\n[provider.kimi]\ntier = \"fast\"",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_custom_provider() {
         let luna = "[model]\nprovider = \"cheap\"\n[provider.\"cheap\"]\napi = \"openai\"\nmodel = \"gpt-6-luna\"\n";
         let c = read(luna).unwrap();
         assert_eq!((c.provider.name.as_str(), c.provider.api, c.provider.model.as_str(), c.provider.small_height), ("cheap", Api::OpenAi, "gpt-6-luna", 600));
         assert!(read(&luna.replace("api = \"openai\"\n", "")).unwrap_err().contains("api 应为"));
-        assert!(read("[model]\nprovider = \"Claude\"").unwrap_err().contains("deepseek、openai"));
+        assert!(read("[model]\nprovider = \"Claude\"").unwrap_err().contains("deepseek、kimi、openai"));
         assert!(read(&luna.replace("cheap", "a/b")).unwrap_err().contains("prompts/"));
     }
 

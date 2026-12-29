@@ -54,7 +54,7 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 
 ### [model]
 
-- `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
+- `provider` (`"openai"`): which model works. `openai`, `deepseek`, `kimi`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
 - `quick` (GPT false, DeepSeek true): open apps with a separate request without a screenshot, about 0.5 s faster.
 - `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
@@ -64,15 +64,22 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 ### [provider.openai] and [provider.deepseek]
 
 - `auth` (`"api_key"`): GPT only. `chatgpt` uses a ChatGPT plan; the user signs in in the settings window first.
-- `model` (`"gpt-6.1-terra"`, `"deepseek-flash"`): the model. It must be able to see images.
-- `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Higher is slower.
+- `model` (`"gpt-6.1-terra"`, `"deepseek-flash"`, `"kimi-k3.2-flash"`): the model. It must be able to see images. Kimi also offers `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` and a custom model ID in the settings window.
+- `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Kimi: `low`, `medium`, `high`, sent as the top-level `reasoning_effort` field. Higher is slower.
 - `think` (`"medium"`, `"high"`): how long it thinks before the first step when that needs a plan. `none` turns it off.
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode.
 - `small_height` (600, 0): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes.
-- `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek is sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
+- `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek and Kimi are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
-- `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek only, nothing is sent while nobody speaks.
-- `transcribe` (`"openai"`, `"deepseek"`): who writes down what is said. Not used with `live = "gpt-live-1.2"`.
+- `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek, or for Kimi when the selected fallback is DeepSeek, nothing is sent while nobody speaks. Kimi can likewise use `"openai"` for its OpenAI transcription fallback.
+- `transcribe` (`"openai"`, `"deepseek"`): who writes down what is said. Not used with `live = "gpt-live-1.2"`. For Kimi this is the fallback chosen in Settings > Account and defaults to `deepseek`.
+
+Kimi (Moonshot AI):
+
+- `url` defaults to `https://api.moonshot.ai/v1` (Global); the settings window can switch it to `https://api.moonshot.cn/v1` (China).
+- `key_env` defaults to `MOONSHOT_API_KEY`. The settings window never writes the key to `settings.toml`: it seals it with Windows DPAPI in `%USERPROFILE%\.sayhand\MOONSHOT_API_KEY.dat`. Environment variables and `.env` remain supported as fallbacks.
+- Kimi uses OpenAI-compatible Chat Completions at `<url>/chat/completions`. Images are sent as base64 data URIs, all `tools`, `tool_calls` and tool results are retained in the full conversation, and sampling fields such as `temperature`, `top_p`, `presence_penalty` and `frequency_penalty` are omitted.
+- `transcribe` accepts `deepseek` or `openai`; each needs its own API key. Kimi itself is not a transcription service.
 
 DeepSeek only:
 
@@ -87,7 +94,7 @@ DeepSeek only:
 
 ### A model of your own
 
-Choose any name and write `[provider.<name>]` with `api = "openai"` or `"deepseek"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
+Choose any name and write `[provider.<name>]` with `api = "openai"`, `"deepseek"` or `"kimi"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
 
 ### [live]
 
@@ -160,10 +167,10 @@ These go by the estimated cost, not by the bill.
 
 - `dir` (`"logs"`): where the logs are, relative to `settings.toml`.
 - `text` (false): write what was said and typed into the log.
-- `thoughts` (false): write what DeepSeek thinks into the log. That includes what is on the screen.
+- `thoughts` (false): write what DeepSeek or Kimi thinks into the log. That includes what is on the screen.
 - `keep_days` (14): how many days logs are kept. 0: for ever.
 - `max_total_mb` (200): delete the oldest logs beyond so many MB. 0: no limit.
 
 ## Prompts
 
-`prompts\openai\`, `prompts\deepseek\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the preferences are enough, so there is rarely a reason to edit the prompts.
+`prompts\openai\`, `prompts\deepseek\`, `prompts\kimi\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the preferences are enough, so there is rarely a reason to edit the prompts.

@@ -15,7 +15,7 @@
 - **不挑软件。** 只看截图、只发键鼠操作，不装浏览器插件，也不读取控件信息。
 - **平时没有窗口。** 只有屏幕顶部一个小球，做事时旁边显示任务名称和停止按钮。
 
-用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）和 DeepSeek，也可以接入其他兼容 Responses API 的服务。
+用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）、DeepSeek 和 Kimi（Moonshot AI），也可以接入其他兼容 Responses 或 Chat Completions API 的服务。
 
 > [!WARNING]
 > 语言模型会实际操作你的电脑，可能看错、点错。屏幕截图和你说的话会发给你选择的模型服务商。请先阅读[安全](#安全)和[隐私](#隐私)。
@@ -37,6 +37,7 @@
 | | 怎么连接 | 说话需要什么 |
 |---|---|---|
 | DeepSeek | 点“获取 API Key”，在打开的网页里登录并创建一个 key，复制后回来点“粘贴”，再点“连接” | 不需要别的 |
+| Kimi | 点“获取 API Key”，登录 Moonshot 开放平台创建 key，回来粘贴并连接；在“账号 → Kimi”里选模型、国际站或国内站、推理强度及转写兜底 | 按住说话的文字输入不需要额外账号；语音转写选 DeepSeek 要 DeepSeek key，选 OpenAI 要 OpenAI key |
 | ChatGPT 订阅（Plus、Pro） | 点“使用 ChatGPT 继续”，在浏览器里登录 | 订阅不包含语音，另外连接一个 OpenAI 或 DeepSeek 的 API key；否则只能打字 |
 | OpenAI API | 和 DeepSeek 一样 | 不需要别的 |
 
@@ -169,7 +170,7 @@ API key 按用量收费，和 ChatGPT 订阅分开计算，账户里要有余额
 按以下顺序查找：
 
 1. 设置窗口里填的 key，保存在 `%USERPROFILE%\.sayhand\<变量名>.dat`。在那里断开后，下面几处的同名 key 也不再使用
-2. 环境变量 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，名称可用 `key_env` 修改
+2. 环境变量 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 或 `MOONSHOT_API_KEY`，名称可用 `key_env` 修改；在设置窗口连接 Kimi 时，Key 只以 Windows DPAPI 密文保存为 `%USERPROFILE%\.sayhand\MOONSHOT_API_KEY.dat`
 3. 注册表中的用户环境变量，刚设置的变量不用重开终端
 4. `settings.toml` 旁边的 `.env` 文件，格式见 [.env.example](.env.example)
 
@@ -235,4 +236,4 @@ SayHand 由 [Lenfaa（冷饭）](https://github.com/Lenfaa) 设计和开发。
 
 ## 许可证
 
-[MIT](LICENSE)。本项目与 OpenAI、DeepSeek 无关联，也未获其认可。产品名称归各自所有者。
+[MIT](LICENSE)。本项目与 OpenAI、DeepSeek、Moonshot AI 无关联，也未获其认可。产品名称归各自所有者。

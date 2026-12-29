@@ -15,7 +15,7 @@ Operate a Windows PC by voice. You say what you want; a model looks at screensho
 - **It works with any program.** It only sees screenshots and only sends mouse and keyboard input. No browser extension, no accessibility API.
 - **No window in your way.** There is only a small ball at the top of the screen. While it works, the name of the task and a stop button appear beside it.
 
-Written in Rust. Works with OpenAI (an API key or a ChatGPT plan) and DeepSeek; other services with a compatible Responses API can be added.
+Written in Rust. Works with OpenAI (an API key or a ChatGPT plan), DeepSeek and Kimi (Moonshot AI); other services with a compatible Responses or Chat Completions API can be added.
 
 > [!WARNING]
 > A language model operates your PC for real. It can misread the screen and click the wrong thing. Screenshots and what you say are sent to the model provider you choose. Read [Safety](#safety) and [Privacy](#privacy) first.
@@ -37,6 +37,7 @@ You need one of these accounts:
 | | How to connect | Needed for speech |
 |---|---|---|
 | DeepSeek | Click "Get an API key", sign in on the page that opens and create a key. Copy it, come back, click "Paste", then "Connect" | nothing else |
+| Kimi | Click "Get an API key", sign in to the Moonshot platform and create a key, then paste and connect. Under Account → Kimi choose the model, Global or China endpoint, reasoning effort and transcription fallback | typing by holding the talk key needs no extra account; speech transcription needs a DeepSeek key for DeepSeek or an OpenAI key for OpenAI |
 | ChatGPT plan (Plus, Pro) | Click "Continue with ChatGPT" and sign in in your browser | Speech is not part of the plan. Connect an OpenAI or DeepSeek API key as well, otherwise you can only type |
 | OpenAI API | as with DeepSeek | nothing else |
 
@@ -165,7 +166,7 @@ With `sayhand.com` beside `sayhand.exe`, it can be used in a terminal:
 In this order:
 
 1. The key entered in the settings window, stored in `%USERPROFILE%\.sayhand\<variable>.dat`. Once disconnected there, keys of the same name in the places below are not used either
-2. The environment variable `OPENAI_API_KEY` or `DEEPSEEK_API_KEY`; `key_env` changes the name
+2. The environment variable `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` or `MOONSHOT_API_KEY`; `key_env` changes the name. A Kimi key entered in the settings window is stored only as Windows DPAPI ciphertext in `%USERPROFILE%\.sayhand\MOONSHOT_API_KEY.dat`
 3. The user environment in the registry, so a variable set a moment ago works without a new terminal
 4. A `.env` file beside `settings.toml`, see [.env.example](.env.example)
 
@@ -231,4 +232,4 @@ SayHand was designed and developed by [Lenfaa](https://github.com/Lenfaa).
 
 ## License
 
-[MIT](LICENSE). Not affiliated with or endorsed by OpenAI or DeepSeek. Product names belong to their owners.
+[MIT](LICENSE). Not affiliated with or endorsed by OpenAI, DeepSeek or Moonshot AI. Product names belong to their owners.

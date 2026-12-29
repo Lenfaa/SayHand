@@ -40,7 +40,7 @@ pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, bod
 
 async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
     let send = |url: String| http.post(url).header(AUTHORIZATION, auth.clone()).header(CONTENT_TYPE, "application/json").body(body.clone()).send();
-    let usual = to.at("responses");
+    let usual = to.at(if crate::chat::Dialect::of(to.api).is_some() { "chat/completions" } else { "responses" });
     let Some(strict) = strict else { return send(usual).await };
     let r = send(strict).await?;
     // it is gone, or does not like how the functions are described; whatever else is wrong would be wrong at the other one as well
@@ -71,6 +71,53 @@ fn as_kept(message: &mut Value) {
     if let Some(parts) = parts(message) {
         parts.retain(|p| p.get(ONCE).is_none());
     }
+}
+
+/// One Chat Completions request that does not belong to the long conversation (warm-up, a wish, or a benchmark). Its stream
+/// is translated to the same internal events as a conversation request, in the dialect of the provider.
+pub fn once_chat(to: &Provider, auth: Auth, http: reqwest::Client, body: Value) -> Result<Answer> {
+    let d = crate::chat::Dialect::of(to.api).context("该提供商不走 Chat Completions")?;
+    let (tx, events) = mpsc::unbounded_channel();
+    let wire = crate::chat::wire(d, &body);
+    let to = to.clone();
+    tokio::spawn(async move {
+        let went = async {
+            let r = post(&http, &to, &auth.header().await?, wire.to_string().into()).await?;
+            if !r.status().is_success() {
+                bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
+            }
+            let (mut buf, mut stream, mut tr) = (vec![], r.bytes_stream(), crate::chat::Stream::new(d));
+            while let Some(chunk) = stream.next().await {
+                buf.extend_from_slice(&chunk?);
+                while let Some(p) = buf.iter().position(|&c| c == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=p).collect();
+                    let text = String::from_utf8_lossy(&line);
+                    let events = if matches!(text.trim(), "data: [DONE]" | "data:[DONE]") {
+                        tr.finish()
+                    } else if let Some(v) = crate::vision::sse_json(&line) {
+                        tr.feed(&v)
+                    } else {
+                        vec![]
+                    };
+                    for v in events {
+                        if tx.send(v).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            for v in tr.finish() {
+                if tx.send(v).is_err() {
+                    return Ok(());
+                }
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = went.await {
+            let _ = tx.send(json!({"type":"error", "message": auth.redact(&format!("{e:#}"))}));
+        }
+    });
+    Ok(Answer { lane: "once".into(), events })
 }
 
 #[derive(Default)]
@@ -258,6 +305,9 @@ impl Line {
 
     /// One request with all that was said before it.
     fn tell_all(&self, (http, to): &(reqwest::Client, Provider), number: u64, mut body: Value) -> Result<Answer> {
+        if crate::chat::Dialect::of(to.api).is_some() {
+            return self.tell_all_chat(http, to, number, body);
+        }
         let (tx, events) = mpsc::unbounded_channel();
         let b = body.as_object_mut().context("请求格式错误")?;
         let (from, new) = (b.remove("previous_response_id"), b.remove("input"));
@@ -309,6 +359,88 @@ impl Line {
             };
             if let Err(e) = went.await {
                 let _ = tx.send(json!({"type": "error", "message": me.auth.redact(&format!("{e:#}"))}));
+            }
+        });
+        Ok(Answer { lane, events })
+    }
+
+    /// Kimi remembers nothing and speaks Chat Completions: keep the Responses-shaped transcript here, turn the whole
+    /// of it into Chat messages for each request, and translate the streamed chunks back for `vision.rs`.
+    fn tell_all_chat(&self, http: &reqwest::Client, to: &Provider, number: u64, mut body: Value) -> Result<Answer> {
+        let d = crate::chat::Dialect::of(to.api).context("该提供商不走 Chat Completions")?;
+        let (tx, events) = mpsc::unbounded_channel();
+        let b = body.as_object_mut().context("请求格式错误")?;
+        let (from, new) = (b.remove("previous_response_id"), b.remove("input"));
+        let (mut said, lane) = {
+            let mut s = self.state.lock().unwrap();
+            if s.number != number {
+                bail!("之前的对话已失效");
+            }
+            s.turn += 1;
+            let before = match from.as_ref().and_then(Value::as_str) {
+                Some(id) => s.told.iter().find(|t| t.0 == id).context("之前的对话已失效")?.1.clone(),
+                None => vec![],
+            };
+            (before, format!("lane-{}", s.turn))
+        };
+        let before = said.iter().map(|s| serde_json::from_str::<Value>(s)).collect::<Result<Vec<_>, _>>().context("之前的对话格式错误")?;
+        let new: Vec<Value> = match new {
+            Some(Value::Array(a)) => a,
+            Some(Value::String(s)) => vec![json!({"role":"user", "content":s})],
+            Some(Value::Null) | None => vec![],
+            Some(v) => vec![v],
+        };
+        let mut sent = new.clone();
+        sent.iter_mut().for_each(as_sent);
+        let mut whole = before;
+        whole.extend(sent);
+        let base = Value::Object(b.clone());
+        let wire = crate::chat::wire_items(d, &base, &whole);
+        let mut keep_new = new;
+        keep_new.iter_mut().for_each(as_kept);
+        said.extend(keep_new.into_iter().map(|i| Arc::<str>::from(i.to_string())));
+        let (http, to, me) = (http.clone(), to.clone(), self.clone());
+        tokio::spawn(async move {
+            let went = async {
+                let r = post(&http, &to, &me.auth.header().await?, wire.to_string().into()).await?;
+                if !r.status().is_success() {
+                    bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
+                }
+                let (mut buf, mut stream, mut tr) = (vec![], r.bytes_stream(), crate::chat::Stream::new(d));
+                while let Some(chunk) = stream.next().await {
+                    buf.extend_from_slice(&chunk?);
+                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=p).collect();
+                        let text = String::from_utf8_lossy(&line);
+                        let events = if matches!(text.trim(), "data: [DONE]" | "data:[DONE]") {
+                            tr.finish()
+                        } else if let Some(v) = crate::vision::sse_json(&line) {
+                            tr.feed(&v)
+                        } else {
+                            vec![]
+                        };
+                        for v in events {
+                            if v["type"] == "response.completed" {
+                                me.keep(number, &v["response"], std::mem::take(&mut said));
+                            }
+                            if tx.send(v).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                for v in tr.finish() {
+                    if v["type"] == "response.completed" {
+                        me.keep(number, &v["response"], std::mem::take(&mut said));
+                    }
+                    if tx.send(v).is_err() {
+                        return Ok(());
+                    }
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = went.await {
+                let _ = tx.send(json!({"type":"error", "message": me.auth.redact(&format!("{e:#}"))}));
             }
         });
         Ok(Answer { lane, events })
@@ -510,4 +642,106 @@ pub mod tests {
         assert!(connected(&l).await > n && l.ask(n, json!({}), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn kimi_sends_chat_completions_and_keeps_the_full_tool_call_context() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = seen.clone();
+        let sse = |events: Vec<Value>| {
+            let mut body = events.into_iter().map(|e| format!("data: {e}\n\n")).collect::<String>();
+            body.push_str("data: [DONE]\n\n");
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body)
+        };
+        let first = sse(vec![
+            json!({"id":"chat-1", "choices":[{"index":0, "delta":{"role":"assistant", "reasoning_content":"one step", "tool_calls":[{"index":0, "id":"call_1", "type":"function", "function":{"name":"act", "arguments":"{\"steps\":[{\"do\":\"done\"}]}"}}]}, "finish_reason":"tool_calls"}], "usage":null}),
+            json!({"id":"chat-1", "choices":[], "usage":{"prompt_tokens":100, "completion_tokens":20, "prompt_tokens_details":{"cached_tokens":30}, "completion_tokens_details":{"reasoning_tokens":5}}}),
+        ]);
+        let second = sse(vec![json!({"id":"chat-2", "choices":[{"index":0, "delta":{"role":"assistant", "content":"finished"}, "finish_reason":"stop"}], "usage":{"prompt_tokens":120, "completion_tokens":3}})]);
+        let script = Arc::new(Mutex::new(Vec::from([first, second])));
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![];
+                let mut tmp = [0u8; 4096];
+                let (end, len) = loop {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buf[..h]);
+                    let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break (h, len);
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let path = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+                let body: Value = serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                log.lock().unwrap().push((path, body));
+                let answer = script.lock().unwrap().remove(0);
+                s.write_all(answer.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("sayhand-kimi-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut provider = crate::config::Config::delivered().named(crate::config::KIMI).unwrap();
+        provider.url = format!("{base}/v1");
+        let line = Line::telling_all(provider.clone(), Auth::Key(crate::key::Key::fake("test-key")), Log::open(&dir, true).unwrap(), crate::vision::client().unwrap());
+        let n = line.number().unwrap();
+        let instructions = "system";
+        let tools = json!([{"type":"function", "name":"act", "description":"steps", "parameters":{"type":"object"}}]);
+        let first_body = json!({"model":provider.model, "stream":true, "reasoning_effort":"high", "tool_choice":"required", "instructions":instructions, "tools":tools,
+            "input":[{"role":"user", "content":[{"type":"input_text", "text":"look"}, {"type":"input_image", "image_url":"data:image/jpeg;base64,QUJD"}]}]});
+        let mut a = line.ask(n, first_body.clone(), None).unwrap();
+        let mut events = vec![];
+        while let Some(v) = tokio::time::timeout(Duration::from_secs(3), a.events.recv()).await.unwrap() {
+            let over = v["type"] == "response.completed";
+            events.push(v);
+            if over {
+                break;
+            }
+        }
+        let end = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(end["response"]["id"], json!("chat-1"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "call_1"));
+
+        let second_body = json!({"model":provider.model, "stream":true, "reasoning_effort":"high", "tool_choice":"required", "instructions":instructions, "tools":tools,
+            "previous_response_id":"chat-1", "input":[{"type":"function_call_output", "call_id":"call_1", "output":"done"}]});
+        let mut b = line.ask(n, second_body, None).unwrap();
+        while let Some(v) = tokio::time::timeout(Duration::from_secs(3), b.events.recv()).await.unwrap() {
+            if v["type"] == "response.completed" {
+                assert_eq!(v["response"]["id"], json!("chat-2"));
+                break;
+            }
+        }
+        server.await.unwrap();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|(path, _)| path == "/v1/chat/completions"));
+        for (_, q) in &seen {
+            for k in crate::kimi::FIXED_SAMPLING {
+                assert!(q.get(k).is_none(), "{k}");
+            }
+            assert_eq!(q["reasoning_effort"], json!("high"));
+            assert!(q.get("input").is_none() && q.get("instructions").is_none());
+        }
+        let (_, one) = &seen[0];
+        assert_eq!(one["messages"][0], json!({"role":"system", "content":"system"}));
+        assert_eq!(one["messages"][1]["content"][1]["image_url"]["url"], json!("data:image/jpeg;base64,QUJD"));
+        assert_eq!(one["tools"][0]["function"]["name"], json!("act"));
+        let (_, two) = &seen[1];
+        assert_eq!(two["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(two["messages"][2]["role"], json!("assistant"));
+        assert_eq!(two["messages"][2]["reasoning_content"], json!("one step"));
+        assert_eq!(two["messages"][2]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(two["messages"][2]["tool_calls"][0]["function"]["arguments"], json!("{\"steps\":[{\"do\":\"done\"}]}"));
+        assert_eq!(two["messages"][3], json!({"role":"tool", "tool_call_id":"call_1", "content":"done"}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

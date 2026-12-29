@@ -22,6 +22,7 @@ macro_rules! originals {
 
 const FOR_OPENAI: [Text; 4] = originals!["openai": "system.md", "quick.md", "tools.toml", "notes.toml"];
 const FOR_DEEPSEEK: [Text; 4] = originals!["deepseek": "system.md", "quick.md", "tools.toml", "notes.toml"];
+const FOR_KIMI: [Text; 4] = originals!["kimi": "system.md", "quick.md", "tools.toml", "notes.toml"];
 const FOR_LIVE: [Text; 3] = originals!["live": "watch.md", "listen.md", "questions.toml"];
 const SETTINGS_TEXT: &str = include_str!("../defaults/settings.toml");
 
@@ -44,7 +45,11 @@ const ENGLISH: &str = "english";
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
-    if api == Api::OpenAi { &FOR_OPENAI } else { &FOR_DEEPSEEK }
+    match api {
+        Api::OpenAi => &FOR_OPENAI,
+        Api::DeepSeek => &FOR_DEEPSEEK,
+        Api::Kimi => &FOR_KIMI,
+    }
 }
 
 /// One of ours, as it was delivered.
@@ -253,7 +258,7 @@ impl Home {
     /// do the lines of the settings that were never changed. Returns what was done, for the user.
     pub fn prepare(&self) -> Result<Vec<String>> {
         let mut back = self.put(SETTINGS, SETTINGS_TEXT)?;
-        for (folder, all) in [(Api::OpenAi.name(), &FOR_OPENAI[..]), (Api::DeepSeek.name(), &FOR_DEEPSEEK), (LIVE, &FOR_LIVE)] {
+        for (folder, all) in [(Api::OpenAi.name(), &FOR_OPENAI[..]), (Api::DeepSeek.name(), &FOR_DEEPSEEK), (Api::Kimi.name(), &FOR_KIMI), (LIVE, &FOR_LIVE)] {
             back.extend(self.put_all(folder, all)?);
         }
         for (name, text) in GUIDES {
@@ -482,7 +487,7 @@ mod tests {
     #[test]
     fn files_are_put_there_and_what_the_user_wrote_is_kept() {
         let h = folder("home");
-        assert_eq!(h.prepare().unwrap().len(), 12);
+        assert_eq!(h.prepare().unwrap().len(), 16);
         let read = |b: &str| h.prompts(b, Api::named(b).unwrap()).unwrap();
         assert_eq!((read("openai"), read("deepseek")), (Prompts::default(), Prompts::of(Api::DeepSeek)), "as they are delivered, line ends and all");
         let main = h.0.join(PROMPTS).join("deepseek").join("system.md");

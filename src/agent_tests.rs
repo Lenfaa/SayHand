@@ -49,10 +49,10 @@ fn rig(name: &str) -> Rig {
         let r = |a: &annotate::Rf| crate::frame::Rect { x0: a[0] as i32, y0: a[1] as i32, x1: a[2] as i32 + 1, y1: a[3] as i32 + 1 };
         ours.set_ours(&areas.iter().map(r).collect::<Vec<_>>())
     });
-    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
+    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, sys_transcriber: None, memory: None });
     a.greeted -= Duration::from_secs(10);
     let (audio_tx, _) = mpsc::unbounded_channel();
-    a.session = Some(Session { id: 1, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
+    a.session = Some(Session { id: 1, stop: None, audio_tx, _audio: None, _screen: None, sys_audio: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
     Rig { a, jobs, _ev, dir }
 }
 
@@ -2943,7 +2943,7 @@ async fn words_a_live_connection_later_are_still_part_of_it() {
     r.a.on_listen(ListenEv::Down { error: None });
     assert!(r.a.session.is_none());
     let (audio_tx, _) = mpsc::unbounded_channel();
-    r.a.session = Some(Session { id: 2, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
+    r.a.session = Some(Session { id: 2, stop: None, audio_tx, _audio: None, _screen: None, sys_audio: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
     r.talk("然后是第二步，");
     later_on(&mut r, 1000);
     assert_eq!(r.asked(), Some("meanwhile"));
@@ -3355,4 +3355,139 @@ async fn well_then_ends_only_what_has_no_name() {
     r.talk("好了");
     r.silence(500);
     assert!(r.a.task.steps.is_empty());
+}
+
+#[tokio::test]
+async fn sys_audio_replaces_ahead_flight_and_triggers_on_silence_and_meanwhile() {
+    let (url, mut got) = crate::transcriber::tests::stand_in(|_, _| (200, r#"{"text":"视频说先点设置"}"#.into())).await;
+    let transcriber = Arc::new(crate::transcriber::Transcriber::new(
+        crate::transcriber::tests::to(crate::config::Api::OpenAi, &url),
+        crate::key::Key::fake("k"),
+    ).unwrap());
+    let mut r = rig("sys-audio-p0-1");
+    r.a.cfg.audio.capture_system = true;
+    r.a.sys_transcriber = Some(transcriber);
+    let speech = crate::transcriber::tests::speech(0.5);
+    r.a.session.as_mut().unwrap().sys_audio = Some(crate::sys_audio::SystemAudioCapturer::fake_for_test(
+        crate::sys_audio::SysAudioConfig::default(),
+        &speech,
+    ));
+
+    // P0-1: when an `ahead` flight exists without system audio, `go_ahead` must discard it so the caller re-asks with system audio.
+    r.a.task.heard = "照刚才视频说的办".into();
+    let frame = r.a.store.latest().unwrap();
+    let basis = Basis { frame: frame.clone(), foreground: 0, marks: 0, insist: false };
+    let known = Known { task: r.a.task.id, heard: r.a.task.heard.len(), steps: 0, frame, sharp: true, page: 0, back: false, think: false, open: false, awaits: false, clearing: false, preferences: "".into(), asked: Instant::now() };
+    let mut ahead_f = Flight::new(AHEAD, basis, known, false, None);
+    ahead_f.ahead = Some(vec![]);
+    r.a.flights.insert(99, ahead_f);
+    assert!(r.a.has_fresh_sys_audio());
+    assert!(!r.a.go_ahead(r.a.task.heard.len()), "must not reuse audio-less ahead flight when fresh system audio exists");
+    assert!(!r.a.flights.contains_key(&99));
+
+    // P0-1: `"silence"` and `"meanwhile"` triggers must grab system audio cleanly without polluting `task.heard`.
+    let (fut, pending) = r.a.grab_sys_audio("silence").expect("silence must trigger sys_audio");
+    assert_eq!(fut.await.as_deref(), Some("视频说先点设置"));
+    assert!(!pending.load(Ordering::Acquire));
+    assert!(got.recv().await.is_some());
+    assert_eq!(r.a.task.heard, "照刚才视频说的办", "system audio must never enter task.heard");
+    assert!(!r.a.has_fresh_sys_audio(), "consumed audio must not trigger duplicate transcription");
+
+    // Re-inject fresh audio and verify `"meanwhile"` also triggers.
+    r.a.session.as_mut().unwrap().sys_audio = Some(crate::sys_audio::SystemAudioCapturer::fake_for_test(
+        crate::sys_audio::SysAudioConfig::default(),
+        &speech,
+    ));
+    let (fut2, _) = r.a.grab_sys_audio("meanwhile").expect("meanwhile must trigger sys_audio");
+    assert_eq!(fut2.await.as_deref(), Some("视频说先点设置"));
+}
+
+#[tokio::test]
+async fn sys_audio_prevents_hedge_and_plain_during_transcription() {
+    let mut r = rig("sys-audio-p0-2");
+    r.a.cfg.model.hedge_ms = 50;
+    r.a.cfg.provider.plain_after_ms = 50;
+    r.a.task.heard = "照视频说的做".into();
+    let frame = r.a.store.latest().unwrap();
+    let basis = Basis { frame: frame.clone(), foreground: 0, marks: 0, insist: false };
+    let known = Known { task: r.a.task.id, heard: r.a.task.heard.len(), steps: 0, frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: false, awaits: false, clearing: false, preferences: "".into(), asked: Instant::now() };
+    let pending = Arc::new(AtomicBool::new(true));
+    let mut f = Flight::new("speech", basis, known, false, None);
+    f.ask = Some(Ask { frame: Some(frame), size: (64, 36), ..Ask::quick("x".into(), (false, false)) });
+    f.sys_audio_pending = Some(pending.clone());
+    // Age the flight past both hedge_ms and plain_after_ms while transcription is still pending
+    f.t0 = Instant::now() - Duration::from_millis(200);
+    f.heard_of = f.t0;
+    r.a.flights.insert(7, f);
+
+    r.a.on_tick();
+    assert_eq!(r.a.flights.len(), 1, "must not launch hedge or plain retry while awaiting sys_audio");
+    assert!(!r.a.flights[&7].hedged);
+
+    // Once transcription finishes and the vision request actually takes > hedge_ms, normal hedging resumes.
+    pending.store(false, Ordering::Release);
+    r.a.flights.get_mut(&7).unwrap().t0 = Instant::now() - Duration::from_millis(200);
+    r.a.flights.get_mut(&7).unwrap().heard_of = Instant::now() - Duration::from_millis(200);
+    r.a.on_tick();
+    assert!(r.a.flights[&7].hedged, "hedge resumes normally after sys_audio completes");
+}
+
+#[tokio::test]
+async fn sys_audio_is_inherited_by_afresh_and_hedge_without_rebilling() {
+    use futures_util::FutureExt;
+    let mut r = rig("sys-audio-afresh");
+    r.a.cfg.provider.twice = true;
+    r.a.task.heard = "听第二个视频".into();
+    let frame = r.a.store.latest().unwrap();
+    let basis = Basis { frame: frame.clone(), foreground: 0, marks: 0, insist: false };
+    let known = Known { task: r.a.task.id, heard: r.a.task.heard.len(), steps: 0, frame, sharp: true, page: 0, back: false, think: false, open: false, awaits: false, clearing: false, preferences: "".into(), asked: Instant::now() };
+    let pending = Arc::new(AtomicBool::new(true));
+    let shared: crate::vision::SysAudioFuture = async { Some("第二个视频解说".to_string()) }.boxed().shared();
+    let mut f = Flight::new("speech", basis, known, false, None);
+    f.sys_audio_pending = Some(pending.clone());
+    f.sys_audio = Some(shared);
+    r.a.flights.insert(11, f);
+
+    // While transcription is pending, ask_afresh must not launch a racing request.
+    r.a.ask_afresh(Instant::now() + Duration::from_secs(1));
+    assert_eq!(r.a.flights.len(), 1);
+
+    // Even after transcription completes, AFRESH / hedge inherit the same shared system audio future.
+    pending.store(false, Ordering::Release);
+    let (inherited_afresh, _) = r.a.inherit_sys_audio(AFRESH).expect("afresh inherits sys_audio");
+    assert_eq!(inherited_afresh.await.as_deref(), Some("第二个视频解说"));
+    let (inherited_hedge, _) = r.a.inherit_sys_audio("hedge").expect("hedge inherits sys_audio");
+    assert_eq!(inherited_hedge.await.as_deref(), Some("第二个视频解说"));
+}
+
+#[tokio::test]
+async fn sys_audio_skips_quick_and_survives_picture_outdated() {
+    let (url, _got) = crate::transcriber::tests::stand_in(|_, _| (200, r#"{"text":"美国综艺骗局解说"}"#.into())).await;
+    let transcriber = Arc::new(crate::transcriber::Transcriber::new(
+        crate::transcriber::tests::to(crate::config::Api::OpenAi, &url),
+        crate::key::Key::fake("k"),
+    ).unwrap());
+    let mut r = rig("sys-audio-quick-outdated");
+    r.a.cfg.model.quick = true;
+    r.a.cfg.audio.capture_system = true;
+    r.a.sys_transcriber = Some(transcriber);
+    let speech = crate::transcriber::tests::speech(0.5);
+    r.a.session.as_mut().unwrap().sys_audio = Some(crate::sys_audio::SystemAudioCapturer::fake_for_test(
+        crate::sys_audio::SysAudioConfig::default(),
+        &speech,
+    ));
+    r.a.task.heard = "这个视频说了什么".into();
+
+    // With fresh system audio present, pure-text `ask_quick` must be skipped so it cannot preempt with stale `show_again`.
+    r.a.ask_quick(false);
+    assert!(r.a.flights.is_empty(), "ask_quick must not fire when fresh system audio is waiting");
+
+    // Grab system audio for the utterance, then simulate `picture_outdated` dropping all flights.
+    let (fut, _) = r.a.grab_sys_audio("speech").expect("grabs sys_audio");
+    assert_eq!(fut.await.as_deref(), Some("美国综艺骗局解说"));
+    r.a.flights.clear();
+
+    // Subsequent `screen` retry still inherits the transcribed system audio for the same utterance.
+    let (survived, _) = r.a.inherit_sys_audio("screen").expect("survives picture_outdated");
+    assert_eq!(survived.await.as_deref(), Some("美国综艺骗局解说"));
 }

@@ -4,7 +4,10 @@ use crate::audio::{self, AudioEv, Source};
 use crate::capture;
 use crate::config::{Config, at};
 use crate::listener::{ListenEv, Listener};
-use crate::vision::{Ask, Target as Pressed, Vision, Link, ModelEv, Place as From};
+use crate::vision::{Ask, Link, ModelEv, Place as From, SysAudioFuture, Target as Pressed, Vision};
+use crate::sys_audio::{SysAudioConfig, SystemAudioCapturer};
+use crate::transcriber::Transcriber;
+use futures_util::FutureExt;
 use crate::frame::{FULL, Frame, FrameStore, Rect, Settle};
 use crate::displays::{self, View};
 use crate::input_hook::{GuardEv, Touch};
@@ -24,7 +27,7 @@ use crate::crops::{self, Whole};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -601,6 +604,10 @@ struct Flight {
     unsure: Option<Vec<((u32, u32), ModelEv)>>,
     /// What it has thought so far, if that can be heard.
     thoughts: String,
+    /// True while background system audio transcription is still in flight before the vision request is sent.
+    sys_audio_pending: Option<Arc<AtomicBool>>,
+    /// Shared system audio future attached to this flight, so `afresh`/`hedge` retries inherit it without re-billing.
+    sys_audio: Option<SysAudioFuture>,
 }
 
 impl Drop for Flight {
@@ -676,7 +683,12 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new() }
+        Self { t0: now, why, basis, abort, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), sys_audio_pending: None, sys_audio: None }
+    }
+
+    /// True while this flight is still waiting for background system audio transcription.
+    fn waiting_sys_audio(&self) -> bool {
+        self.sys_audio_pending.as_ref().is_some_and(|p| p.load(Ordering::Acquire))
     }
 
     /// Only looks after the marks.
@@ -736,6 +748,7 @@ struct Session {
     audio_tx: mpsc::UnboundedSender<Vec<i16>>,
     _audio: Option<audio::Capture>,
     _screen: Option<capture::Capture>,
+    sys_audio: Option<SystemAudioCapturer>,
     up: bool,
     /// Live sees the screen as well; and what it should know about our work goes here.
     sees: bool,
@@ -776,6 +789,10 @@ pub struct Agent {
     pub tx: mpsc::UnboundedSender<Ev>,
     pub opts: Opts,
     hearing: Hearing,
+    sys_transcriber: Option<Arc<Transcriber>>,
+    /// In-flight/completed system audio for the current utterance `(task_id, heard_len, fut, pending)`,
+    /// kept until a visual flight wins so `picture_outdated` / `screen` / `retry` never drops it.
+    last_sys_audio: Option<(u64, usize, SysAudioFuture, Option<Arc<AtomicBool>>)>,
     /// Presses of the key to talk with whose words have not been passed on yet.
     talks: VecDeque<Talk>,
     /// The last recording that could not be written down.
@@ -901,6 +918,7 @@ pub struct Parts {
     pub ink: Ink,
     pub opts: Opts,
     pub hearing: Hearing,
+    pub sys_transcriber: Option<Arc<Transcriber>>,
     pub memory: Option<crate::memory::Memory>,
 }
 
@@ -918,7 +936,7 @@ fn usual_text(screen: (u32, u32), scale: f32, sent: (u32, u32)) -> String {
 impl Agent {
     pub fn new(p: Parts) -> Self {
         let now = Instant::now();
-        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
+        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, sys_transcriber, memory } = p;
         let practice = !opts.execute && opts.sim.is_none();
         let news = tx.clone();
         let tracker = Tracker::start(store.clone(), ink.watch.clone(), move |n| news.send(Ev::Track(n)).is_ok());
@@ -940,6 +958,8 @@ impl Agent {
             session: None,
             task: Task::new(1, matches!(hearing, Hearing::Held(_))),
             hearing,
+            sys_transcriber,
+            last_sys_audio: None,
             talks: VecDeque::new(),
             unwritten: None,
             typing: String::new(),
@@ -1248,12 +1268,29 @@ impl Agent {
         }
         let id = self.next_id();
         let ((stop, stop_rx), (audio_tx, audio_rx), (notes, notes_rx)) = (oneshot::channel(), mpsc::unbounded_channel(), mpsc::unbounded_channel());
-        let mut s = Session { id, stop: Some(stop), audio_tx, _audio: None, _screen: None, up: false, sees: false, notes };
+        let mut s = Session { id, stop: Some(stop), audio_tx, _audio: None, _screen: None, sys_audio: None, up: false, sees: false, notes };
         if !self.whole() && (matches!(self.opts.source, Source::Mic(_)) || self.opts.early_audio) && !self.open_audio(&mut s) {
             return;
         }
         if self.opts.sim.is_none() {
             s._screen = Some(capture::start(self.store.clone(), self.cfg.screen.fps, self.view.clone()));
+            if self.cfg.audio.capture_system && let Some(t) = &self.sys_transcriber {
+                match SystemAudioCapturer::start(SysAudioConfig { buffer_secs: self.cfg.audio.system_buffer_secs, rms_threshold: self.cfg.audio.system_rms_threshold }) {
+                    Ok(c) => {
+                        self.log.ev("sys_audio_open", json!({"name": c.info().name, "rate": c.info().rate, "channels": c.info().channels, "format": c.info().format}));
+                        say!("系统音频：{}", c.info());
+                        s.sys_audio = Some(c);
+                        if matches!(self.hearing, Hearing::Always { .. }) {
+                            let t = t.clone();
+                            tokio::spawn(async move { t.warm().await });
+                        }
+                    }
+                    Err(e) => {
+                        self.log.ev("sys_audio_err", json!({"stage": "open", "error": format!("{e:#}")}));
+                        say!("系统音频采集不可用（已降级关闭）：{e:#}");
+                    }
+                }
+            }
         }
         if let Some((live, key, http)) = self.always() {
             let listener = Listener {
@@ -1763,6 +1800,87 @@ impl Agent {
 
     // ---- asking the model ----
 
+    /// Non-destructive check for fresh, above-threshold system playback audio (used to avoid reusing audio-less `ahead` flights).
+    pub(super) fn has_fresh_sys_audio(&self) -> bool {
+        self.cfg.audio.capture_system
+            && self.sys_transcriber.is_some()
+            && self.session.as_ref().and_then(|s| s.sys_audio.as_ref()).is_some_and(|c| c.has_fresh_audio())
+    }
+
+    /// Returns an in-flight/completed system audio future for the current utterance,
+    /// so `afresh` / `hedge` / `screen` / `retry` never race ahead without `<system_audio>` or bill ASR twice,
+    /// even if `picture_outdated` already cleared `self.flights`.
+    fn inherit_sys_audio(&self, why: &'static str) -> Option<(SysAudioFuture, Option<Arc<AtomicBool>>)> {
+        if !matches!(why, AFRESH | "hedge" | "screen" | "retry") {
+            return None;
+        }
+        let len = self.task.heard.len();
+        if let Some((f, p)) = self
+            .flights
+            .values()
+            .rev()
+            .find(|f| !f.quick && f.known.task == self.task.id && f.known.heard == len && f.sys_audio.is_some())
+            .and_then(|f| Some((f.sys_audio.clone()?, f.sys_audio_pending.clone())))
+        {
+            return Some((f, p));
+        }
+        self.last_sys_audio
+            .as_ref()
+            .filter(|(tid, hlen, _, _)| *tid == self.task.id && *hlen == len)
+            .map(|(_, _, f, p)| (f.clone(), p.clone()))
+    }
+
+    /// Captures and asynchronously transcribes recent system playback audio on user command triggers.
+    /// Returns a `Shared` future (so `twin`/`plain` retries never bill twice) and an in-flight flag
+    /// that pauses `hedge_ms` / `plain_after_ms` until transcription finishes.
+    fn grab_sys_audio(&mut self, why: &'static str) -> Option<(SysAudioFuture, Arc<AtomicBool>)> {
+        if !self.cfg.audio.capture_system
+            || self.task.open
+            || !matches!(why, "speech" | "live" | "new words" | "correction" | "silence" | "meanwhile")
+        {
+            return None;
+        }
+        let transcriber = self.sys_transcriber.as_ref()?.clone();
+        let (pcm, rollback) = self.session.as_ref()?.sys_audio.as_ref()?.snapshot_recoverable()?;
+        let samples = pcm.len();
+        let (ledger, log) = (self.ledger.clone(), self.log.clone());
+        let pending = Arc::new(AtomicBool::new(true));
+        let pending_bg = pending.clone();
+        struct ClearFlag(Arc<AtomicBool>);
+        impl Drop for ClearFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let handle = tokio::spawn(async move {
+            let _done = ClearFlag(pending_bg);
+            let t0 = Instant::now();
+            match tokio::time::timeout(Duration::from_secs(5), transcriber.write_down(&pcm, &ledger, &log)).await {
+                Ok(Ok(text)) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    log.ev("sys_audio", json!({"ms": t0.elapsed().as_millis() as u64, "samples": samples, "chars": trimmed.chars().count()}));
+                    Some(trimmed.to_string())
+                }
+                Ok(Err(e)) => {
+                    rollback.rollback();
+                    log.ev("sys_audio_err", json!({"ms": t0.elapsed().as_millis() as u64, "samples": samples, "error": format!("{e:#}")}));
+                    None
+                }
+                Err(_) => {
+                    rollback.rollback();
+                    log.ev("sys_audio_err", json!({"ms": t0.elapsed().as_millis() as u64, "samples": samples, "error": "timeout"}));
+                    None
+                }
+            }
+        });
+        let shared = async move { handle.await.ok().flatten() }.boxed().shared();
+        self.last_sys_audio = Some((self.task.id, self.task.heard.len(), shared.clone(), Some(pending.clone())));
+        Some((shared, pending))
+    }
+
     /// The line for one long conversation, if there is to be one.
     fn line(&self) -> Option<&crate::conversation::Line> {
         let usable = self.line_failures < LINE_FAILURES || self.line_failed.elapsed() > LINE_PAUSE;
@@ -1873,18 +1991,29 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let ask = Ask { frame: Some(frame), back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let (sys_audio, sys_pending) = self
+            .grab_sys_audio(why)
+            .map(|(f, p)| (Some(f), Some(p)))
+            .or_else(|| self.inherit_sys_audio(why).map(|(f, p)| (Some(f), p)))
+            .unwrap_or((None, None));
+        let ask = Ask { frame: Some(frame), back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false, sys_audio: sys_audio.clone() };
         // what is asked while the user still talks waits for a word of its own
         let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD);
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
-            let id = self.next_id();
-            self.log.ev("twin", json!({"id": id, "of": id - 1}));
-            self.launch(id, why, ask.clone(), hold, basis.clone(), known.clone());
+            let twin_id = self.next_id();
+            self.log.ev("twin", json!({"id": twin_id, "of": twin_id - 1}));
+            self.launch(twin_id, why, ask.clone(), hold, basis.clone(), known.clone());
+            if let Some(f) = self.flights.get_mut(&twin_id) {
+                f.sys_audio_pending = sys_pending.clone();
+                f.sys_audio = sys_audio.clone();
+            }
         }
         let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         self.launch(id, why, ask, hold, basis, known);
         if let Some(f) = self.flights.get_mut(&id) {
             f.ask = again;
+            f.sys_audio_pending = sys_pending;
+            f.sys_audio = sys_audio;
         }
     }
 
@@ -1897,7 +2026,7 @@ impl Agent {
         if after.is_zero() || busy || self.flights.values().any(|f| f.plain || !f.quick && f.got) {
             return;
         }
-        let Some((&of, f)) = self.flights.iter_mut().rfind(|(_, f)| f.ask.is_some() && f.ahead.is_none() && f.t0.elapsed() > after) else { return };
+        let Some((&of, f)) = self.flights.iter_mut().rfind(|(_, f)| f.ask.is_some() && f.ahead.is_none() && !f.waiting_sys_audio() && f.t0.elapsed() > after) else { return };
         let (ms, why, mut ask, mut basis, mut known) = (f.t0.elapsed().as_millis() as u64, f.why, f.ask.take().expect("just looked"), f.basis.clone(), f.known.clone());
         // its twin was asked the same
         self.flights.values_mut().filter(|f| f.t0.elapsed() > after).for_each(|f| f.ask = None);
@@ -2300,7 +2429,7 @@ impl Agent {
     fn ask_afresh(&mut self, now: Instant) {
         let asked = || self.flights.values().filter(|f| !f.quick && !f.plain);
         let busy = self.acting.is_some() || self.marking.is_some() || self.paused.is_some() || self.confirm.is_some() || self.look.is_some() || self.held.is_some();
-        if !self.cfg.provider.twice || busy || asked().count() > 2 || asked().any(|f| f.looks() || f.used || f.ahead.is_some()) {
+        if !self.cfg.provider.twice || busy || asked().count() > 2 || asked().any(|f| f.looks() || f.used || f.ahead.is_some() || f.waiting_sys_audio()) {
             return;
         }
         let Some(newest) = asked().max_by_key(|f| f.t0) else { return };
@@ -2321,6 +2450,10 @@ impl Agent {
         let len = self.task.heard.len();
         let quick = || self.flights.values().filter(|f| f.quick);
         if !self.cfg.model.quick || self.session.is_none() || self.paused.is_some() || self.confirm.is_some() || self.acting.is_some() {
+            return;
+        }
+        // Pure text `quick` sees neither the screen nor `<system_audio>` and could preempt with stale `show_again`.
+        if self.has_fresh_sys_audio() || self.flights.values().any(|f| f.waiting_sys_audio() || f.sys_audio.is_some()) {
             return;
         }
         if quick().any(|f| f.known.heard == len) || self.task.trouble > 4 {
@@ -2373,6 +2506,9 @@ impl Agent {
         }
         let Some(f) = self.flights.get_mut(&id).filter(|f| !f.used) else { return false };
         f.won = true;
+        if !f.quick {
+            self.last_sys_audio = None;
+        }
         let (basis, plain, ms) = (f.basis.clone(), f.plain, f.t0.elapsed().as_millis() as u64);
         let left: Vec<_> = self.flights.iter().filter(|&(&k, f)| k != id && !f.quick).map(|(k, f)| f.so_far(*k, &self.log)).collect();
         if !left.is_empty() {
@@ -3763,11 +3899,16 @@ impl Agent {
                 let _ = tx.send(Ev::ScreenWaited(task));
             });
         }
+        // While a flight is still awaiting system audio transcription, do not count that wait against hedge_ms / plain_after_ms.
+        for f in self.flights.values_mut().filter(|f| f.waiting_sys_audio()) {
+            f.t0 = now;
+            f.heard_of = now;
+        }
         // a request without any output for too long gets a twin; whichever answers first counts
         let hedge = Duration::from_millis(self.cfg.model.hedge_ms);
         // one that can be heard thinking is not late
         let (ponders, heard) = (self.cfg.provider.ponders(), self.vision.lenient());
-        let late = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count();
+        let late = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && !f.waiting_sys_audio() && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count();
         if late > 0 && self.acting.is_none() {
             self.ask("hedge");
         }

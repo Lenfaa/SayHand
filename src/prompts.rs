@@ -39,6 +39,7 @@ const WHOLE: &str = "push_to_talk";
 const OPEN_TASK: &str = "open_task";
 const NO_OPEN_TASK: &str = "no_open_task";
 const MEMORY: &str = "memory";
+const SYSTEM_AUDIO: &str = "system_audio";
 const CHINESE: &str = "chinese";
 const ENGLISH: &str = "english";
 
@@ -79,6 +80,8 @@ pub struct Case {
     pub memory: bool,
     /// What was done is kept for some days, and can be looked up.
     pub records: bool,
+    /// Optional Windows system playback audio transcription is enabled.
+    pub system_audio: bool,
     /// The user reads English and not Chinese.
     pub english: bool,
 }
@@ -194,7 +197,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, TWICE, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH])?,
+            main: prompt(provider, own, "system.md", &[SMALL, TWICE, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, SYSTEM_AUDIO, CHINESE, ENGLISH])?,
             quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
             watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
             listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
@@ -206,7 +209,7 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english)])
+        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (SYSTEM_AUDIO, c.system_audio), (CHINESE, !c.english), (ENGLISH, c.english)])
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -360,7 +363,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, system_audio: false, english: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));
@@ -435,6 +438,7 @@ mod tests {
         for api in [Api::OpenAi, Api::DeepSeek] {
             let p = Prompts::of(api);
             assert!(p.main(ALL).contains("remember") && !p.main(Case { memory: false, ..ALL }).contains("remember"));
+            assert!(!p.main(ALL).contains("<system_audio>") && p.main(Case { system_audio: true, ..ALL }).contains("<system_audio>"));
             let n = p.note("remember", &[]);
             assert!(n.contains("add") && n.contains("remove") && n.contains("密码"), "{n}");
         }

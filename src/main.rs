@@ -42,6 +42,7 @@ mod replay;
 mod settings_window;
 mod sim;
 mod start_menu;
+mod sys_audio;
 mod track;
 mod transcriber;
 mod tray;
@@ -248,6 +249,31 @@ fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
     }))
 }
 
+/// Transcriber for optional Windows system playback audio capture.
+/// Reuses the existing `Transcriber` when present, or builds one from `[transcribe.*]` in Live mode.
+fn sys_transcriber(cfg: &config::Config, hearing: &Hearing) -> Option<Arc<transcriber::Transcriber>> {
+    if !cfg.audio.capture_system {
+        return None;
+    }
+    if let Hearing::Open(t) | Hearing::Held(Some(t)) = hearing {
+        return Some(t.clone());
+    }
+    let to = match cfg.transcriber() {
+        Ok(to) => to,
+        Err(e) => {
+            println!("系统音频转写配置无效（已降级关闭）：{e}");
+            return None;
+        }
+    };
+    match cfg.key(&to.key_env).and_then(|k| transcriber::Transcriber::new(to.clone(), k)) {
+        Ok(t) => Some(Arc::new(t)),
+        Err(e) => {
+            println!("系统音频转写不可用（{}，已降级关闭）：{e:#}", to.api.name());
+            None
+        }
+    }
+}
+
 fn check(cfg: &config::Config) -> Result<()> {
     let key = |name: &str| format!("{name} {}", if cfg.key(name).is_ok() { "已设置" } else { "未设置" });
     let b = &cfg.provider;
@@ -270,6 +296,19 @@ fn check(cfg: &config::Config) -> Result<()> {
     }
     for (_, m) in audio::mics() {
         println!("  可用：{m}");
+    }
+    if cfg.audio.capture_system {
+        println!("系统音频：已开启（缓冲 {} 秒，RMS 阈值 {}；建议佩戴耳机）", cfg.audio.system_buffer_secs, cfg.audio.system_rms_threshold);
+        match sys_audio::probe_default_output() {
+            Ok(info) => println!("  输出设备：{info}"),
+            Err(e) => println!("  输出设备：{e:#}"),
+        }
+        match cfg.transcriber() {
+            Ok(t) => println!("  系统音频转写：{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env)),
+            Err(e) => println!("  系统音频转写：{e}"),
+        }
+    } else {
+        println!("系统音频：已关闭（[audio] capture_system = false）");
     }
     let all = displays::list();
     for (i, d) in all.iter().enumerate() {
@@ -375,6 +414,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
     let mut hearing = hearing(&cfg, &http)?;
+    let sys_transcriber = if sim_file.is_none() { sys_transcriber(&cfg, &hearing) } else { None };
     if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
         let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
         match names {
@@ -404,7 +444,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };
+    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), system_audio: sys_transcriber.is_some(), english: cfg.lang() == config::Lang::En };
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -536,7 +576,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends
-    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
+    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, sys_transcriber, memory }).run(rx), number, executor).await;
     Ok(())
 }
 
@@ -618,7 +658,7 @@ async fn command(mut args: Args) -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En };
+            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, system_audio: cfg.audio.capture_system, english: cfg.lang() == config::Lang::En };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }

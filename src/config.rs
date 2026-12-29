@@ -96,7 +96,7 @@ impl Lang {
 section!(App { language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
-section!(Audio { microphone: String = String::new() });
+section!(Audio { microphone: String = String::new(), capture_system: bool = false, system_buffer_secs: u64 = 20, system_rms_threshold: f32 = 0.005 });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
@@ -551,6 +551,12 @@ impl Config {
         if self.model.max_parallel == 0 {
             return Err("[model] max_parallel 至少为 1".into());
         }
+        if !(5..=60).contains(&self.audio.system_buffer_secs) {
+            return Err(format!("[audio] system_buffer_secs 取值范围为 5–60，当前为 {}", self.audio.system_buffer_secs));
+        }
+        if !(0.0..=1.0).contains(&self.audio.system_rms_threshold) || self.audio.system_rms_threshold.is_nan() {
+            return Err(format!("[audio] system_rms_threshold 取值范围为 0–1，当前为 {}", self.audio.system_rms_threshold));
+        }
         let k = &self.hotkeys;
         for (name, combo) in [("toggle", &k.toggle), ("confirm", &k.confirm)] {
             crate::keys::Combo::parse(combo).map_err(|_| format!("[hotkeys] {name} = \"{combo}\" 含有未知按键，格式如 \"ctrl+alt+shift+f9\""))?;
@@ -893,6 +899,8 @@ mod tests {
             ("[transcribe.other]\nmodel = \"a\"", "other"),
             ("[mouse]\nsize = 500", "12–64"),
             ("[mouse]\nstroke_ms = 5", "20–120"),
+            ("[audio]\nsystem_buffer_secs = 2", "5–60"),
+            ("[audio]\nsystem_rms_threshold = 1.5", "0–1"),
             ("[hotkeys]\ntoggle = \"ctrl+banana\"", "banana"),
         ] {
             assert!(wrong(text).contains(part), "{text}");

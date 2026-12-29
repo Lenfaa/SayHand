@@ -414,6 +414,10 @@ impl Agent {
 
     /// The answer to the first `len` bytes, asked for ahead of time, may do what it wants to do. False: there is none.
     pub(super) fn go_ahead(&mut self, len: usize) -> bool {
+        if self.has_fresh_sys_audio() {
+            self.drop_flights(|f| f.ahead.is_some());
+            return false;
+        }
         self.drop_flights(|f| f.ahead.is_some() && f.known.heard < len);
         let Some((id, f)) = self.flights.iter_mut().find(|(_, f)| f.ahead.is_some()) else { return false };
         // at most the end of the sentence has come since then

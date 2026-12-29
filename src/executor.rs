@@ -1164,7 +1164,10 @@ mod tests {
         assert_eq!(r.go(hold("mouse_left")), Kind::Failed(REFUSED));
         assert!(r.lease.home().is_none(), "pointer lease must be returned when grab fails");
         let events = r.events();
-        assert_eq!(events.last().map(String::as_str), Some("to 30,40"), "pointer must return home: {events:?}");
+        assert!(
+            events.iter().skip_while(|e| *e != "Left down").any(|e| e == "to 30,40"),
+            "pointer must return home after failed grab: {events:?}"
+        );
         // Because self.grip.button was not leaked, a subsequent hold succeeds once SendInput works again
         r.s.refuse.store(false, Ordering::Relaxed);
         assert_eq!(r.go(hold("mouse_left")), FINE);

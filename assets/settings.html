@@ -157,13 +157,13 @@ button.row:active kbd,.keys.new kbd{transform:translateY(2px);box-shadow:0 0 0 1
 <main id="page"></main>
 <script>
 "use strict";
-const NAMES = { deepseek: "DeepSeek", kimi: "Kimi", api: "OpenAI API" };
+const NAMES = { deepseek: "DeepSeek", kimi: "Kimi", qwen: "Qwen", api: "OpenAI API" };
 const WORDS = {
   zh: {
     plan: "ChatGPT 订阅", switchPlan: "更换账号或工作区", next: "继续", skip: "跳过", start: "开始", back: "返回", done: "完成", cancel: "取消", later: "稍后",
     connect: "连接", connecting: "正在连接…", connected: "已连接", connectTitle: "连接账号", getKey: "获取 API Key", paste: "粘贴", privacy: "隐私", browser: "在浏览器中继续", plango: "使用 ChatGPT 继续", planok: "已连接 ChatGPT 订阅", usage: "管理用量", swap: "更换 API Key", cut: "断开连接", out: "退出登录", balance: "余额",
     model: "模型", speed: "速度", normal: "普通", quick: "快速", pointer: "鼠标速度", slow: "慢", fast: "快", language: "语言", prefs: "偏好", account: "账号", reset: "恢复默认", resetSure: "恢复默认设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
-    customModel: "自定义模型 ID…", customModelHint: "输入模型 ID", save: "保存", apiAddress: "API 地址", intl: "国际站", cn: "国内站", reasoning: "推理强度", low: "低", medium: "中", high: "高", speechFallback: "语音转写",
+    customModel: "自定义模型 ID…", customModelHint: "输入模型 ID", save: "保存", apiAddress: "API 地址", intl: "国际站", cn: "国内站", reasoning: "推理强度", none: "不思考", low: "低", medium: "中", high: "高", speechFallback: "语音转写",
     mic: "麦克风", mics: "系统默认", nomic: "没有麦克风", quiet: "没有声音", way: "说话方式", key: "按住说话", open: "直接说话", hot: "快捷键", press: "按下想用的键", badkey: "这个键不能用", hears: "语音识别", off: "关闭",
     tryKey: (k) => ["按住 ", k, " 说话"], tryOpen: "直接说话", add: "添加", drop: "删除", clearPrefs: "清空偏好", clearLog: "清空使用记录", sureP: "清空偏好？", sureL: "清空使用记录？", clear: "清空", cleared: "已清空",
     // what can be added with one press: on the button, and as it is written down; … is for the user to fill in
@@ -173,7 +173,7 @@ const WORDS = {
     plan: "ChatGPT plan", switchPlan: "Switch account or workspace", next: "Continue", skip: "Skip", start: "Start", back: "Back", done: "Done", cancel: "Cancel", later: "Later",
     connect: "Connect", connecting: "Connecting…", connected: "Connected", connectTitle: "Connect an account", getKey: "Get an API key", paste: "Paste", privacy: "Privacy", browser: "Continue in your browser", plango: "Continue with ChatGPT", planok: "ChatGPT plan connected", usage: "Manage usage", swap: "Change API key", cut: "Disconnect", out: "Sign out", balance: "Balance",
     model: "Model", speed: "Speed", normal: "Normal", quick: "Fast", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Preferences", account: "Account", reset: "Restore defaults", resetSure: "Restore defaults?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
-    customModel: "Custom model ID…", customModelHint: "Enter model ID", save: "Save", apiAddress: "API address", intl: "Global", cn: "China", reasoning: "Reasoning effort", low: "Low", medium: "Medium", high: "High", speechFallback: "Speech transcription",
+    customModel: "Custom model ID…", customModelHint: "Enter model ID", save: "Save", apiAddress: "API address", intl: "Global", cn: "China", reasoning: "Reasoning effort", none: "Off", low: "Low", medium: "Medium", high: "High", speechFallback: "Speech transcription",
     mic: "Microphone", mics: "System default", nomic: "No microphone", quiet: "No sound", way: "How to talk", key: "Hold to talk", open: "Just talk", hot: "Shortcut", press: "Press a key", badkey: "This key can’t be used", hears: "Speech recognition", off: "Off",
     tryKey: (k) => ["Hold ", k, " and talk"], tryOpen: "Just talk", add: "Add", drop: "Delete", clearPrefs: "Clear preferences", clearLog: "Clear history", sureP: "Clear preferences?", sureL: "Clear history?", clear: "Clear", cleared: "Cleared",
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
@@ -199,7 +199,7 @@ const tell = (what, more) => host && host.postMessage({ do: what, ...more });
 // page: the one to begin with, if there is one. talk: { mode: key | open, needs: the account without which it cannot be open, key: "f8", name: "F8", mic: "", mics: ["…"] }. prefs: { lines: ["…"], most, log }: most is how long all of it may be; log: there is something to clear.
 let state = null;
 // Where the user is. page: hello, first, mic, talk, ready, home, account, key, login, linked, voice, prefs. from: where "back" leads. who: the account being connected. pick: the list of microphones is open.
-let view = { page: "", from: "first", who: "deepseek", look: "", pick: false, setup: false, busy: false, wrong: "", sure: "", said: "", grab: false, grabbed: "", kimiCustom: false, kimiDraft: "" };
+let view = { page: "", from: "first", who: "deepseek", look: "", pick: false, setup: false, busy: false, wrong: "", sure: "", said: "", grab: false, grabbed: "", kimiCustom: false, kimiDraft: "", qwenCustom: false, qwenDraft: "" };
 let balance = "", heard = 0, fresh = "", hearing = false;
 
 const w = (k) => WORDS[state.lang][k] ?? k;
@@ -238,7 +238,7 @@ function seg(row) {
 
 const chosen = (id) => (fresh === id ? " new" : "");
 const accountRow = (who, on, connected, pick) =>
-  el("button", { class: "row" + chosen(who), id: "a-" + who, "aria-pressed": String(on), onclick: pick }, el("span", { class: "fill" }, (who === "deepseek" || who === "kimi") && view.page === "account" ? "API Key" : name(who)), on ? icon("on") : !connected && el("span", { style: "color:var(--sub);font-size:14px" }, w("connect")));
+  el("button", { class: "row" + chosen(who), id: "a-" + who, "aria-pressed": String(on), onclick: pick }, el("span", { class: "fill" }, (who === "deepseek" || who === "kimi" || who === "qwen") && view.page === "account" ? "API Key" : name(who)), on ? icon("on") : !connected && el("span", { style: "color:var(--sub);font-size:14px" }, w("connect")));
 const bars = () => el("span", { class: "bars", "aria-hidden": "true" }, Array.from({ length: 9 }, () => el("i")));
 
 function mics() {
@@ -275,7 +275,7 @@ const space = (h) => el("div", { style: `height:${h}px;flex:none` });
 // --- the pages ---
 
 const gpt = () => state.use === "gpt";
-const any = () => state.acc.deepseek || state.acc.kimi || state.acc.plan || state.acc.api;
+const any = () => state.acc.deepseek || state.acc.kimi || state.acc.qwen || state.acc.plan || state.acc.api;
 const ask = (who, from) => move({ page: who === "plan" ? "login" : "key", who, from });
 const langs = () => ({ id: "lang", name: "language", value: state.lang, options: [["zh", "中文"], ["en", "English"]] });
 
@@ -293,7 +293,7 @@ const PAGES = {
   first: () => [
     space(140),
     el("h1", { class: "center" }, w("connectTitle")),
-    el("div", { class: "rows", style: "margin-top:24px" }, ["kimi", "deepseek", "plan", "api"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => ask(who, "first") }, el("span", { class: "fill" }, name(who)), icon("more")))),
+    el("div", { class: "rows", style: "margin-top:24px" }, ["kimi", "qwen", "deepseek", "plan", "api"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => ask(who, "first") }, el("span", { class: "fill" }, name(who)), icon("more")))),
     el("div", { class: "end" }, dots(0)),
   ],
 
@@ -325,7 +325,7 @@ const PAGES = {
     el("div", { class: "rows close", style: "margin-top:4px" },
       state.rows.filter((r) => r.id !== "pointer").map(choice), choice(ways()), hotkey(), micRow(), state.rows.filter((r) => r.id === "pointer").map(choice),
       state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
-      el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : (state.use === "kimi" ? state.acc.kimi : state.acc.deepseek) ? w("connected") : w("connect")), icon("more")),
+      el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : (state.use === "kimi" ? state.acc.kimi : state.use === "qwen" ? state.acc.qwen : state.acc.deepseek) ? w("connected") : w("connect")), icon("more")),
       el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
     el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
     micList(),
@@ -419,6 +419,51 @@ const PAGES = {
         state.acc.kimi && el("div", { class: "low", style: "margin-top:12px" },
           text(w("swap"), () => ask("kimi", "account")),
           text(w("cut"), () => tell("cut", { who: "kimi" }), { id: "cut" })),
+      ];
+    }
+    if (view.look === "qwen") {
+      const q = state.qwen, preset = q.models.includes(q.model), custom = view.qwenCustom || !preset;
+      const saveModel = (raw) => {
+        const id = (raw || "").trim();
+        if (!id) return;
+        state.qwen.model = id;
+        view.qwenCustom = false;
+        view.qwenDraft = "";
+        choose("qwen-model", id, "", "qwen-model");
+      };
+      const select = el("select", { class: "model", id: "qwen-model", "aria-label": w("model"), onchange: (ev) => {
+        const value = ev.target.value;
+        if (value === "__custom__") {
+          view.qwenCustom = true;
+          view.qwenDraft = preset ? "" : q.model;
+          draw();
+          document.getElementById("qwen-custom-model")?.focus();
+        } else {
+          state.qwen.model = value;
+          view.qwenCustom = false;
+          choose("qwen-model", value);
+        }
+      } }, q.models.map((m) => el("option", { value: m }, m)), el("option", { value: "__custom__" }, w("customModel")));
+      select.value = custom ? "__custom__" : q.model;
+      const draftValue = view.qwenDraft || (preset ? "" : q.model);
+      const draft = el("input", { id: "qwen-custom-model", type: "text", value: draftValue, placeholder: w("customModelHint"), "aria-label": w("customModel"), autocomplete: "off", spellcheck: "false", maxlength: 128, oninput: (ev) => { view.qwenDraft = ev.target.value; } });
+      draft.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.isComposing) saveModel(draft.value); });
+      const efforts = { id: "qwen-effort", name: "reasoning", value: q.effort, options: [["none", "none"], ["low", "low"], ["medium", "medium"], ["high", "high"]] };
+      const speech = { id: "qwen-transcribe", name: "speechFallback", value: q.transcribe, options: [["qwen", "Qwen"], ["deepseek", "DeepSeek"], ["openai", "OpenAI"]] };
+      return [
+        el("h1", {}, "Qwen"),
+        el("div", { class: "rows many", style: "margin-top:16px;border-top:1px solid var(--line)" },
+          accountRow("qwen", state.acc.qwen, state.acc.qwen, () => state.acc.qwen || ask("qwen", "account")),
+          el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("model")), select),
+          custom && el("div", { class: "field compact" }, draft, el("button", { class: "txt", id: "qwen-model-save", onclick: () => saveModel(draft.value), disabled: view.busy }, w("save"))),
+          el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("apiAddress")), el("span", { class: "note" }, q.site === "plan" ? "Token Plan" : w("apiAddress"))),
+          el("div", { class: "sub", style: "padding:2px 0 8px;border-bottom:1px solid var(--line)" }, q.url),
+          el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("reasoning")), seg(efforts)),
+          el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("speechFallback")), seg(speech)),
+          el("div", { class: "sub", style: "padding:4px 0 2px" }, `${q.transcribe === "qwen" ? "Qwen" : q.transcribe === "deepseek" ? "DeepSeek" : "OpenAI"} · ${q.transcribe_ready ? w("connected") : w("connect")}`)),
+        state.acc.qwen && el("div", { class: "low", style: "margin-top:12px" },
+          text(w("swap"), () => ask("qwen", "account")),
+          text(w("cut"), () => tell("cut", { who: "qwen" }), { id: "cut" })),
       ];
     }
     const mine = view.look === "gpt", plan = mine && state.gpt === "plan", there = mine ? state.acc[state.gpt] : state.acc.deepseek, who = mine ? state.gpt : "deepseek";
@@ -521,6 +566,7 @@ function choose(id, value, words, mark) {
   if (id === "use") {
     if (value === "deepseek" && !state.acc.deepseek) return ask("deepseek", "home");
     if (value === "kimi" && !state.acc.kimi) return ask("kimi", "home");
+    if (value === "qwen" && !state.acc.qwen) return ask("qwen", "home");
     if (value === "gpt") {
       const who = state.acc[state.gpt] ? state.gpt : state.acc.plan ? "plan" : state.acc.api ? "api" : "";
       if (!who) return move({ page: "account", look: "gpt" });
@@ -542,6 +588,12 @@ function choose(id, value, words, mark) {
     state.kimi.transcribe = value;
     state.kimi.transcribe_ready = value === "deepseek" ? state.acc.deepseek : state.acc.api;
   }
+  if (id === "qwen-site") state.qwen.site = value;
+  if (id === "qwen-effort") state.qwen.effort = value;
+  if (id === "qwen-transcribe") {
+    state.qwen.transcribe = value;
+    state.qwen.transcribe_ready = value === "qwen" ? state.acc.qwen : value === "deepseek" ? state.acc.deepseek : state.acc.api;
+  }
   say(id === "lang" ? (value === "zh" ? "中文" : "English") : words ? w(words) : "");
   fresh = mark || "";
   draw();
@@ -561,7 +613,7 @@ function move(to) {
   if (view.grab) tell("grab", { on: false });
   const from = view.page;
   if (from === "login" && view.busy && to.page && to.page !== "login" && to.page !== "linked") tell("cancel");
-  if (to.page && to.page !== from) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", as: "", kimiCustom: false, kimiDraft: "" };
+  if (to.page && to.page !== from) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", as: "", kimiCustom: false, kimiDraft: "", qwenCustom: false, qwenDraft: "" };
   view.grab = false;
   if (to.page && to.page !== from) view.pick = false;
   const other = to.page && to.page !== from;
@@ -638,7 +690,7 @@ const SAYS = {
     if (start) return move(state.first ? { page: "hello", setup: true } : { page: any() ? "home" : "first", setup: !any() });
     if (view.setup) return draw();
     if (!any() && view.page !== "key" && view.page !== "login") return move({ page: "first", setup: true });
-    if (view.page === "account" && !(view.look === "gpt" ? state.acc.plan || state.acc.api : view.look === "kimi" ? state.acc.kimi : state.acc.deepseek)) return move({ page: "home" });
+    if (view.page === "account" && !(view.look === "gpt" ? state.acc.plan || state.acc.api : view.look === "kimi" ? state.acc.kimi : view.look === "qwen" ? state.acc.qwen : state.acc.deepseek)) return move({ page: "home" });
     if (view.page === "prefs" && document.activeElement?.tagName === "INPUT") return; // not while somebody types
     draw();
   },

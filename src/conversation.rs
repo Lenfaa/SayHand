@@ -364,7 +364,7 @@ impl Line {
         Ok(Answer { lane, events })
     }
 
-    /// Kimi remembers nothing and speaks Chat Completions: keep the Responses-shaped transcript here, turn the whole
+    /// Kimi and Qwen remember nothing and speak Chat Completions: keep the Responses-shaped transcript here, turn the whole
     /// of it into Chat messages for each request, and translate the streamed chunks back for `vision.rs`.
     fn tell_all_chat(&self, http: &reqwest::Client, to: &Provider, number: u64, mut body: Value) -> Result<Answer> {
         let d = crate::chat::Dialect::of(to.api).context("该提供商不走 Chat Completions")?;
@@ -744,4 +744,128 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn qwen_maps_required_to_auto_and_keeps_context_through_errors_and_a_cut_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = seen.clone();
+        let sse = |events: Vec<Value>| {
+            let mut body = events.into_iter().map(|e| format!("data: {e}\n\n")).collect::<String>();
+            body.push_str("data: [DONE]\n\n");
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body)
+        };
+        let first = sse(vec![
+            json!({"id":"q-1", "choices":[{"index":0, "delta":{"role":"assistant", "reasoning_content":"think", "tool_calls":[{"index":0, "id":"call_a", "type":"function", "function":{"name":"act", "arguments":"{\"steps\":[{\"do\":\"go\"}]}"}}]}, "finish_reason":"tool_calls"}], "usage":null}),
+            json!({"id":"q-1", "choices":[], "usage":{"prompt_tokens":80, "completion_tokens":12, "prompt_tokens_details":{"cached_tokens":20}, "completion_tokens_details":{"reasoning_tokens":4}}}),
+        ]);
+        let err_body = json!({"error":{"message":"Requests rate limit exceeded","type":"limit_requests","code":"429"}}).to_string();
+        let rate_limited = format!("HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", err_body.len(), err_body);
+        let third = sse(vec![json!({"id":"q-3", "choices":[{"index":0, "delta":{"role":"assistant", "content":"done"}, "finish_reason":"stop"}], "usage":{"prompt_tokens":90, "completion_tokens":2}})]);
+        // a stream that breaks off without [DONE]: what arrived must still be completed locally
+        let cut = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"id\":\"q-4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"half\"}}]}\n\n".to_string();
+        let script = Arc::new(Mutex::new(Vec::from([first, rate_limited, third, cut])));
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![];
+                let mut tmp = [0u8; 4096];
+                let (end, len) = loop {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buf[..h]);
+                    let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break (h, len);
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let path = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+                let body: Value = serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                log.lock().unwrap().push((path, body));
+                let answer = script.lock().unwrap().remove(0);
+                s.write_all(answer.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("sayhand-qwen-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut provider = crate::config::Config::delivered().named(crate::config::QWEN).unwrap();
+        provider.url = format!("{base}/v1");
+        let line = Line::telling_all(provider.clone(), Auth::Key(crate::key::Key::fake("sk-sp-fake-test-key")), Log::open(&dir, true).unwrap(), crate::vision::client().unwrap());
+        let n = line.number().unwrap();
+        let tools = json!([{"type":"function", "name":"act", "description":"steps", "parameters":{"type":"object"}}]);
+        let body = |input: Value, prev: Option<&str>| {
+            let mut b = json!({"model":provider.model, "stream":true, "reasoning_effort":"high", "tool_choice":"required", "instructions":"system", "tools":tools, "input":input});
+            if let Some(id) = prev {
+                b["previous_response_id"] = json!(id);
+            }
+            b
+        };
+        async fn drain(a: &mut Answer) -> Vec<Value> {
+            let mut events = vec![];
+            while let Some(v) = tokio::time::timeout(Duration::from_secs(3), a.events.recv()).await.unwrap() {
+                let over = matches!(v["type"].as_str(), Some("response.completed" | "error"));
+                events.push(v);
+                if over {
+                    break;
+                }
+            }
+            events
+        }
+        let mut a = line.ask(n, body(json!([{"role":"user", "content":[{"type":"input_text", "text":"look"}, {"type":"input_image", "image_url":"data:image/jpeg;base64,QUJD"}]}]), None), None).unwrap();
+        let events = drain(&mut a).await;
+        let end = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(end["response"]["id"], json!("q-1"));
+        assert_eq!(end["response"]["usage"]["input_tokens"], json!(80));
+        assert_eq!(end["response"]["usage"]["input_tokens_details"]["cached_tokens"], json!(20));
+        assert_eq!(end["response"]["usage"]["output_tokens_details"]["reasoning_tokens"], json!(4));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "call_a"));
+
+        // a rate-limit error comes to the caller as an error event, redacted, and the conversation goes on
+        let mut b = line.ask(n, body(json!([{"type":"function_call_output", "call_id":"call_a", "output":"done"}]), Some("q-1")), None).unwrap();
+        let events = drain(&mut b).await;
+        let err = events.iter().find(|e| e["type"] == "error").unwrap();
+        assert!(err["message"].as_str().unwrap().contains("429"));
+        assert!(!err["message"].as_str().unwrap().contains("sk-sp-fake-test-key"));
+        let mut c = line.ask(n, body(json!([{"type":"function_call_output", "call_id":"call_a", "output":"done"}]), Some("q-1")), None).unwrap();
+        let events = drain(&mut c).await;
+        assert!(events.iter().any(|e| e["type"] == "response.completed" && e["response"]["id"] == "q-3"));
+
+        // the stream breaks off without [DONE]: the text that arrived is still completed
+        let mut d = line.ask(n, body(json!([{"role":"user", "content":[{"type":"input_text", "text":"again"}]}]), None), None).unwrap();
+        let events = drain(&mut d).await;
+        let end = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(end["response"]["id"], json!("q-4"));
+        assert_eq!(end["response"]["output"][0]["content"][0]["text"], json!("half"));
+
+        server.await.unwrap();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|(path, _)| path == "/v1/chat/completions"));
+        for (_, q) in &seen {
+            assert_eq!(q["tool_choice"], json!("auto"), "the Qwen series does not take required");
+            assert_eq!(q["stream_options"]["include_usage"], json!(true));
+            assert_eq!(q["reasoning_effort"], json!("high"));
+            for k in crate::chat::FIXED_SAMPLING {
+                assert!(q.get(k).is_none(), "{k}");
+            }
+            assert!(q.get("input").is_none() && q.get("instructions").is_none() && q.get("max_output_tokens").is_none());
+        }
+        let (_, one) = &seen[0];
+        assert_eq!(one["messages"][1]["content"][1]["image_url"]["url"], json!("data:image/jpeg;base64,QUJD"));
+        assert_eq!(one["tools"][0]["function"]["name"], json!("act"));
+        // the retry after the error still carries the whole tool-call context
+        let (_, three) = &seen[2];
+        assert_eq!(three["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(three["messages"][2]["role"], json!("assistant"));
+        assert_eq!(three["messages"][2]["reasoning_content"], json!("think"));
+        assert_eq!(three["messages"][2]["tool_calls"][0]["id"], json!("call_a"));
+        assert_eq!(three["messages"][3], json!({"role":"tool", "tool_call_id":"call_a", "content":"done"}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

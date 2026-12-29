@@ -1,11 +1,12 @@
-//! The OpenAI-compatible Chat Completions adapter for the providers that speak it: Kimi (Moonshot).
+//! The OpenAI-compatible Chat Completions adapter shared by the providers that speak it: Kimi (Moonshot) and Qwen (the personal Token Plan).
 //!
 //! SayHand describes a request in the Responses-shaped form used by `vision.rs`. This module turns that request (and the
 //! complete list of earlier input/output items) into Chat Completions messages. It also turns the streaming
 //! `chat.completion.chunk` events back into the small Responses-shaped event vocabulary read by `vision::Reader`.
 //!
-//! What can differ between makers is gathered in `Dialect`: the reasoning strengths it accepts, whether `tool_choice`
-//! "required" must become "auto", the name of the output-limit field, and the brand shown in errors and local ids.
+//! What differs between the makers is gathered in `Dialect`: the reasoning strengths each accepts, whether `tool_choice`
+//! "required" must become "auto" (the Qwen series does not accept "required"), the name of the output-limit field, and the
+//! brand shown in errors and local ids. Everything else is the same conversion for both.
 use crate::config::Api;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -39,6 +40,19 @@ fn kimi_effort(value: &str) -> Option<&'static str> {
     }
 }
 
+/// The strengths the Qwen Token Plan accepts as `reasoning_effort`. The official Qwen3.8 and Qwen4 series both take
+/// low/medium/high (the service maps them per model); `none` turns thinking off and is used by the small helper requests,
+/// whose output limit includes the chain of thought. Other OpenAI or DeepSeek names are not sent as-is.
+fn qwen_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+
 /// What one maker's Chat Completions service does differently.
 #[derive(Clone, Copy)]
 pub struct Dialect {
@@ -48,21 +62,23 @@ pub struct Dialect {
     call_prefix: &'static str,
     /// The reasoning strengths it accepts; None: the value is not sent.
     pub effort: fn(&str) -> Option<&'static str>,
-    /// Services that do not accept tool_choice "required" need it to become "auto".
+    /// The Qwen series does not accept tool_choice "required"; it becomes "auto".
     required_to_auto: bool,
-    /// The field that limits the answer: Kimi `max_tokens`.
+    /// The field that limits the answer: Kimi `max_tokens`, Qwen `max_completion_tokens` (includes the chain of thought).
     limit_key: &'static str,
     /// The strength of the small helper requests that only answer one word or find one point.
     pub helper_effort: &'static str,
 }
 
 pub const KIMI: Dialect = Dialect { brand: "Kimi", id_prefix: "kimi-local-", call_prefix: "call_kimi_", effort: kimi_effort, required_to_auto: false, limit_key: "max_tokens", helper_effort: "low" };
+pub const QWEN: Dialect = Dialect { brand: "Qwen", id_prefix: "qwen-local-", call_prefix: "call_qwen_", effort: qwen_effort, required_to_auto: true, limit_key: "max_completion_tokens", helper_effort: "none" };
 
 impl Dialect {
     /// The dialect of a provider that speaks Chat Completions; None: it speaks something else.
     pub fn of(api: Api) -> Option<Self> {
         match api {
             Api::Kimi => Some(KIMI),
+            Api::Qwen => Some(QWEN),
             _ => None,
         }
     }
@@ -211,7 +227,7 @@ impl Assistant {
             m.insert("content".into(), json!(self.content));
         }
         if !self.reasoning.is_empty() && !self.calls.is_empty() {
-            // The thinking models use `reasoning_content` in assistant history (some services call it
+            // The thinking models of both makers use `reasoning_content` in assistant history (Qwen calls it
             // preserve_thinking). Keeping it beside the calls retains the full reasoning/tool-call context that led to
             // each tool result. A finished answer without tool calls only contributes its final content to later turns,
             // which is what ordinary multi-turn chat expects.

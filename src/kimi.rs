@@ -1,6 +1,6 @@
 //! Kimi K3 over Moonshot's OpenAI-compatible Chat Completions API.
 //!
-//! The conversion itself lives in `chat.rs`; production requests go through `chat::Dialect::of`.
+//! The conversion itself lives in `chat.rs`, shared with Qwen; production requests go through `chat::Dialect::of`.
 //! This module keeps the Kimi-facing names for its tests. It is only compiled for tests (`#[cfg(test)] mod kimi` in main.rs).
 use serde_json::{Value, json};
 

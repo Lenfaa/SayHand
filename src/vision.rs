@@ -394,13 +394,13 @@ impl Vision {
         match self.provider.api {
             _ if small => f.size_in(self.provider.small_height),
             Api::OpenAi => f.size_in(FULL),
-            Api::DeepSeek | Api::Kimi => crops::kept(f.w, f.h, 1.0),
+            Api::DeepSeek | Api::Kimi | Api::Qwen => crops::kept(f.w, f.h, 1.0),
         }
     }
 
     /// It may write steps that do not exist, and can be told so.
     pub fn lenient(&self) -> bool {
-        matches!(self.provider.api, Api::DeepSeek | Api::Kimi)
+        matches!(self.provider.api, Api::DeepSeek | Api::Kimi | Api::Qwen)
     }
 
     /// What to tell it about a step that could not be read.

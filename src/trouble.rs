@@ -74,6 +74,7 @@ impl Trouble {
             Api::OpenAi => "OpenAI",
             Api::DeepSeek => "DeepSeek",
             Api::Kimi => "Kimi",
+            Api::Qwen => "千问",
         };
         match self {
             Self::Key(a) => format!("{} {}", who(a), t("API Key 无效", "API key is invalid")),
@@ -96,6 +97,7 @@ impl Trouble {
             Self::Key(_) | Self::Login | Self::Region(_) => Cure::Settings("account"),
             Self::Money(Api::DeepSeek) => Cure::Web("pay-deepseek"),
             Self::Money(Api::Kimi) => Cure::Web("pay-kimi"),
+            Self::Money(Api::Qwen) => Cure::Web("pay-qwen"),
             Self::Money(_) => Cure::Web("pay-api"),
             Self::Used => Cure::Web("usage"),
             Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Lost => Cure::Again,

@@ -79,13 +79,13 @@ fn upright(px: Vec<u8>, w: u32, h: u32, turn: DXGI_MODE_ROTATION) -> (Vec<u8>, u
         _ => return (px, w, h),
     };
     let src = px.as_chunks::<4>().0;
-    let mut out = Vec::<u8>::with_capacity(px.len());
-    // Every pixel in `out` is overwritten below before being read.
-    unsafe { out.set_len(px.len()) };
-    let dst = out.as_chunks_mut::<4>().0;
+    let (cols, rows) = (out_w as usize, out_h as usize);
+    let len = cols * rows * 4;
+    assert_eq!(px.len(), len);
+    let mut out = Vec::<u8>::with_capacity(len);
+    let dst = out.as_mut_ptr().cast::<[u8; 4]>();
     // Monomorphized per rotation to eliminate per-pixel dynamic dispatch; 32x32 tiles preserve cache locality.
     const SIDE: usize = 32;
-    let (cols, rows) = (out_w as usize, out_h as usize);
     macro_rules! rotate_tiles {
         ($idx:expr) => {
             for y0 in (0..rows).step_by(SIDE) {
@@ -95,7 +95,7 @@ fn upright(px: Vec<u8>, w: u32, h: u32, turn: DXGI_MODE_ROTATION) -> (Vec<u8>, u
                     for y in y0..y1 {
                         let row_off = y * cols;
                         for x in x0..x1 {
-                            dst[row_off + x] = src[$idx(x, y)];
+                            unsafe { dst.add(row_off + x).write(src[$idx(x, y)]) };
                         }
                     }
                 }
@@ -108,6 +108,8 @@ fn upright(px: Vec<u8>, w: u32, h: u32, turn: DXGI_MODE_ROTATION) -> (Vec<u8>, u
         DXGI_MODE_ROTATION_ROTATE270 => rotate_tiles!(|x: usize, y: usize| x * a + a - 1 - y),
         _ => unreachable!(),
     }
+    // Every pixel in `out` has been initialized via `write` above.
+    unsafe { out.set_len(len) };
     (out, out_w, out_h)
 }
 
@@ -175,17 +177,18 @@ impl Duplicator {
             let row = *w as usize * 4;
             let len = row * *h as usize;
             let mut bgra = Vec::<u8>::with_capacity(len);
-            // Every byte is overwritten by the copy below before returning.
-            bgra.set_len(len);
+            let dst = bgra.as_mut_ptr();
             let pitch = m.RowPitch as usize;
             if pitch == row {
-                std::ptr::copy_nonoverlapping(m.pData as *const u8, bgra.as_mut_ptr(), len);
+                std::ptr::copy_nonoverlapping(m.pData as *const u8, dst, len);
             } else {
-                for (y, line) in bgra.chunks_exact_mut(row).enumerate() {
+                for y in 0..*h as usize {
                     let src = (m.pData as *const u8).add(y * pitch);
-                    std::ptr::copy_nonoverlapping(src, line.as_mut_ptr(), row);
+                    std::ptr::copy_nonoverlapping(src, dst.add(y * row), row);
                 }
             }
+            // Every byte in `bgra` has been initialized by the copy above.
+            bgra.set_len(len);
             self.ctx.Unmap(st, 0);
             let (bgra, w, h) = upright(bgra, *w, *h, self.turn);
             Ok(Frame { x: self.at.x, y: self.at.y, display: self.index, ..Frame::new(w, h, bgra) })

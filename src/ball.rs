@@ -331,7 +331,7 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
         let chars: Vec<char> = text.chars().collect();
         let (mut lo, mut hi) = (0usize, chars.len());
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             let cand: String = chars[..mid].iter().copied().chain(['…']).collect();
             if wide(&cand) <= WIDE {
                 lo = mid;

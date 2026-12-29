@@ -176,7 +176,7 @@ impl Duplicator {
             let len = row * *h as usize;
             let mut bgra = Vec::<u8>::with_capacity(len);
             // Every byte is overwritten by the copy below before returning.
-            unsafe { bgra.set_len(len) };
+            bgra.set_len(len);
             let pitch = m.RowPitch as usize;
             if pitch == row {
                 std::ptr::copy_nonoverlapping(m.pData as *const u8, bgra.as_mut_ptr(), len);

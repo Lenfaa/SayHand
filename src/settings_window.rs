@@ -164,7 +164,7 @@ fn copy(h: HWND, text: &str) -> windows::core::Result<()> {
             let p = GlobalLock(data).cast::<u16>();
             if p.is_null() {
                 let _ = GlobalFree(Some(data));
-                return Err(windows::core::Error::from_win32());
+                return Err(windows::core::Error::from_thread());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
             let _ = GlobalUnlock(data);

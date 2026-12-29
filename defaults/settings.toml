@@ -109,6 +109,7 @@ talk    = "f8"                     # hold it to talk, with live = "". One key: f
 [audio]
 microphone = ""                    # part of the device name; "": Windows default
 capture_system = false             # capture PC playback audio via Windows WASAPI Loopback; headphones recommended when enabled to avoid speaker bleed into the mic
+system_auto_in_task = false        # when capture_system = true, automatically consume/wake on new system audio during an active task (for audio-driven benchmarks); off by default
 system_buffer_secs = 20            # seconds of recent system audio kept in memory only (5-60)
 system_rms_threshold = 0.005       # minimum RMS energy to trigger transcription (0.0-1.0); quieter slices are skipped
 

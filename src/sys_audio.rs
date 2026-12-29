@@ -60,6 +60,7 @@ impl std::fmt::Display for OutputInfo {
 pub struct SnapshotCursor {
     prev_taken: u64,
     new_taken: u64,
+    prev_first_active: Option<Instant>,
 }
 
 /// Streaming windowed-sinc resampler for one mono channel.
@@ -203,6 +204,10 @@ struct RingBuffer {
     buffer_dur: Duration,
     rms_threshold: f32,
     last_write: Option<Instant>,
+    /// First time active (above-floor) audio arrived since the last snapshot.
+    first_unread_active: Option<Instant>,
+    /// Most recent time active (above-floor) audio arrived (not refreshed by all-zero frames).
+    last_active: Option<Instant>,
     total_written: u64,
     last_taken: u64,
 }
@@ -217,9 +222,25 @@ impl RingBuffer {
             buffer_dur: Duration::from_secs(secs),
             rms_threshold: cfg.rms_threshold.clamp(0.0, 1.0),
             last_write: None,
+            first_unread_active: None,
+            last_active: None,
             total_written: 0,
             last_taken: 0,
         }
+    }
+
+    fn chunk_is_active(&self, samples: &[i16]) -> bool {
+        if samples.is_empty() {
+            return false;
+        }
+        if self.rms_threshold <= 0.0 {
+            return true;
+        }
+        let floor = (self.rms_threshold * 0.5).max(1e-4);
+        if samples.len() < TRIM_GRAIN {
+            return rms(samples) >= floor;
+        }
+        samples.chunks(TRIM_GRAIN).any(|g| rms(g) >= floor)
     }
 
     fn push_zeros(&mut self, count: usize) {
@@ -253,6 +274,7 @@ impl RingBuffer {
                     // Everything previously buffered has aged out of the window.
                     let gap_samples = (silence_dur.as_secs_f64() * RATE as f64).round() as u64;
                     self.buf.clear();
+                    self.first_unread_active = None;
                     self.total_written = self.total_written.saturating_add(gap_samples.max(self.cap as u64));
                 } else {
                     let pad = (silence_dur.as_secs_f64() * RATE as f64).round() as usize;
@@ -272,6 +294,10 @@ impl RingBuffer {
         }
         self.total_written = self.total_written.saturating_add(samples.len() as u64);
         self.last_write = Some(now);
+        if self.chunk_is_active(samples) {
+            self.first_unread_active.get_or_insert(now);
+            self.last_active = Some(now);
+        }
     }
 
     /// Extracts unread, non-expired samples without mutating the buffer cursor.
@@ -312,19 +338,33 @@ impl RingBuffer {
         self.unread_slice(now).is_some()
     }
 
+    /// True when unread valid playback audio has either paused for `pause` (speech ended,
+    /// even if the browser keeps emitting zero frames) or been speaking continuously for `max_hold`.
+    fn auto_ready_at(&self, now: Instant, pause: Duration, max_hold: Duration) -> bool {
+        let (Some(first), Some(last)) = (self.first_unread_active, self.last_active) else {
+            return false;
+        };
+        let paused = now.saturating_duration_since(last) >= pause;
+        let held_long = now.saturating_duration_since(first) >= max_hold;
+        (paused || held_long) && self.unread_slice(now).is_some()
+    }
+
     fn snapshot_at(&mut self, now: Instant) -> Option<(Vec<i16>, SnapshotCursor)> {
         let prev_taken = self.last_taken;
+        let prev_first_active = self.first_unread_active;
         let pcm = self.unread_slice(now);
         // Advance cursor so silence or already-captured speech is not scanned again.
         self.last_taken = self.total_written;
+        self.first_unread_active = None;
         let new_taken = self.last_taken;
-        pcm.map(|p| (p, SnapshotCursor { prev_taken, new_taken }))
+        pcm.map(|p| (p, SnapshotCursor { prev_taken, new_taken, prev_first_active }))
     }
 
     /// Rolls back `last_taken` if no newer snapshot has advanced past this cursor.
     fn rollback(&mut self, cursor: SnapshotCursor) {
         if self.last_taken == cursor.new_taken {
             self.last_taken = cursor.prev_taken;
+            self.first_unread_active = cursor.prev_first_active;
         }
     }
 }
@@ -518,6 +558,13 @@ impl SystemAudioCapturer {
         self.ring.lock().unwrap().has_fresh_at(Instant::now())
     }
 
+    /// Non-destructive check for whether unread playback audio is ready to auto-wake an active task
+    /// (either speech paused for `pause`, or continuous speech reached `max_hold`).
+    #[allow(dead_code)]
+    pub fn auto_ready(&self, pause: Duration, max_hold: Duration) -> bool {
+        self.ring.lock().unwrap().auto_ready_at(Instant::now(), pause, max_hold)
+    }
+
     /// Returns newly captured 24 kHz mono PCM16 audio if fresh and above the RMS threshold.
     #[allow(dead_code)]
     pub fn snapshot(&self) -> Option<Vec<i16>> {
@@ -535,8 +582,15 @@ impl SystemAudioCapturer {
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn fake_for_test(cfg: SysAudioConfig, pcm: &[i16]) -> Self {
+        Self::fake_at_for_test(cfg, pcm, Instant::now())
+    }
+
+    /// Test helper with controllable write timestamp (for testing pause/max-hold auto-wake).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn fake_at_for_test(cfg: SysAudioConfig, pcm: &[i16], at: Instant) -> Self {
         let mut rb = RingBuffer::new(&cfg);
-        rb.push_at(pcm, Instant::now());
+        rb.push_at(pcm, at);
         Self {
             ring: Arc::new(Mutex::new(rb)),
             stop: Arc::new(AtomicBool::new(true)),
@@ -793,5 +847,38 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), RATE);
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, pcm.len() * 2);
         assert_eq!(wav.len(), 44 + pcm.len() * 2);
+    }
+
+    #[test]
+    fn auto_ready_triggers_on_speech_pause_or_max_hold_even_with_zero_frames() {
+        let mut rb = RingBuffer::new(&SysAudioConfig { buffer_secs: 20, rms_threshold: 0.005 });
+        let t0 = Instant::now();
+        let pause = Duration::from_millis(600);
+        let max_hold = Duration::from_secs(4);
+        let speech = sine_i16(0.5, 440.0, 0.2);
+        let zeros = vec![0i16; RATE as usize / 5]; // 200ms zero frames
+
+        // Active speech starts: not paused yet and < max_hold -> false
+        rb.push_at(&speech, t0);
+        assert!(!rb.auto_ready_at(t0 + Duration::from_millis(200), pause, max_hold));
+
+        // Browser keeps emitting zero frames after speech ends: last_active must NOT be refreshed
+        rb.push_at(&zeros, t0 + Duration::from_millis(300));
+        rb.push_at(&zeros, t0 + Duration::from_millis(650));
+        assert!(rb.auto_ready_at(t0 + Duration::from_millis(650), pause, max_hold), "pause detected despite zero frames");
+
+        // Consuming snapshot clears readiness; rolling back restores it
+        let (_, cursor) = rb.snapshot_at(t0 + Duration::from_millis(650)).expect("snapshot");
+        assert!(!rb.auto_ready_at(t0 + Duration::from_millis(700), pause, max_hold));
+        rb.rollback(cursor);
+        assert!(rb.auto_ready_at(t0 + Duration::from_millis(700), pause, max_hold));
+        let _ = rb.snapshot_at(t0 + Duration::from_millis(700));
+
+        // Continuous non-stop speech triggers at max_hold even without any pause
+        let t1 = t0 + Duration::from_secs(2);
+        for sec in 0..=4 {
+            rb.push_at(&speech, t1 + Duration::from_secs(sec));
+        }
+        assert!(rb.auto_ready_at(t1 + Duration::from_secs(4), pause, max_hold), "max_hold flushes continuous speech");
     }
 }

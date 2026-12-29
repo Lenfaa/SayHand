@@ -3491,3 +3491,61 @@ async fn sys_audio_skips_quick_and_survives_picture_outdated() {
     let (survived, _) = r.a.inherit_sys_audio("screen").expect("survives picture_outdated");
     assert_eq!(survived.await.as_deref(), Some("美国综艺骗局解说"));
 }
+
+#[tokio::test]
+async fn sys_audio_auto_in_task_wakes_active_task_but_not_idle() {
+    let (url, _got) = crate::transcriber::tests::stand_in(|_, _| (200, r#"{"text":"把预算改成八千"}"#.into())).await;
+    let transcriber = Arc::new(crate::transcriber::Transcriber::new(
+        crate::transcriber::tests::to(crate::config::Api::OpenAi, &url),
+        crate::key::Key::fake("k"),
+    ).unwrap());
+    let mut r = rig("sys-audio-auto-in-task");
+    r.a.cfg.audio.capture_system = true;
+    r.a.cfg.audio.system_auto_in_task = false;
+    r.a.sys_transcriber = Some(transcriber);
+    let speech = crate::transcriber::tests::speech(0.5);
+    let paused_at = Instant::now() - Duration::from_secs(1);
+    r.a.session.as_mut().unwrap().sys_audio = Some(crate::sys_audio::SystemAudioCapturer::fake_at_for_test(
+        crate::sys_audio::SysAudioConfig::default(),
+        &speech,
+        paused_at,
+    ));
+
+    // Off by default: neither `next step` nor `maybe_wake_on_sys_audio` consumes system audio.
+    r.a.task.heard = "帮我改周报".into();
+    r.a.task.engaged = true;
+    assert!(r.a.grab_sys_audio("next step").is_none());
+    r.a.maybe_wake_on_sys_audio(Instant::now());
+    assert!(r.a.flights.is_empty());
+
+    // Enabled, but idle (no active task or finished task): must NEVER wake on random desktop audio.
+    r.a.cfg.audio.system_auto_in_task = true;
+    r.a.task.heard.clear();
+    r.a.task.engaged = false;
+    r.a.maybe_wake_on_sys_audio(Instant::now());
+    assert!(r.a.flights.is_empty(), "idle state must never wake");
+
+    r.a.task.heard = "帮我改周报".into();
+    r.a.task.engaged = true;
+    r.a.task.finished = Some(Instant::now());
+    r.a.maybe_wake_on_sys_audio(Instant::now());
+    assert!(r.a.flights.is_empty(), "finished task must not wake");
+
+    // Active unfinished task (even while resting on wait(User)): wakes automatically and attaches sys_audio.
+    r.a.task.finished = None;
+    r.a.task.resting = true;
+    r.a.maybe_wake_on_sys_audio(Instant::now());
+    assert_eq!(r.a.flights.len(), 1, "active task must wake on paused system speech");
+    let f = r.a.flights.values().next().unwrap();
+    assert_eq!(f.why, "sys_audio");
+    assert_eq!(f.sys_audio.clone().unwrap().await.as_deref(), Some("把预算改成八千"));
+    assert_eq!(r.a.task.heard, "帮我改周报", "system audio still never enters task.heard");
+
+    // In-task `next step` also consumes newly arriving system audio.
+    r.a.session.as_mut().unwrap().sys_audio = Some(crate::sys_audio::SystemAudioCapturer::fake_for_test(
+        crate::sys_audio::SysAudioConfig::default(),
+        &speech,
+    ));
+    let (fut, _) = r.a.grab_sys_audio("next step").expect("next step consumes sys_audio when system_auto_in_task=true");
+    assert_eq!(fut.await.as_deref(), Some("把预算改成八千"));
+}

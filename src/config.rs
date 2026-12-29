@@ -96,7 +96,7 @@ impl Lang {
 section!(App { language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
-section!(Audio { microphone: String = String::new(), capture_system: bool = false, system_buffer_secs: u64 = 20, system_rms_threshold: f32 = 0.005 });
+section!(Audio { microphone: String = String::new(), capture_system: bool = false, system_auto_in_task: bool = false, system_buffer_secs: u64 = 20, system_rms_threshold: f32 = 0.005 });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 

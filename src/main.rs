@@ -298,7 +298,8 @@ fn check(cfg: &config::Config) -> Result<()> {
         println!("  可用：{m}");
     }
     if cfg.audio.capture_system {
-        println!("系统音频：已开启（缓冲 {} 秒，RMS 阈值 {}；建议佩戴耳机）", cfg.audio.system_buffer_secs, cfg.audio.system_rms_threshold);
+        let auto = if cfg.audio.system_auto_in_task { "，任务中自动消费" } else { "" };
+        println!("系统音频：已开启（缓冲 {} 秒，RMS 阈值 {}{auto}；建议佩戴耳机）", cfg.audio.system_buffer_secs, cfg.audio.system_rms_threshold);
         match sys_audio::probe_default_output() {
             Ok(info) => println!("  输出设备：{info}"),
             Err(e) => println!("  输出设备：{e:#}"),

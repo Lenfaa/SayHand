@@ -1277,8 +1277,8 @@ impl Agent {
             if self.cfg.audio.capture_system && let Some(t) = &self.sys_transcriber {
                 match SystemAudioCapturer::start(SysAudioConfig { buffer_secs: self.cfg.audio.system_buffer_secs, rms_threshold: self.cfg.audio.system_rms_threshold }) {
                     Ok(c) => {
-                        self.log.ev("sys_audio_open", json!({"name": c.info().name, "rate": c.info().rate, "channels": c.info().channels, "format": c.info().format}));
-                        say!("系统音频：{}", c.info());
+                        self.log.ev("sys_audio_open", json!({"name": c.info().name, "rate": c.info().rate, "channels": c.info().channels, "format": c.info().format, "auto_in_task": self.cfg.audio.system_auto_in_task}));
+                        say!("系统音频{}：{}", if self.cfg.audio.system_auto_in_task { "（任务中自动消费）" } else { "" }, c.info());
                         s.sys_audio = Some(c);
                         if matches!(self.hearing, Hearing::Always { .. }) {
                             let t = t.clone();
@@ -1830,13 +1830,16 @@ impl Agent {
             .map(|(_, _, f, p)| (f.clone(), p.clone()))
     }
 
-    /// Captures and asynchronously transcribes recent system playback audio on user command triggers.
+    /// Captures and asynchronously transcribes recent system playback audio on user command triggers,
+    /// or automatically on task steps / wakes when `[audio] system_auto_in_task = true`.
     /// Returns a `Shared` future (so `twin`/`plain` retries never bill twice) and an in-flight flag
     /// that pauses `hedge_ms` / `plain_after_ms` until transcription finishes.
     fn grab_sys_audio(&mut self, why: &'static str) -> Option<(SysAudioFuture, Arc<AtomicBool>)> {
+        let auto_why = self.cfg.audio.system_auto_in_task
+            && matches!(why, "sys_audio" | "next step" | "screen" | "stale" | "looked back" | "switched");
         if !self.cfg.audio.capture_system
             || self.task.open
-            || !matches!(why, "speech" | "live" | "new words" | "correction" | "silence" | "meanwhile")
+            || !(matches!(why, "speech" | "live" | "new words" | "correction" | "silence" | "meanwhile") || auto_why)
         {
             return None;
         }
@@ -1879,6 +1882,39 @@ impl Agent {
         let shared = async move { handle.await.ok().flatten() }.boxed().shared();
         self.last_sys_audio = Some((self.task.id, self.task.heard.len(), shared.clone(), Some(pending.clone())));
         Some((shared, pending))
+    }
+
+    /// Optional test/benchmark mode (`[audio] system_auto_in_task = true`):
+    /// while an unfinished user-started task is idle/waiting, wake the vision model when new
+    /// system playback audio has finished a phrase (600ms pause) or streamed continuously for 4s.
+    fn maybe_wake_on_sys_audio(&mut self, now: Instant) {
+        if !self.cfg.audio.capture_system || !self.cfg.audio.system_auto_in_task || self.sys_transcriber.is_none() {
+            return;
+        }
+        let active_task = self.task.engaged
+            && !self.task.heard.trim().is_empty()
+            && self.task.finished.is_none()
+            && !self.task.open
+            && !self.stopped
+            && self.paused.is_none()
+            && self.confirm.is_none()
+            && self.acting.is_none()
+            && self.marking.is_none()
+            && self.look.is_none()
+            && self.held.is_none()
+            && !self.flights.values().any(|f| !f.quick && !f.used);
+        if !active_task || self.session.as_ref().is_none_or(|s| !s.up) || self.task.trouble > 4 {
+            return;
+        }
+        let ready = self
+            .session
+            .as_ref()
+            .and_then(|s| s.sys_audio.as_ref())
+            .is_some_and(|c| c.auto_ready(Duration::from_millis(600), Duration::from_secs(4)));
+        if ready {
+            self.task.touched = now;
+            self.ask("sys_audio");
+        }
     }
 
     /// The line for one long conversation, if there is to be one.
@@ -1954,7 +1990,7 @@ impl Agent {
                 self.task.back.clear();
             }
         }
-        if matches!(why, "speech" | "live") {
+        if matches!(why, "speech" | "live" | "sys_audio") {
             self.task.wait_anew();
         }
         let unsure = self.open() && self.task.addressed < self.cfg.live.gate;
@@ -3833,6 +3869,7 @@ impl Agent {
         if free && quiet > REST_FOR && self.task.touched.elapsed() > REST_FOR && self.head.as_ref().is_some_and(|h| h.tokens > long) {
             self.begin_anew("at rest");
         }
+        self.maybe_wake_on_sys_audio(now);
         if self.confirm.is_some() {
             // the question stays until it is answered; only talk that has nothing to do with it goes
             if quiet > CHATTER_CLEAR && self.task.heard.len() > self.task.meant {

@@ -2296,7 +2296,9 @@ async fn six_numbers_and_a_field_take_one_answer() {
 async fn six_numbers_and_a_field_take_three_answers() {
     let (s, asked) = keypad("keypad-three", 3, true).await;
     println!("nine steps in three answers: {s:.1} s");
-    assert_eq!(asked, 3);
+    // `keypad_with` already asserted `rows == [3, 3, 3]`: the steps came in three answers. A fast machine can
+    // observe the follow-up request for `wait(user)` inside the short observation tail after the desktop is complete.
+    assert!((3..=4).contains(&asked), "three answers and at most a trailing wait: {asked}");
     assert!(s < 9.0, "{s}");
 }
 

@@ -650,9 +650,28 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
     let new = format!("{key} = {value}");
     if let Some(e) = entries(own).iter().find(|e| e.on && e.path == path) {
         let old = &text[e.line];
-        // the remark behind it stays, where it was if there is room
-        let remark = old.find(" #").map(|i| old[i + 1..].to_string());
-        let at = old.find(" #").map_or(0, |i| old[..i + 1].chars().count());
+        let remark_at = {
+            let (mut quote, mut esc, mut found) = (None::<char>, false, None);
+            for (i, c) in old.char_indices() {
+                if let Some(q) = quote {
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' && q == '"' {
+                        esc = true;
+                    } else if c == q {
+                        quote = None;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '#' && old[..i].ends_with(' ') {
+                    found = Some(i - 1);
+                    break;
+                }
+            }
+            found
+        };
+        let remark = remark_at.map(|i| old[i + 1..].to_string());
+        let at = remark_at.map_or(0, |i| old[..i + 1].chars().count());
         text[e.line] = remark.map_or(new.clone(), |r| format!("{new:<w$}{r}", w = at.max(new.len() + 1)));
     } else if let Some(i) = text.iter().position(|l| l.split('#').next().unwrap_or("").trim() == format!("[{section}]")) {
         text.insert(i + 1, new);
@@ -669,24 +688,45 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
     Ok(text)
 }
 
-/// HTTPS is allowed for any host; cleartext HTTP is only allowed for loopback addresses (`localhost`, `127.0.0.1`, `[::1]`).
+/// HTTPS is allowed for any non-empty host; cleartext HTTP is only allowed for loopback addresses (`localhost`, `127.0.0.1`, `[::1]`).
 fn url_allowed(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace) {
         return false;
     }
+    let valid_port = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0);
+    if is_https {
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            let Some((h, rest)) = after.split_once(']') else { return false };
+            if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(valid_port) {
+                return false;
+            }
+            h
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if !valid_port(p) {
+                return false;
+            }
+            h
+        } else {
+            authority
+        };
+        return !host.is_empty();
+    }
     if let Some(after) = authority.strip_prefix("[::1]") {
-        return after.is_empty() || after.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        return after.is_empty() || after.strip_prefix(':').is_some_and(valid_port);
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
-    if let Some(p) = port && (p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+    if let Some(p) = port && !valid_port(p) {
         return false;
     }
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
@@ -956,6 +996,11 @@ mod tests {
             "http://localhost@evil.com/v1",
             "http://[::1]evil.com/v1",
             "http://localhost:abc/v1",
+            "http://localhost:99999/v1",
+            "http://localhost:0/v1",
+            "https://",
+            "https://example.com:99999/v1",
+            "https://user@example.com/v1",
             "ftp://localhost/v1",
         ] {
             assert!(read(&format!("[provider.openai]\nurl = \"{bad}\"")).is_err(), "should reject {bad}");

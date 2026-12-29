@@ -383,8 +383,20 @@ impl Plan {
     }
 
     pub fn redact(&self, s: &str) -> String {
-        let s = s.replace(&*format!("Bearer {}", self.saved.lock().unwrap().access), "[token]");
-        regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap().replace_all(&s, "[token]").into_owned()
+        static JWT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"eyJ[A-Za-z0-9_\-.]{16,}").unwrap());
+        let (access, refresh) = {
+            let g = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+            (g.access.clone(), g.refresh.clone())
+        };
+        let mut out = s.to_string();
+        if !access.is_empty() {
+            out = out.replace(&format!("Bearer {access}"), "[token]");
+            out = out.replace(&access, "[token]");
+        }
+        if !refresh.is_empty() {
+            out = out.replace(&refresh, "[token]");
+        }
+        JWT.replace_all(&out, "[token]").into_owned()
     }
 }
 
@@ -587,16 +599,17 @@ pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     let (code, client) = tokio::time::timeout(Duration::from_secs(900), wait).await.context("等待登录超时")??;
 
     let _alone = store.lock().await?;
-    if s.client.is_empty() {
-        s.client = client;
+    let mut next = s.clone();
+    if next.client.is_empty() {
+        next.client = client;
         // 初次注册可保留客户端标识，换号时则等新凭据校验通过后再写入。
         if !fresh {
-            store.save(&s)?;
+            store.save(&next)?;
         }
     }
     let form = [
         ("grant_type", "authorization_code"),
-        ("client_id", &s.client),
+        ("client_id", &next.client),
         ("code", &code),
         ("code_verifier", &attempt.verifier),
         ("redirect_uri", &redirect),
@@ -604,18 +617,23 @@ pub async fn login(fresh: bool) -> Result<Arc<Plan>> {
     ];
     let (st, v) = post(&http, TOKEN, &form).await?;
     if !st.is_success() {
+        // Persist newly registered client_id so retries do not re-register, without wiping existing valid credentials on `fresh`.
+        if !fresh && s.client.is_empty() && !next.client.is_empty() {
+            s.client = next.client;
+            let _ = store.save(&s);
+        }
         bail!("换取凭据失败：HTTP {st} {}", trouble(&v).code);
     }
     let keys: Value = serde_json::from_str(&http.get(KEYS).send().await.context("无法获取登录服务的公钥")?.text().await?).context("公钥格式未知")?;
-    let who = identity(v["id_token"].as_str().unwrap_or(""), &keys, &s.client, &attempt.nonce, now()).context("登录结果校验失败")?;
+    let who = identity(v["id_token"].as_str().unwrap_or(""), &keys, &next.client, &attempt.nonce, now()).context("登录结果校验失败")?;
     let subject = who["sub"].as_str().unwrap_or("");
-    if !s.subject.is_empty() && s.subject != subject {
+    if !next.subject.is_empty() && next.subject != subject {
         bail!("登录的是另一个账号，原登录保持不变。更换账号请运行 {APP} login --new");
     }
-    (s.subject, s.email) = (subject.into(), who["email"].as_str().unwrap_or("").into());
-    store.finish_login(&mut s, &v)?;
-    println!("已登录：{}", if s.email.is_empty() { "ChatGPT" } else { &s.email });
-    Plan::with(store, s)
+    (next.subject, next.email) = (subject.into(), who["email"].as_str().unwrap_or("").into());
+    store.finish_login(&mut next, &v)?;
+    println!("已登录：{}", if next.email.is_empty() { "ChatGPT" } else { &next.email });
+    Plan::with(store, next)
 }
 
 /// End the sign-in here and at OpenAI.

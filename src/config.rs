@@ -456,6 +456,11 @@ impl Config {
 
     /// The key in this variable. One that was entered for a service goes to where that was then, and nowhere else.
     pub fn key(&self, name: &str) -> Result<Key> {
+        if name.starts_with(crate::providers::PREFIX) {
+            let service = self.services().into_iter().find(|s| s.key_env == name);
+            return service.and_then(|s| crate::providers::credential(crate::providers::kind(&s)?, &s.url))
+                .ok_or_else(|| anyhow::anyhow!("本地服务不可用，请重新检测"));
+        }
         if let Some(s) = self.services().into_iter().find(|s| s.key_env == name)
             && let Some(only) = crate::key::Safe::usual().and_then(|safe| safe.only_for(name))
             && place(&s.url).as_ref() != Some(&only)

@@ -453,6 +453,8 @@ pub fn start(guide: bool) -> Result<()> {
     app.speak();
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
+    runtime.spawn(crate::providers::warm_local_services());
+    runtime.spawn(crate::providers::fallback::monitor(app.clone()));
     let ears = Arc::downgrade(&app);
     ui::set_front(move |f| {
         if let Some(app) = ears.upgrade() {

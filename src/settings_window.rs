@@ -4,6 +4,7 @@
 //! The library for WebView2 uses an older version of the windows crate. Only this file knows both.
 use crate::accounts::{Side, Who};
 use crate::app::App;
+use crate::providers::{self, local_services};
 use crate::audio::{self, AudioEv, Source};
 use crate::auth::Auth;
 use crate::overlay::scaling;
@@ -515,20 +516,29 @@ impl Window {
             "cancel" => self.give_up(),
             "test" => {
                 self.give_up();
-                let (Some(side), app, [id, url, key, model]) = (side, self.app.clone(), ["id", "url", "key", "model"].map(|k| s(k).to_string())) else { return };
-                self.doing = Some(self.later(async move { tried(&app, side, &id, &url, &key, &model).await }));
+                let (Some(side), app, [id, url, key, model, local]) = (side, self.app.clone(), ["id", "url", "key", "model", "local"].map(|k| s(k).to_string())) else { return };
+                self.doing = Some(self.later(async move { tried(&app, side, &id, &url, &key, &model, &local).await }));
             }
             "models" => {
                 if let Some(a) = self.asking.take() {
                     a.abort();
                 }
-                let (Some(side), n, app, [id, url, key]) = (side, m["n"].clone(), self.app.clone(), ["id", "url", "key"].map(|k| s(k).to_string())) else { return };
-                self.asking = Some(self.later(async move { json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key).await.into_iter().map(|o| [o.id, o.full]).collect::<Vec<_>>()}) }));
+                let (Some(side), n, app, [id, url, key, local]) = (side, m["n"].clone(), self.app.clone(), ["id", "url", "key", "local"].map(|k| s(k).to_string())) else { return };
+                self.asking = Some(self.later(async move { json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key, &local).await.into_iter().map(|o| [o.id, o.full, o.capability.into()]).collect::<Vec<_>>()}) }));
+            }
+            "fallback" => {
+                let Some(side) = side else {return};
+                if let Err(e) = providers::fallback::set(&self.app.accounts(),side,s("id")) { complain(&e.to_string()); }
+                self.state();
+            }
+            "magpie" => {
+                let force = m["force"].as_bool().unwrap_or(false);
+                self.later(async move { local_services(force).await });
             }
             "use" => {
                 let Some(side) = side else { return };
                 let first = !self.app.accounts().ready();
-                match self.app.accounts().enter(side, s("id"), s("name"), s("url"), s("key"), s("model")) {
+                match self.app.accounts().enter_provider(side, s("id"), s("name"), s("url"), s("key"), s("model"), s("local")) {
                     Ok(id) => {
                         // only to be shown: it works without
                         if let Some(full) = m["full"].as_str() {
@@ -680,8 +690,8 @@ fn tested(ok: bool, text: &str, bad: &str) -> Value {
 }
 
 /// The models a service of the user's own says it has. Empty: it does not say, or does not answer.
-async fn offered(app: &App, side: Side, id: &str, url: &str, key: &str) -> Vec<offers::Offer> {
-    let (Ok(key), Ok(http)) = (app.accounts().key_for(id, url, key), crate::vision::client()) else { return vec![] };
+async fn offered(app: &App, side: Side, id: &str, url: &str, key: &str, local: &str) -> Vec<offers::Offer> {
+    let (Ok(key), Ok(http)) = (providers::resolve(&app.accounts(), id, url, key, local), crate::vision::client()) else { return vec![] };
     let auth = key.map(Auth::Key);
     match side {
         Side::Work => probe::offers(&http, url, auth.as_ref()).await,
@@ -711,8 +721,8 @@ async fn called_anew(app: &App) -> bool {
 }
 
 /// Try a service of the user's own: a few small questions, and what comes of them in one sentence.
-async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str) -> Value {
-    let key = match app.accounts().key_for(id, url, key) {
+async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str, local: &str) -> Value {
+    let key = match providers::resolve(&app.accounts(), id, url, key, local) {
         Ok(k) => k,
         Err(why) => return tested(false, &why, "key"),
     };
@@ -765,6 +775,7 @@ fn why_not(why: &str) -> String {
 /// Everything the page shows.
 fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
+    s["fallback"] = json!({"work":providers::fallback::selected(&app.accounts(),&s,Side::Work),"hear":providers::fallback::selected(&app.accounts(),&s,Side::Hear)});
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
     s["services"] = more(app, s["services"].take());

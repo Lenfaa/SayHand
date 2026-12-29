@@ -17,6 +17,10 @@ use std::time::Duration;
 /// Somebody looks at the window and waits.
 const PATIENCE: Duration = Duration::from_secs(5);
 const PAGES: usize = 10;
+/// Magpie lists chat models alone unless `kind` asks for the kinds that do not chat. These are the two SayHand uses.
+const MAGPIE_KINDS: &str = "chat,transcription";
+/// How long a service has to say it is Magpie before the list is asked for in the old way.
+const HELLO_PATIENCE: Duration = Duration::from_millis(1500);
 
 /// Made for something else than working on a screen. `type`: as Together calls them.
 const NO_WORKER: [&str; 11] = ["image", "embedding", "embeddings", "rerank", "moderation", "video", "transcribe", "transcription", "audio", "tts", "speech"];
@@ -39,6 +43,7 @@ enum Pages {
 pub struct Offer {
     pub id: String,
     pub full: String,
+    pub capability: &'static str,
 }
 
 const FULL: &str = "full";
@@ -60,19 +65,30 @@ pub async fn models(http: &reqwest::Client, written: &str, auth: Option<&Auth>) 
 
 /// All of them, whatever they are made for.
 pub async fn all(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec<Offer> {
-    told(http, written, auth).await.into_iter().map(|m| Offer { id: m.id, full: m.full }).collect()
+    told(http, written, auth).await.into_iter().map(|m| Offer { id: m.id, full: m.full, capability: "" }).collect()
+}
+
+pub fn catalog_sides(rows:&[Value])->(bool,bool) {
+    let all:Vec<_>=rows.iter().filter_map(read).collect();
+    (all.iter().any(can_work),all.iter().any(can_hear))
+}
+fn can_work(m:&Told)->bool {
+    ![m.sees, m.calls, m.writes].contains(&Some(false)) && !NO_WORKER.contains(&m.kind.as_str())
+}
+fn can_hear(m:&Told)->bool {
+    ![m.hears, m.writes].contains(&Some(false)) && !NO_WORKER[..6].contains(&m.kind.as_str()) && m.kind != "tts"
 }
 
 /// Those that may be able to work on a screen, the likely ones first.
 pub async fn for_work(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec<Offer> {
-    let able = |m: &Told| ![m.sees, m.calls, m.writes].contains(&Some(false)) && !NO_WORKER.contains(&m.kind.as_str());
-    sorted(told(http, written, auth).await.into_iter().filter(able), |name| [&ELSE[..], &SOUNDS, &WRITES_DOWN].iter().any(|w| named(name, w)) as u8)
+    let able = can_work;
+    sorted(told(http, written, auth).await.into_iter().filter(able), false, |name| [&ELSE[..], &SOUNDS, &WRITES_DOWN].iter().any(|w| named(name, w)) as u8)
 }
 
 /// Those that may be able to write down what is said, the likely ones first.
 pub async fn for_speech(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec<Offer> {
-    let able = |m: &Told| ![m.hears, m.writes].contains(&Some(false)) && !NO_WORKER[..6].contains(&m.kind.as_str());
-    sorted(told(http, written, auth).await.into_iter().filter(able), |name| match () {
+    let able = can_hear;
+    sorted(told(http, written, auth).await.into_iter().filter(able), true, |name| match () {
         _ if named(name, &WRITES_DOWN) => 0,
         _ if named(name, &ELSE) => 3,
         _ if named(name, &SOUNDS) => 1,
@@ -80,10 +96,27 @@ pub async fn for_speech(http: &reqwest::Client, written: &str, auth: Option<&Aut
     })
 }
 
-fn sorted(all: impl Iterator<Item = Told>, rank: impl Fn(&str) -> u8) -> Vec<Offer> {
+fn sorted(all: impl Iterator<Item = Told>, speech: bool, rank: impl Fn(&str) -> u8) -> Vec<Offer> {
     let mut all: Vec<_> = all.map(|m| ((rank(&m.id), bits(&m.id), m.id.clone()), m)).collect();
     all.sort_by(|a, b| a.0.cmp(&b.0));
-    all.into_iter().map(|(_, m)| Offer { id: m.id, full: m.full }).collect()
+    all.into_iter().map(|(_, m)| {
+        let capability = if speech {
+            match m.kind.as_str() {
+                "transcription" | "transcribe" => "asr",
+                "realtime" if m.hears == Some(true) => "live",
+                _ if m.hears == Some(true) => "audioIn",
+                _ => "unknown",
+            }
+        } else {
+            match (m.sees, m.calls) {
+                (Some(true), Some(true)) => "visionTools",
+                (Some(true), _) => "visionOnly",
+                (_, Some(true)) => "toolsOnly",
+                _ => "unknown",
+            }
+        };
+        Offer { id: m.id, full: m.full, capability }
+    }).collect()
 }
 
 /// The name, if there is a number in it that the id does not have: "deepseek-flash" is "DeepSeek-V4.1-Flash" there. Otherwise it is only the
@@ -134,21 +167,52 @@ fn read(m: &Value) -> Option<Told> {
     let Some(id) = m.as_str().or_else(|| ["id", "model", "name"].iter().find_map(|k| m[*k].as_str())).map(str::trim).filter(|id| !id.is_empty()) else { return None };
     let list = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect::<Vec<_>>());
     let has = |l: &Option<Vec<String>>, words: &[&str]| l.as_ref().filter(|l| !l.is_empty()).map(|l| l.iter().any(|x| words.contains(&x.as_str())));
-    // OpenRouter, DeepSeek, 阿里云百炼
-    let goes_in = [&m["architecture"]["input_modalities"], &m["input_modalities"], &m["inference_metadata"]["request_modality"]].into_iter().find_map(list);
-    let comes_out = [&m["architecture"]["output_modalities"], &m["output_modalities"], &m["inference_metadata"]["response_modality"]].into_iter().find_map(list);
+    // OpenRouter, DeepSeek, 阿里云百炼, Magpie
+    let goes_in = [&m["architecture"]["input_modalities"], &m["input_modalities"], &m["modalities"]["input"], &m["inference_metadata"]["request_modality"]].into_iter().find_map(list);
+    let comes_out = [&m["architecture"]["output_modalities"], &m["output_modalities"], &m["modalities"]["output"], &m["inference_metadata"]["response_modality"]].into_iter().find_map(list);
     let can = &m["capabilities"];
+    // Magpie names the endpoints in `native_endpoints`; its speech-to-text models are listed only when asked for by kind.
+    let endpoints = list(&m["native_endpoints"]).unwrap_or_default();
+    let transcribes = endpoints.iter().any(|e| e.ends_with("/audio/transcriptions"))
+        || ["task","type","pipeline_tag"].iter().any(|k|matches!(m[*k].as_str(),Some("asr"|"stt"|"automatic-speech-recognition"|"speech-to-text"|"transcription"|"transcribe")))
+        || can["transcription"]==true;
     Some(Told {
         id: id.into(),
         // Anthropic, Gemini; all the others
         full: ["display_name", "name"].iter().find_map(|k| m[*k].as_str()).map_or(String::new(), |name| fuller(id, name)),
-        kind: m["type"].as_str().unwrap_or("").to_lowercase(),
+        kind: if transcribes { "transcription".into() } else { m["type"].as_str().unwrap_or("").to_lowercase() },
         // Kimi, Anthropic, Mistral
         sees: has(&goes_in, &["image", "vision"]).or(m["supports_image_in"].as_bool()).or(can["image_input"]["supported"].as_bool()).or(can["vision"].as_bool()),
-        hears: has(&goes_in, &["audio"]),
+        hears: if transcribes { Some(true) } else { has(&goes_in, &["audio"]).or(can["audio_input"].as_bool()) },
         writes: has(&comes_out, &["text"]).or(can["completion_chat"].as_bool()),
         calls: has(&list(&m["supported_parameters"]), &["tools"]).or(has(&list(&m["features"]), &["function-calling"])).or(can["function_calling"].as_bool()),
     })
+}
+
+/// Where Magpie says its name: the root of the service, not below the versioned part.
+fn hello_url(written: &str) -> Option<Url> {
+    let written = written.trim();
+    let plain = written.strip_prefix("wss://").map(|r| format!("https://{r}")).or(written.strip_prefix("ws://").map(|r| format!("http://{r}"))).unwrap_or(written.into());
+    let full = plain.split(['?', '#']).next().unwrap_or(&plain).trim_end_matches('/');
+    let bare = ["/audio/transcriptions", "/tools/asr", "/realtime"].iter().find_map(|e| full.strip_suffix(e)).unwrap_or(&plain);
+    let (base, _) = wire::base(bare).ok()?;
+    let mut url = base.clone();
+    let path = base.path().trim_end_matches('/');
+    let prefix = path.strip_suffix("/v1").unwrap_or(path);
+    url.set_path(&format!("{prefix}/api/hello"));
+    url.set_query(None);
+    Some(url)
+}
+
+/// Magpie answers `/api/hello` with its name. Only it is asked for the kinds that do not chat; every other service keeps its own list.
+async fn is_magpie(http: &reqwest::Client, written: &str, auth: Option<&HeaderValue>) -> bool {
+    let Some(url) = hello_url(written) else { return false };
+    let ask = async {
+        let r = Manner::new(Format::Chat).signed(http.get(url), auth).send().await.ok()?;
+        let v: Value = r.json().await.ok()?;
+        Some(v["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("magpie")))
+    };
+    tokio::time::timeout(HELLO_PATIENCE, ask).await.ok().flatten().unwrap_or(false)
 }
 
 async fn told(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec<Told> {
@@ -159,11 +223,27 @@ async fn told(http: &reqwest::Client, written: &str, auth: Option<&Auth>) -> Vec
     let mut got = vec![];
     // what has come until then is better than nothing
     let _ = tokio::time::timeout(PATIENCE, async {
-        for (pages, address) in places(written) {
-            fill(&mut got, http, pages, address, header.as_ref()).await;
+        let lists = places(written);
+        for (pages, address) in &lists {
+            fill(&mut got, http, *pages, address.clone(), header.as_ref()).await;
             if !got.is_empty() {
-                return;
+                break;
             }
+        }
+        // Magpie's own rows name their native endpoints; only such a service is asked for the kinds that do not chat.
+        if got.iter().any(|m| m["native_endpoints"].is_array()) && is_magpie(http, written, header.as_ref()).await {
+            let normal = got.clone();
+            got.clear();
+            for (pages, address) in &lists {
+                let mut address = address.clone();
+                let _ = address.query_pairs_mut().append_pair("kind", MAGPIE_KINDS);
+                fill(&mut got, http, *pages, address, header.as_ref()).await;
+                if !got.is_empty() {
+                    return;
+                }
+            }
+            // A Magpie without `kind`, or a gateway that refused it, still has the old list.
+            got = normal;
         }
     })
     .await;

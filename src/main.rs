@@ -42,6 +42,7 @@ mod overlay;
 mod phrases;
 mod pointer_lease;
 mod probe;
+mod providers;
 mod prompts;
 mod proxy;
 mod replay;

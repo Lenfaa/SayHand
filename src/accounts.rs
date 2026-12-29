@@ -407,8 +407,11 @@ impl Accounts {
         ];
         let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
-            let key = cfg.key(&s.key_env).ok();
-            json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model})
+            let local = crate::providers::kind(s);
+            let key = cfg.key(&s.key_env).ok().filter(|_|local.is_none());
+            let mut row = json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model});
+            if let Some(kind)=local {row["local"]=kind.into();}
+            row
         };
         let hand = needs(&cfg.provider);
         let hears = ear(&cfg, has);
@@ -517,12 +520,17 @@ impl Accounts {
             return Key::from(CUSTOM, key).map(Some).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).into());
         }
         let cfg = self.config();
-        Ok(cfg.services().iter().find(|s| s.id == id && s.is_at(url)).and_then(|s| cfg.key(&s.key_env).ok()))
+        Ok(cfg.services().iter().find(|s| s.id == id && s.is_at(url) && (!s.key_env.starts_with(crate::providers::PREFIX) || s.url == url)).and_then(|s| cfg.key(&s.key_env).ok()))
     }
 
     /// Keep a service that has been tried just now, and use it on this side. `id`: empty for a new one. Returns the id. A key that is not
     /// entered is the one from before, unless the address leads somewhere else now.
+    #[cfg(test)]
     pub fn enter(&self, side: Side, id: &str, name: &str, url: &str, key: &str, model: &str) -> Result<String> {
+        self.enter_provider(side,id,name,url,key,model,"")
+    }
+
+    pub fn enter_provider(&self, side: Side, id: &str, name: &str, url: &str, key: &str, model: &str, local: &str) -> Result<String> {
         let cfg = self.config();
         let all = cfg.services();
         let old = all.iter().find(|s| s.id == id);
@@ -543,7 +551,11 @@ impl Accounts {
         }
         let (safe, before) = (Safe::usual().context(NO_HOME)?, Has::of(&cfg));
         // the key first: with an address and no key nothing would work
-        if !key.trim().is_empty() {
+        if !local.is_empty() {
+            anyhow::ensure!(crate::providers::credential(local,url).is_some(), "请重新检测本地服务");
+            new.key_env = crate::providers::reference(local,&new.id);
+        } else if !key.trim().is_empty() {
+            if new.key_env.starts_with(crate::providers::PREFIX) { new.key_env = Service::key_name(&new.id); }
             safe.put_for(&new.key_env, key, &services::place(&new.url).unwrap_or_default())?;
         } else if !old.is_some_and(|o| o.is_at(&new.url)) {
             new.key_env = Service::key_name(&new.id);
@@ -835,6 +847,25 @@ mod tests {
         let c = after(start.clone());
         let c = after([start, ended(&c, Who::Custom, "b", keys(false, [false, false, true], true), Has::default())].concat());
         assert_eq!((needs(&c.provider), c.ear, c.chosen_services()), (Who::Api, None, ["", ""]));
+    }
+
+    #[test]
+    fn discovered_services_round_trip_without_storing_credentials() {
+        let folder=std::env::temp_dir().join(format!("sayhand-discovered-{}",std::process::id()));
+        let a=Accounts(Home(folder.clone()));
+        a.0.prepare().unwrap();
+        let first=a.enter_provider(Side::Work,"","First","http://127.0.0.1:18421/v1","","vision","compatible").unwrap();
+        let second=a.enter_provider(Side::Hear,"","Second","http://127.0.0.1:18422/v1","","voice","compatible").unwrap();
+        let saved=a.state(&[]);
+        assert_eq!(saved["service"],json!({"work":first,"hear":second}));
+        assert!(saved["services"].as_array().unwrap().iter().all(|s|s["local"]=="compatible" && s["key"]==false));
+        assert!(a.enter_provider(Side::Work,"","Unsafe","https://example.org/v1","","vision","compatible").is_err());
+        assert!(!read_text(&a.0.settings()).unwrap().contains("no-key"));
+        a.enter_provider(Side::Work,&second,"Second","http://127.0.0.1:18422/v1","","action","compatible").unwrap();
+        a.pick(Side::Work,&first).unwrap();
+        assert_eq!(a.state(&[])["service"],json!({"work":first,"hear":second}));
+        assert!(crate::providers::fallback::set(&a,Side::Work,&second).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -341,6 +341,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires the local ASR bridge and a sample WAV"]
+    async fn installed_asr_streams_twice() {
+        let base=std::env::var("SAYHAND_TEST_ASR_URL").unwrap();
+        let url=base.as_str();
+        let discovered=crate::providers::local_services(true).await;
+        assert!(discovered["services"].as_array().unwrap().iter().any(|s|s["url"]==url && s["side"]=="hear"));
+        let http = crate::vision::client().unwrap();
+        let list = crate::offers::for_speech(&http,url,None).await;
+        assert!(!list.is_empty());
+        assert!(crate::offers::for_work(&http,url,None).await.is_empty());
+        let sample = std::env::var("SAYHAND_TEST_WAV").unwrap();
+        let audio = crate::audio::read_wav(std::path::Path::new(&sample)).unwrap().concat();
+        for model in list {
+            let found = crate::hearing::probe(&http,url,&model.id,None).await.unwrap();
+            let mut d=desk(&model.id,url);
+            d.along=Along::over(found.open(&model.id).unwrap(),json!({}),0.,Key::none(),d.ledger.clone());
+            for _ in 0..2 {
+                let result=d.say(audio.chunks(2400).map(|c|c.to_vec()).collect()).await.unwrap();
+                println!("Transcription completed in {} ms",result.ms);
+                assert!(!result.text.is_empty());
+            }
+            assert!(!d.so_far.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn words_come_while_somebody_speaks_and_one_connection_is_enough() {
         let (url, mut got) = pretend(|_| None).await;
         let d = desk("one", &url);

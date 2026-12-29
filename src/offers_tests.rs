@@ -60,7 +60,7 @@ async fn the_version_is_shown_where_the_id_leaves_it_out() {
     let list = json!({"object": "list", "data": [{"id": "deepseek-flash", "object": "model", "owned_by": "deepseek", "name": "DeepSeek-V4.1-Flash", "input_modalities": ["text", "image"], "output_modalities": ["text"]},
         {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek", "name": "DeepSeek-V4-Pro", "input_modalities": ["text", "image"], "output_modalities": ["text"]}]});
     let (url, _) = service(move |_| ok(list.clone())).await;
-    let offer = |id: &str, full: &str| Offer { id: id.into(), full: full.into() };
+    let offer = |id: &str, full: &str| Offer { id: id.into(), full: full.into(), capability: "visionOnly" };
     assert_eq!(for_work(&crate::vision::client().unwrap(), &url, Some(&key())).await, [offer("deepseek-flash", "DeepSeek-V4.1-Flash"), offer("deepseek-v4-pro", "")]);
     for (id, name, full) in [
         ("openai/gpt-5.10", "OpenAI: GPT-5.10", ""),
@@ -140,4 +140,100 @@ fn where_the_list_is() {
     assert_eq!(of("https://api.deepseek.com/anthropic"), ["https://api.deepseek.com/anthropic/v1/models", "https://api.deepseek.com/anthropic/models", "https://api.deepseek.com/v1/models", "https://api.deepseek.com/models"]);
     assert_eq!(of("https://generativelanguage.googleapis.com/v1beta/openai/"), ["https://generativelanguage.googleapis.com/v1beta/openai/models"]);
     assert_eq!(of("not an address at all"), Vec::<String>::new());
+}
+
+#[test]
+fn magpie_hello_is_at_the_root() {
+    assert_eq!(hello_url("http://127.0.0.1:3425/v1").unwrap().as_str(), "http://127.0.0.1:3425/api/hello");
+    assert_eq!(hello_url("http://127.0.0.1:3425/v1/audio/transcriptions").unwrap().as_str(), "http://127.0.0.1:3425/api/hello");
+    assert_eq!(hello_url("https://magpie.example/proxy/v1").unwrap().as_str(), "https://magpie.example/proxy/api/hello");
+    assert!(hello_url("not an address at all").is_none());
+}
+
+#[test]
+fn magpie_transcription_is_only_for_speech() {
+    let speech = read(&json!({"id": "demo-b/transcribe", "type": "model", "native_endpoints": ["/v1/audio/transcriptions"]})).unwrap();
+    assert_eq!((speech.kind.as_str(), speech.hears, speech.sees, speech.writes), ("transcription", Some(true), None, None));
+    let chat = read(&json!({"id": "demo-b/vision", "type": "model", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]})).unwrap();
+    assert_eq!((chat.kind.as_str(), chat.hears, chat.sees, chat.writes), ("model", Some(false), Some(true), Some(true)));
+}
+
+#[tokio::test]
+async fn magpie_lists_chat_and_transcription_models() {
+    let (url, got) = service(|a: &Asked| match a.path.as_str() {
+        "/api/hello" => ok(json!({"name": "magpie", "version": "test"})),
+        p if p.starts_with("/v1/models") && p.contains("kind=chat") => ok(json!({"data": [
+            {"id": "demo-b/vision", "type": "model", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]},
+            {"id": "demo-a/vision", "type": "model", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]},
+            {"id": "demo-c/text", "type": "model", "modalities": {"input": ["text"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]},
+            {"id": "demo-b/transcribe", "type": "model", "native_endpoints": ["/v1/audio/transcriptions"]},
+            {"id": "demo-a/transcribe", "type": "model", "native_endpoints": ["/v1/audio/transcriptions"]}
+        ]})),
+        p if p.starts_with("/v1/models") => ok(json!({"data": [
+            {"id": "demo-b/vision", "type": "model", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]}
+        ]})),
+        _ => no(),
+    })
+    .await;
+    let http = crate::vision::client().unwrap();
+    let mut work = ids(for_work(&http, &format!("{url}/v1"), Some(&key())).await);
+    work.sort();
+    assert_eq!(work, ["demo-a/vision", "demo-b/vision"]);
+    let speech = ids(for_speech(&http, &format!("{url}/v1"), Some(&key())).await);
+    assert_eq!(speech.len(), 2, "{speech:?}");
+    assert!(speech.iter().any(|s| s == "demo-b/transcribe") && speech.iter().any(|s| s == "demo-a/transcribe"), "{speech:?}");
+    let asked = got.lock().unwrap();
+    let paths: Vec<&str> = asked.iter().map(|a| a.path.as_str()).collect();
+    assert!(asked.iter().any(|a| a.path == "/api/hello"), "{paths:?}");
+    assert!(asked.iter().any(|a| a.path.starts_with("/v1/models?") && a.path.contains("kind=chat")), "{paths:?}");
+}
+
+#[tokio::test]
+async fn only_magpie_is_asked_for_other_kinds() {
+    let (url, got) = service(|a: &Asked| match a.path.as_str() {
+        "/api/hello" => no(),
+        "/v1/models" => ok(json!({"data": [{"id": "m", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]}]})),
+        _ => no(),
+    })
+    .await;
+    let http = crate::vision::client().unwrap();
+    assert_eq!(ids(for_work(&http, &format!("{url}/v1"), Some(&key())).await), ["m"]);
+    assert!(got.lock().unwrap().iter().all(|a| !a.path.contains("kind=")));
+}
+
+#[tokio::test]
+async fn magpie_without_kinds_keeps_its_old_list() {
+    let (url, got) = service(|a: &Asked| match a.path.as_str() {
+        "/api/hello" => ok(json!({"name": "magpie"})),
+        p if p.starts_with("/v1/models") && p.contains("kind=") => no(),
+        "/v1/models" => ok(json!({"data": [{"id": "m", "modalities": {"input": ["text", "image"], "output": ["text"]}, "native_endpoints": ["/v1/chat/completions"]}]})),
+        _ => no(),
+    })
+    .await;
+    let http = crate::vision::client().unwrap();
+    assert_eq!(ids(for_work(&http, &format!("{url}/v1"), Some(&key())).await), ["m"]);
+    let asked = got.lock().unwrap();
+    let paths: Vec<&str> = asked.iter().map(|a| a.path.as_str()).collect();
+    assert!(asked.iter().any(|a| a.path.contains("kind=")), "{paths:?}");
+    assert!(asked.iter().any(|a| a.path == "/v1/models"), "{paths:?}");
+}
+
+#[tokio::test]
+async fn capability_tags_keep_unknowns_and_separate_speech_from_action() {
+    let (url, _) = service(|_| ok(json!({"data":[
+        {"id":"action", "input_modalities":["text","image"], "supported_parameters":["tools"]},
+        {"id":"dictation", "native_endpoints":["/v1/audio/transcriptions"]},
+        {"id":"unknown"},
+        {"id":"voice","type":"tts"}
+    ]}))).await;
+    let http = crate::vision::client().unwrap();
+    let work = for_work(&http, &url, None).await;
+    let speech = for_speech(&http, &url, None).await;
+    assert_eq!(work.len(), 2);
+    assert_eq!(speech.len(), 2);
+    assert!(work.iter().any(|m| m.id == "action" && m.capability == "visionTools"));
+    assert!(speech.iter().any(|m| m.id == "dictation" && m.capability == "asr"));
+    for list in [work, speech] {
+        assert!(list.iter().any(|m| m.id == "unknown" && m.capability == "unknown"));
+    }
 }

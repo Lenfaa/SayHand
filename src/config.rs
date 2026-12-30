@@ -412,6 +412,7 @@ pub enum VoiceprintFailPolicy {
 
 section!(Voiceprint {
     enabled: bool = false,
+    profile: String = "default".into(),
     mode: VoiceprintMode = VoiceprintMode::SoftGate,
     threshold: f32 = 0.75,
     reject_threshold: f32 = 0.65,
@@ -447,6 +448,12 @@ impl Voiceprint {
         }
         if self.confirm_segments == 0 || self.confirm_segments > 100 {
             return Err("[voiceprint] confirm_segments 应在 1 到 100 之间".into());
+        }
+        if self.profile.is_empty()
+            || self.profile.len() > 64
+            || !self.profile.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err("[voiceprint] profile 只能由 1 到 64 个英文字母、数字、下划线或连字符组成".into());
         }
         let dir = Path::new(&self.embedding_dir);
         if self.embedding_dir.trim().is_empty()

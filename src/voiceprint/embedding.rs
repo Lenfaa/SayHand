@@ -107,6 +107,14 @@ pub enum Decision {
 }
 
 impl Decision {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Other => "other",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
     pub fn zh(self) -> &'static str {
         match self {
             Self::Owner => "本人",

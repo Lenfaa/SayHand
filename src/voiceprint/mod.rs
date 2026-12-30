@@ -1,10 +1,11 @@
 //! Local speaker embedding and offline diagnostics.
 //!
-//! P0 deliberately has no live audio hook. It cannot reject a command, alter the confirmation
+//! The live hook is a bounded passive observer. It cannot reject a command, alter the confirmation
 //! gate, or affect Esc, pause and user takeover. Those controls remain in their existing paths.
 
 mod embedding;
 mod model;
+mod runtime;
 mod store;
 
 use crate::audio;
@@ -16,10 +17,17 @@ use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub use runtime::Runtime;
+
 const ENROLL_LEAST_FILES: usize = 3;
 const ENROLL_MOST_FILES: usize = 5;
 const ENROLL_LEAST_MS: u64 = 10_000;
 const ENROLL_MOST_MS: u64 = 30_000;
+
+/// Starts the passive sliding-window worker when configured. Disabled is a no-op.
+pub fn start_runtime(cfg: &crate::config::Voiceprint, log: crate::log::Log) -> Result<Option<Runtime>> {
+    runtime::start(cfg, log)
+}
 
 pub fn enroll(cfg: &Config, profile: &str, files: &[PathBuf], replace: bool) -> Result<()> {
     store::validate_profile(profile)?;
@@ -128,7 +136,7 @@ pub fn status(cfg: &Config, profile: &str) -> Result<()> {
     println!("注册时间: {}", enrolled.created_at);
     println!("来源: {} 个文件，{} 个音频样本，约 {:.1} 秒", enrolled.source_files, enrolled.audio_samples, enrolled.duration_ms as f64 / 1000.0);
     println!("与当前配置的模型哈希相同: {}", if same_hash { "是" } else { "否或尚未配置" });
-    println!("运行期接入: P0 未安装；enabled 不会拦截或放行现有语音命令");
+    println!("运行期接入: 仅被动滑窗记录；不会拦截或放行现有语音命令");
     Ok(())
 }
 

@@ -4,14 +4,91 @@
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const RATE: u32 = 24000;
 pub const CHUNK: usize = RATE as usize * 40 / 1000;
+
+/// One completed 40 ms chunk copied to an optional diagnostic consumer.
+pub struct VoiceFrame {
+    pub stream: u64,
+    pub sequence: u64,
+    pub samples: Vec<i16>,
+}
+
+struct TapState {
+    token: u64,
+    tx: SyncSender<VoiceFrame>,
+    stream: Option<u64>,
+    sequence: u64,
+}
+
+impl TapState {
+    fn next(&mut self, stream: u64, samples: &[i16]) -> VoiceFrame {
+        let sequence = if self.stream.replace(stream) == Some(stream) {
+            self.sequence = self.sequence.saturating_add(1);
+            self.sequence
+        } else {
+            self.sequence = 0;
+            0
+        };
+        VoiceFrame { stream, sequence, samples: samples.to_vec() }
+    }
+}
+
+static NEXT_TAP: AtomicU64 = AtomicU64::new(1);
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+static TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TAP: LazyLock<Mutex<Option<TapState>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Keeps a bounded, off-thread voiceprint consumer installed until dropped.
+pub struct VoiceTap {
+    token: u64,
+}
+
+impl Drop for VoiceTap {
+    fn drop(&mut self) {
+        TAP_ACTIVE.store(false, Ordering::Release);
+        if let Ok(mut tap) = TAP.lock()
+            && tap.as_ref().is_some_and(|t| t.token == self.token)
+        {
+            tap.take();
+        }
+    }
+}
+
+/// Install one bounded consumer. `try_send` means the microphone/audio thread never waits for it.
+pub fn voice_tap(capacity: usize) -> Result<(VoiceTap, Receiver<VoiceFrame>)> {
+    if capacity == 0 {
+        bail!("voiceprint tap capacity should be positive");
+    }
+    let mut slot = TAP.lock().map_err(|_| anyhow::anyhow!("voiceprint tap lock is poisoned"))?;
+    if slot.is_some() {
+        bail!("a voiceprint tap is already running");
+    }
+    let token = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = sync_channel(capacity);
+    *slot = Some(TapState { token, tx, stream: None, sequence: 0 });
+    TAP_ACTIVE.store(true, Ordering::Release);
+    Ok((VoiceTap { token }, rx))
+}
+
+fn tap_send(stream: u64, samples: &[i16]) {
+    if !TAP_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut slot) = TAP.lock() else { return };
+    let Some(tap) = slot.as_mut() else { return };
+    let frame = tap.next(stream, samples);
+    if let Err(TrySendError::Disconnected(_)) = tap.tx.try_send(frame) {
+        TAP_ACTIVE.store(false, Ordering::Release);
+        slot.take();
+    }
+}
 
 #[derive(Clone)]
 pub enum Source {
@@ -259,6 +336,7 @@ pub fn peak(v: &[i16]) -> f32 {
 fn mic_loop<S>(
     mut open: impl FnMut(Sender<Raw>) -> Result<(S, MicInfo)>,
     tx: &UnboundedSender<Vec<i16>>,
+    stream: u64,
     on: &impl Fn(AudioEv),
     stop: &AtomicBool,
     first: Sender<Result<()>>,
@@ -283,6 +361,7 @@ fn mic_loop<S>(
                             (last, pause) = (Instant::now(), Duration::from_millis(100));
                             chunker.feed(d.into_iter(), |v| {
                                 on(AudioEv::Level(peak(&v)));
+                                tap_send(stream, &v);
                                 let _ = tx.send(v);
                             });
                         }
@@ -364,6 +443,7 @@ pub fn measure(min: Duration, max: Duration, show: impl FnMut(&[Heard])) -> Vec<
 pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) + Send + 'static) -> Result<Capture> {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
+    let stream = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
     match src {
         Source::Wav(p) => {
             let chunks = read_wav(p)?;
@@ -373,6 +453,7 @@ pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) +
                 for (i, c) in chunks.into_iter().chain(std::iter::repeat(vec![0i16; CHUNK])).enumerate() {
                     std::thread::sleep((t0 + Duration::from_millis(40 * (i as u64 + 1))).saturating_duration_since(Instant::now()));
                     on(AudioEv::Level(peak(&c)));
+                    tap_send(stream, &c);
                     if s2.load(Ordering::Relaxed) || tx.send(c).is_err() {
                         return;
                     }
@@ -391,7 +472,7 @@ pub fn start(src: &Source, tx: UnboundedSender<Vec<i16>>, on: impl Fn(AudioEv) +
                     let (dev, info) = find_mic(&want)?;
                     Ok((open(&dev, raw)?, info))
                 };
-                mic_loop(open, &tx, &on, &s2, first_tx)
+                mic_loop(open, &tx, stream, &on, &s2, first_tx)
             });
             first.recv().context("麦克风线程退出")??;
         }
@@ -437,6 +518,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_full_voice_tap_does_not_block_and_keeps_a_sequence_gap() {
+        let (tx, rx) = sync_channel(1);
+        let mut state = TapState { token: 1, tx, stream: None, sequence: 0 };
+        let sound = vec![1; CHUNK];
+        let first = state.next(7, &sound);
+        assert!(state.tx.try_send(first).is_ok());
+        let dropped = state.next(7, &sound);
+        assert!(matches!(state.tx.try_send(dropped), Err(TrySendError::Full(_))));
+        let next = state.next(7, &sound);
+        assert_eq!(next.sequence, 2);
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.stream, first.sequence), (7, 0));
+    }
+
     /// Fake microphone: every opening plays the next script.
     fn play(scripts: Vec<fn(&Sender<Raw>)>, ms: u64) -> (Vec<String>, usize) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -463,7 +559,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(ms));
                 stop.store(true, Ordering::Relaxed);
             });
-            mic_loop(open, &tx, &on, &stop, first);
+            mic_loop(open, &tx, 0, &on, &stop, first);
         });
         up.recv().unwrap().unwrap();
         (seen.into_inner().unwrap(), std::iter::from_fn(|| rx.try_recv().ok()).count())

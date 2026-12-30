@@ -1,8 +1,8 @@
-# 本地声纹模块（P0）
+# 本地声纹模块（P1 被动旁路）
 
 本模块只做本地说话人 embedding、离线评分和加密注册。它是逐句归属、防误触和多用户分流的软门禁基础，**不是身份认证，也不能保护付款、删除或不可撤销操作**。现有确认闸门、双击 Esc、暂停和用户接管逻辑不经过本模块。
 
-当前 P0 没有接入麦克风、`voice.rs`、`open_mic.rs`、`agent.rs` 或 `executor.rs`。即使配置中写了 `enabled = true`，运行期也不会拒绝或放行语音命令。
+`enabled = true` 时，模块从 24 kHz 音频链路复制 40 ms 块到有界旁路，在自己的线程里每 `hop_ms` 对最近 `window_ms` 重新打分并记录事件。它不等待，也不把结果交回 Gate、转写、`agent.rs` 或 `executor.rs`；队列满、推理失败或注册不匹配都不会改变现有语音命令。默认 `enabled = false` 时不创建线程、不加载模型，只保留音频线程中的一个原子状态检查和未启用的旁路分支。
 
 ## 模型与运行库
 
@@ -59,6 +59,7 @@ embedding_dimension = 192
 ```toml
 [voiceprint]
 enabled = false
+profile = "default"            # voiceprint-enroll 保存的配置名
 mode = "soft_gate"             # soft_gate / attribution_only / multi_user
 threshold = 0.75
 reject_threshold = 0.65
@@ -71,10 +72,10 @@ model_manifest = "models/voiceprint.toml"
 runtime_path = "models/onnxruntime.dll"
 runtime_sha256 = "把 DLL 校验值填在这里"
 embedding_dir = "voiceprints"
-fail_policy = "allow_and_mark" # allow_and_mark / reject / log_only
+fail_policy = "allow_and_mark" # 当前旁路接受 allow_and_mark / log_only
 ```
 
-`model_path`、`model_manifest` 和 `runtime_path` 相对设置文件目录解析。`window_ms` 必须与模型清单一致。`reject_threshold` 必须低于 `threshold`：分数达到 `threshold` 为“本人”，低于 `reject_threshold` 为“他人”，两者之间为“不确定”。这些数值需要用自己的模型、麦克风和房间数据校准，不是跨模型通用常数。
+`model_path`、`model_manifest` 和 `runtime_path` 相对设置文件目录解析。`window_ms` 必须与模型清单一致，`profile` 选择要比较的加密注册。`reject_threshold` 必须低于 `threshold`：分数达到 `threshold` 为“本人”，低于 `reject_threshold` 为“他人”，两者之间为“不确定”。这些数值需要用自己的模型、麦克风和房间数据校准，不是跨模型通用常数。
 
 项目原有的 `.cargo/config.toml` 对 Windows x64 MSVC 使用 `+crt-static`。`ort` 的 `load-dynamic` 特性让程序运行时加载 DLL，从而避免把它在链接期直接装入静态 CRT 宿主；这仍要求 DLL 与架构、CPU 能力和 ONNX Runtime ABI 匹配。DLL 自身可能依赖其他运行库，发布前应检查它的依赖链和许可证。校验值检查用于发现拿错文件或损坏，不是针对恶意改写的安全边界。
 
@@ -100,25 +101,27 @@ fail_policy = "allow_and_mark" # allow_and_mark / reject / log_only
 
 离线测试的最终分数，是各窗口 embedding 再次取平均并归一化后与注册向量的余弦相似度；窗口分数仅作诊断。确认状态机目前只有单元测试，不代表已经接到实时句子。
 
-## 流式取舍与后续阶段
+启用被动运行期后，日志里的 `ev = "voiceprint"` 事件包含 `ready`、`unavailable`、`score` 或 `failed` 状态。`score` 只记录配置名、`owner` / `other` / `uncertain`、保留六位小数的余弦分数、推理毫秒数和策略标记；不会记录音频、embedding、向量、Key 或原话。旁路队列容量为 16 个 40 ms 块；满了会丢给旁路，连续序号出现缺口时立即清空旧窗口，直到重新攒够一个完整窗口才再次评分。
 
-后续若要在听写主链路之前判定，0.5–1 秒窗口意味着本人标签最早只能在说完约 0.5–1 秒后稳定，推理慢时还会更晚。若不等待，只能先发送文字再做事后归属；若要“先判后发”，必须有限缓冲并接受额外延迟。重叠窗口不能冒充独立句子，试探性的 `Cut::Try` 也要等 `Cut::Stands` 或正确的去重后才能影响 `confirm_segments`。
+## 流式取舍与当前策略
 
-失败策略也不改变现有安全逻辑：
+0.5–1 秒窗口意味着标签最早只能在说完约 0.5–1 秒后稳定，推理慢时还会更晚。当前旁路不等待，因此只做事后归属和校准记录；它不会让听写或其他命令晚一个窗口。若要“先判后发”，必须有限缓冲并接受额外延迟。重叠窗口不能冒充独立句子，试探性的 `Cut::Try` 也要等 `Cut::Stands` 或正确的去重后才能影响 `confirm_segments`，所以本阶段不把滑窗直接计入连续确认。
 
-- `allow_and_mark`：声纹不可用或不确定时保持原行为并标记，优先保证可用性。
-- `log_only`：只做旁路记录，不改变归属。
+当前 `fail_policy` 也不改变现有安全逻辑：
+
+- `allow_and_mark`：保持原行为；每个分数日志带有 `mark: true`。
+- `log_only`：只记录被动分数，不带标记。
 - `reject`：将来只可能在新语音命令入口拒绝继续处理；不能停止推理模型、取消已确认动作或接管 Esc、暂停和用户操作。
 
-上述失败策略以及 `mode = "multi_user"` 在 P0 只做配置校验，没有实时效果。后续必须先交付被动滑窗旁路和融合测试，再决定是否把标签交到现有事件循环。
+`reject` 和 `mode = "multi_user"` 在当前版本会明确拒绝启动声纹旁路，不会退化成看似有效但实际只记录的配置。模型加载失败、注册缺失或模型不兼容时只写一条 `state: "unavailable"` 的脱敏事件，原有功能继续运行。下一步必须先完成真人阈值校准和句子边界融合，再增加“先判后发”或拒绝路径。
 
 ## 风险与不能承诺的结果
 
 - 手机回放、合成或克隆语音、不同麦克风、远场、感冒和气声都可能改变分数。低分不是可靠的“不是本人”，高分也不能证明本人。
 - 3–5 句注册可能欠拟合。模型更换、前端变化或窗口变化后，旧注册必须重新生成；模块用模型 id、SHA-256、采样率、窗长和维度拒绝跨空间比较。
 - 合成正弦或噪声只验证重采样、分窗、确定性、错误处理和资源消耗，不能提供有意义的 FAR/FRR/EER。真实 EER 需要另备有授权且带标签的多说话人、回放和合成语料；没有数据时应写“未测量”。
-- `+crt-static` 与动态 ONNX Runtime 的组合仍须在具体 Windows/MSVC 工具链上实际链接验证。若加载失败，不应自动切换另一推理后端，因为不同模型或实现产生的 embedding 未必兼容。
-- 延迟与内存要分别报告冷加载、单窗 p50/p95、CPU 实时率和峰值工作集，并注明模型哈希、硬件、线程配置和发布构建。P0 未持有模型产物，因此本仓库不提供未经测量的数字。
+- `+crt-static` 与动态 ONNX Runtime 的组合已经在本机 Windows/MSVC 上验证；加载失败时仍不应自动切换另一推理后端，因为不同模型或实现产生的 embedding 未必兼容。
+- 延迟与内存数据见上方的本机 release 实测，并注明模型哈希、硬件与发布构建；其他机器仍需重测。
 
 ## 合成夹具
 

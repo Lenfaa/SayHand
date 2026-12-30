@@ -113,7 +113,7 @@ run 的选项：
   --early-audio        连接建立前就开始播放 WAV
   --once <秒>          完成后退出，最长运行时间");
 
-const VOICEPRINT_HELP: &str = "声纹离线工具（P0 不接入实时音频，也不会执行门禁）：
+const VOICEPRINT_HELP: &str = "声纹工具（实时模式仅被动评分，不会执行门禁）：
   voiceprint-enroll [--profile <名称>] [--replace] <wav>...
                     用 3–5 个 PCM16 WAV 注册；总时长约 10–30 秒
   voiceprint-test [--profile <名称>] <wav>
@@ -454,6 +454,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
 
     let dir = PathBuf::from(&cfg.log.dir);
     let log = log::Log::start(&cfg.log)?;
+    let _voiceprint = voiceprint::start_runtime(&cfg.voiceprint, log.clone())?;
     let auth = authorize(&cfg).await?;
     let testing = wav.is_some() || sim_file.is_some();
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());

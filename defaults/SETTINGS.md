@@ -210,14 +210,16 @@ These go by the estimated cost, not by the bill.
 
 ### [voiceprint]
 
-Local speaker embeddings for offline testing. It is off by default and is not connected to live audio in P0, so `enabled` does not yet gate commands. See [docs/voiceprint.md](../docs/voiceprint.md) for the ONNX contract, model/DLL hashes, privacy, CLI and calibration limits.
+Local speaker embeddings. It is off by default. When enabled, a bounded worker scores sliding windows in the background, but it still does not gate commands. See [docs/voiceprint.md](../docs/voiceprint.md) for the ONNX contract, model/DLL hashes, privacy, CLI and calibration limits.
 
+- `profile`: the encrypted registration selected for live scoring.
 - `threshold` / `reject_threshold`: cosine-score lines for owner / uncertain / other.
 - `confirm_segments`: consecutive confirmed segments required by the core state machine; not wired to audio yet.
 - `window_ms` / `hop_ms`: model window and stride, from 0.5 to 1 second with a shorter stride.
 - `model_path`, `model_sha256`, `model_manifest`, `runtime_path`, `runtime_sha256`: local artifacts and exact required hashes.
 - `embedding_dir`: a relative folder below `%USERPROFILE%\.sayhand`.
-- `mode`, `fail_policy`: validated now and reserved for the later soft-gate integration.
+- `mode`: `soft_gate` and `attribution_only` currently both run the passive observer; `multi_user` is rejected until implemented.
+- `fail_policy`: the passive observer accepts `allow_and_mark` and `log_only`; `reject` is rejected until a safe command-entry gate is implemented.
 
 ## Prompts
 

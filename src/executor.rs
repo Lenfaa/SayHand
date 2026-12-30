@@ -278,8 +278,9 @@ pub struct Executor {
     pub store: Arc<FrameStore>,
     pub speed: Speed,
     pub paces: Paces,
-    /// So long lies between two letters. Some programs, such as the Notepad of Windows 11, mix them up if they come faster.
+    /// Delay between batches of typed characters. Some programs, such as the Notepad of Windows 11, mix them up if they come faster.
     pub letter: u64,
+    pub batch_chars: usize,
     pub settle: Settle,
     /// The least time for a piece of a line that is being drawn.
     pub stroke: Duration,
@@ -1105,14 +1106,35 @@ impl Executor {
     }
 
     fn type_text(&mut self, gen_: u64, text: &str) -> Result<(), Kind> {
-        let gap = if self.search { self.letter.max(12) } else { self.letter };
-        for (i, c) in text.replace("\r\n", "\n").chars().enumerate() {
+        // Search is timing sensitive, even when the menu was already open.
+        let search = self.search || self.batch_chars > 1 && self.body.start_menu_open();
+        let gap = if search { self.letter.max(12) } else { self.letter };
+        // Never combine Enter/Tab with text or split a surrogate pair.
+        let batch = if search { 1 } else { self.batch_chars };
+        let front = (self.batch_chars > 1 && !self.search).then(|| self.body.foreground());
+        let focus = front.and_then(|_| self.body.typing_target());
+        let batch = if focus.is_some() { batch } else { 1 };
+        let text = text.replace("\r\n", "\n");
+        let mut chars = text.chars().enumerate().peekable();
+        while let Some((i, c)) = chars.next() {
             self.live(gen_).map_err(|_| Kind::Aborted { typed: i })?;
+            if front.is_some_and(|w| self.body.foreground() != w) || (focus.is_some() && focus != self.body.typing_target()) {
+                return Err(Kind::Aborted { typed: i });
+            }
             self.last_press = Instant::now();
             let ok = match c {
                 '\n' | '\r' => self.body.key(ENTER, true) && self.body.key(ENTER, false),
                 '\t' => self.body.key(TAB, true) && self.body.key(TAB, false),
-                c => c.encode_utf16(&mut [0; 2]).iter().all(|&u| self.body.unicode(u)),
+                c if batch == 1 => c.encode_utf16(&mut [0; 2]).iter().all(|&u| self.body.unicode(u)),
+                c => {
+                    let mut units = [0u16; 32];
+                    let mut len = c.encode_utf16(&mut units).len();
+                    for _ in 1..batch.min(units.len() / 2) {
+                        let Some((_, next)) = chars.next_if(|&(_, ch)| !matches!(ch, '\n' | '\r' | '\t')) else { break };
+                        len += next.encode_utf16(&mut units[len..]).len();
+                    }
+                    self.body.unicode_batch(&units[..len])
+                }
             };
             Self::sent(ok)?;
             nap(gap);
@@ -1142,6 +1164,8 @@ mod tests {
         drags: AtomicBool,
         /// Runs while a button is being pressed.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        unknown_focus: AtomicBool,
+        after_letter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     struct FakeBody {
@@ -1178,7 +1202,11 @@ mod tests {
             if down { self.held.push(vk) } else { self.held.retain(|&k| k != vk) }
             self.log(format!("key {vk:#x} {down}"))
         }
+        fn typing_target(&self) -> Option<(u64, u64)> {
+            (!self.s.unknown_focus.load(Ordering::Relaxed)).then(|| (self.foreground(), 0))
+        }
         fn unicode(&mut self, u: u16) -> bool {
+            if let Some(f) = self.s.after_letter.lock().unwrap().take() { f(); }
             self.log(format!("u{u:x}"))
         }
         fn wheel(&mut self, d: i32) -> bool {
@@ -1278,6 +1306,10 @@ mod tests {
     }
 
     fn rig_with_closer(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>) -> Rig {
+        rig_with_batch(speed, practice, settle, short, closer, 1)
+    }
+
+    fn rig_with_batch(speed: Speed, practice: bool, settle: Settle, short: bool, closer: Option<Closer>, batch_chars: usize) -> Rig {
         let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
@@ -1295,6 +1327,7 @@ mod tests {
             speed,
             paces: (&Mouse::default()).into(),
             letter: 3,
+            batch_chars,
             settle,
             stroke: ms(60),
             generation: gen_.clone(),
@@ -1319,6 +1352,46 @@ mod tests {
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
         let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
         Rig { s, store, gen_, lease, tx, rx, basis, ink, next, thread }
+    }
+
+    #[test]
+    fn batches_preserve_surrogates_and_key_boundaries() {
+        let ms = Duration::from_millis;
+        let r = rig_with_batch(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, 2);
+        assert_eq!(r.go(Action::Type { text: "中🙂a\r\n\tb".into() }), Kind::Done { changed: false });
+        assert_eq!(r.events(), ["u4e2d", "ud83d", "ude42", "u61", "key 0xd true", "key 0xd false", "key 0x9 true", "key 0x9 false", "u62"]);
+    }
+
+    #[test]
+    fn start_menu_batches_still_check_after_the_first_character() {
+        let ms = Duration::from_millis;
+        let r = rig_with_batch(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, 4);
+        r.s.start.store(true, Ordering::Relaxed);
+        let state = r.s.clone();
+        *r.s.after_letter.lock().unwrap() = Some(Box::new(move || state.fg.store(2, Ordering::Relaxed)));
+        assert_eq!(r.go(Action::Type { text: "abcd".into() }), Kind::Aborted { typed: 1 });
+        assert_eq!(r.events(), ["u61"]);
+    }
+
+    #[test]
+    fn focus_change_stops_before_the_next_batch() {
+        let ms = Duration::from_millis;
+        let r = rig_with_batch(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, 2);
+        let state = r.s.clone();
+        *r.s.after_letter.lock().unwrap() = Some(Box::new(move || state.fg.store(2, Ordering::Relaxed)));
+        assert_eq!(r.go(Action::Type { text: "abcd".into() }), Kind::Aborted { typed: 2 });
+        assert_eq!(r.events(), ["u61", "u62"]);
+    }
+
+    #[test]
+    fn unavailable_focus_still_checks_the_window_after_every_character() {
+        let ms = Duration::from_millis;
+        let r = rig_with_batch(Speed::Fast, false, Settle { first: ms(10), quiet: ms(5), max: ms(30) }, false, None, 2);
+        r.s.unknown_focus.store(true, Ordering::Relaxed);
+        let state = r.s.clone();
+        *r.s.after_letter.lock().unwrap() = Some(Box::new(move || state.fg.store(2, Ordering::Relaxed)));
+        assert_eq!(r.go(Action::Type { text: "abcd".into() }), Kind::Aborted { typed: 1 });
+        assert_eq!(r.events(), ["u61"]);
     }
 
     impl Rig {

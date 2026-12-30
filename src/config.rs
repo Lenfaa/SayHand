@@ -117,7 +117,7 @@ section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Keyboard { letter_ms: u64 = 15 });
+section!(Keyboard { letter_ms: u64 = 15, batch_chars: usize = 1 });
 section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
@@ -802,6 +802,9 @@ impl Config {
                 return Err(format!("[mouse] {name} 是三个毫秒数，取值范围为 0–5000，第三个不能小于第一个，当前为 {way:?}"));
             }
         }
+        if !(1..=16).contains(&self.keyboard.batch_chars) {
+            return Err("[keyboard] batch_chars 取值范围为 1–16".into());
+        }
         if !(1..=200).contains(&self.keyboard.letter_ms) {
             return Err(format!("[keyboard] letter_ms 取值范围为 1–200，当前为 {}", self.keyboard.letter_ms));
         }
@@ -1024,6 +1027,15 @@ mod tests {
 
     fn read(text: &str) -> Result<Config, String> {
         Config::parse(text, None)?.settle(None)
+    }
+
+    #[test]
+    fn keyboard_batches_are_opt_in_and_bounded() {
+        assert_eq!(read("").unwrap().keyboard.batch_chars, 1);
+        assert_eq!(read("[keyboard]\nbatch_chars = 16").unwrap().keyboard.batch_chars, 16);
+        for n in [0, 17] {
+            assert!(read(&format!("[keyboard]\nbatch_chars = {n}")).is_err());
+        }
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.

@@ -109,7 +109,8 @@ patience_ms = 2000                 # give up on a click after waiting this long 
 stroke_ms = 60                     # drawing with speed = "fast": least time for each short piece of a line (20-120). Raise it if a drawing program loses parts of a curve
 
 [keyboard]
-letter_ms = 15                     # time between two typed letters (1-200). Raise it if a program loses letters or mixes them up
+batch_chars = 1                    # 1-16 Unicode characters per batch. Try 8 in editors that accept rapid input
+letter_ms = 15                     # time between batches (1-200). Raise it if a program loses letters or mixes them up
 
 [screen]
 stop_button = true                 # task name and stop button at the top of the screen

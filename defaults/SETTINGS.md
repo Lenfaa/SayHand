@@ -162,7 +162,8 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 ### [keyboard]
 
-- `letter_ms` (15): time between two typed letters in ms, 1 to 200. Long texts are no exception, so 1000 letters take about 15 seconds. If it is too low, some programs lose letters or mix them up, such as the new Notepad; if it is high, typing is just slow.
+- `batch_chars` defaults to 1. Send 1 to 16 characters per batch and check the foreground window and focus between batches. Enter and Tab are sent separately. Start menu search and unknown focus use single characters. Set this back to 1 if an app drops or reorders letters.
+- `letter_ms` defaults to 15. Allow 1 to 200 ms between batches. Increase this if a program such as the new Notepad cannot keep up.
 
 ### [screen]
 

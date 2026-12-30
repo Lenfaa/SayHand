@@ -2298,6 +2298,7 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
         speed: crate::config::Speed::Fast,
         paces: (&crate::config::Mouse::default()).into(),
         letter: 3,
+        batch_chars: 1,
         settle: Settle { first: ms(350), quiet: ms(150), max: ms(1500) },
         stroke: ms(60),
         generation: r.a.generation.clone(),

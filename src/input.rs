@@ -28,9 +28,15 @@ pub trait InputSink: Send {
     fn button(&mut self, b: Button, down: bool) -> bool;
     fn key(&mut self, vk: u16, down: bool) -> bool;
     fn unicode(&mut self, unit: u16) -> bool;
+    fn unicode_batch(&mut self, units: &[u16]) -> bool {
+        units.iter().all(|&u| self.unicode(u))
+    }
     fn wheel(&mut self, delta: i32) -> bool;
     /// Identity of the window that would receive keys now.
     fn foreground(&self) -> u64;
+    fn typing_target(&self) -> Option<(u64, u64)> {
+        Some((self.foreground(), 0))
+    }
     /// Let go of everything still held down, except these.
     fn release_but(&mut self, keys: &[u16], button: Option<Button>);
     /// The window in front runs as administrator and we do not: Windows would drop our input without any error.
@@ -249,8 +255,23 @@ impl InputSink for RealInput {
         send(&[keyboard(0, unit, KEYEVENTF_UNICODE, 0), keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)])
     }
 
+    fn unicode_batch(&mut self, units: &[u16]) -> bool {
+        let events: Vec<_> = units.iter().flat_map(|&u| [
+            keyboard(0, u, KEYEVENTF_UNICODE, 0),
+            keyboard(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0),
+        ]).collect();
+        send(&events)
+    }
+
     fn wheel(&mut self, delta: i32) -> bool {
         mouse(MOUSEEVENTF_WHEEL, 0, 0, delta)
+    }
+
+    fn typing_target(&self) -> Option<(u64, u64)> {
+        use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+        (!info.hwndFocus.0.is_null()).then_some((info.hwndActive.0 as u64, info.hwndFocus.0 as u64))
     }
 
     fn foreground(&self) -> u64 {

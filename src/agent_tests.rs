@@ -657,6 +657,80 @@ async fn words_that_may_belong_to_a_dictation_keep_the_task_going() {
 }
 
 #[tokio::test]
+async fn after_done_neither_answer_can_click() {
+    for (winner, end_first) in [(0, true), (1, false)] {
+        let mut r = rig(&format!("done-twice-{winner}"));
+        r.a.cfg.provider.twice = true;
+        r.hear("点一下中间", 0.9, 0.9);
+        let ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), 2);
+        let (first, late) = (ids[winner], ids[1 - winner]);
+        r.reply(first, Action::Done);
+        assert!(r.a.task.finished.is_some());
+        r.reply(first, Action::TakeNote { text: "已核对".into() });
+        if end_first {
+            r.end(first);
+        }
+        r.answers(late, vec![Action::Click { x: 90, y: 80 }]);
+        if !end_first {
+            r.reply(first, Action::Click { x: 120, y: 100 });
+            r.end(first);
+        }
+        assert!(r.presses().is_empty(), "the task was already finished");
+        assert_eq!(r.a.task.answers, 1, "only the winning answer was counted");
+        assert_eq!(r.a.task.steps.iter().filter_map(|s| s.words.as_deref()).collect::<Vec<_>>(), ["已核对"]);
+        assert!(r.a.flights.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn after_done_a_sentence_tail_does_not_get_another_turn() {
+    for parallel in [2, 1] {
+        let mut r = rig(&format!("done-tail-{parallel}"));
+        (r.a.cfg.model.quick, r.a.cfg.model.max_parallel) = (false, parallel);
+        r.hear("点一下中间", 0.9, 0.9);
+        let first = r.flight();
+        r.hear("吧。", 0.9, 0.9);
+        let last = r.flight();
+        assert_eq!(first == last, parallel == 1);
+        r.answers(first, vec![Action::Done]);
+        assert!(r.a.task.finished.is_some());
+        if last != first {
+            r.reply(last, Action::Click { x: 90, y: 80 });
+        }
+        assert!(r.presses().is_empty() && r.asked().is_none(), "parallel = {parallel}");
+    }
+}
+
+#[tokio::test]
+async fn after_done_only_a_new_command_may_need_a_retry() {
+    let disconnect = |r: &mut Rig, id| r.a.on_model(id, (1920, 1080), ModelEv::Failed("no network".into()));
+    for (overlap, quick) in [(false, false), (true, false), (true, true)] {
+        let mut r = rig(&format!("done-retry-{overlap}-{quick}"));
+        (r.a.cfg.model.quick, r.a.cfg.model.max_parallel) = (quick, 2);
+        r.hear("点一下中间", 0.9, 0.9);
+        let id = r.flight();
+        r.reply(id, Action::Done);
+        if !overlap {
+            disconnect(&mut r, id);
+            assert!(r.a.flights.is_empty() && r.a.task.again.is_none());
+        }
+        r.hear("再点右边", 0.9, 0.9);
+        let next = r.flight();
+        disconnect(&mut r, next);
+        if quick {
+            let words = *r.a.flights.iter().find(|(_, f)| f.quick).unwrap().0;
+            r.answers(words, vec![Action::Wait { on: WaitFor::User }]);
+            disconnect(&mut r, id);
+        } else if overlap {
+            r.end(id);
+        }
+        assert_eq!(r.asked(), Some("retry"));
+        assert_eq!(r.a.flights.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn done_before_the_typing_shows_gets_another_look() {
     let mut r = rig("typing");
     r.hear("在记事本里写上你好", 0.9, 0.9);

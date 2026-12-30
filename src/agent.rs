@@ -722,6 +722,8 @@ struct Flight {
     got: bool,
     /// Its step was carried out; only more of them and the usage report are still to come.
     used: bool,
+    /// Done was accepted. Only notes and the end of the stream still count.
+    accepted_done: bool,
     hedged: bool,
     /// Asked to think first.
     think: bool,
@@ -846,7 +848,7 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
+        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, accepted_done: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
     }
 
     /// Only looks after the marks.
@@ -2818,6 +2820,11 @@ impl Agent {
         let by_task = self.by_task();
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
         f.heard_of = Instant::now();
+        if f.accepted_done && !matches!(e, ModelEv::End { .. } | ModelEv::Failed(_))
+            && !matches!(&e, ModelEv::Call { action, .. } if aside(&action.name()))
+        {
+            return;
+        }
         if !f.quick && !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
             self.unheard = 0;
         }
@@ -2944,6 +2951,16 @@ impl Agent {
                             f.won = true;
                         } else if mine && !stale_words {
                             f.won = true;
+                            if !only_marks && !f.quick {
+                                // Like a click, done settles the race, but there is no step to start.
+                                (f.used, f.accepted_done) = (true, true);
+                                let task = f.known.task;
+                                // A sentence tail may have started or queued another question.
+                                if !newer {
+                                    self.dirty = false;
+                                }
+                                self.drop_flights(|other| !other.used && !other.looks() && other.known.task == task && (!newer || other.known.heard <= words));
+                            }
                             self.task.led_to(words, thought);
                             self.finish();
                             self.task.more |= by_task && newer;
@@ -3110,25 +3127,34 @@ impl Agent {
             ModelEv::Failed(err) => {
                 self.log.ev("ask_failed", json!({"id": id, "ms": ms, "error": err}));
                 say!("模型请求失败：{err}");
-                let (quick, looks, lined) = self.flights.remove(&id).map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
-                if lined {
+                let f = self.flights.remove(&id).expect("found above");
+                if f.abort.is_none() {
                     self.line_failed();
                 }
-                if (quick || looks) && self.marking.as_ref().is_none_or(|m| m.flight != id) {
+                if (f.quick || f.looks()) && self.marking.as_ref().is_none_or(|m| m.flight != id) {
                     return; // the request with the screenshot does the same job; and marks can do without a second look
                 }
                 let known = Trouble::of(&err, self.cfg.provider.api);
-                self.task.trouble = if known.is_some_and(Trouble::lasts) { RETRIES } else { self.task.trouble } + 1;
-                let acted = self.task.steps.iter().any(|s| s.flight == id);
-                // others are still on their way, but the user has watched nothing happen for long enough to be told
-                if let Some(x @ Trouble::Quiet(_)) = known && self.acting.is_none() && !self.flights.values().any(|f| !f.quick && f.got) {
-                    self.trouble(x);
+                if !f.accepted_done {
+                    self.task.trouble = if known.is_some_and(Trouble::lasts) { RETRIES } else { self.task.trouble } + 1;
+                    // others are still on their way, but the user has watched nothing happen for long enough to be told
+                    if let Some(x @ Trouble::Quiet(_)) = known && self.acting.is_none() && !self.flights.values().any(|f| !f.quick && f.got) {
+                        self.trouble(x);
+                    }
                 }
+                // Done leaves no step in the log. A lost usage report must not replay it.
+                let acted = f.accepted_done || self.task.steps.iter().any(|s| s.flight == id);
                 self.flight_over(id, "", None, None);
                 if let Some((_, why)) = self.held.take() {
                     self.ask(why);
-                } else if !acted && !looks && self.flights.is_empty() {
-                    self.once_more("retry", "无法连接模型", known);
+                } else if !acted && !f.looks() {
+                    // While an earlier answer is finishing, neither it nor a words-only
+                    // request can take the place of the new question about the screen.
+                    let finishing = self.flights.values().any(|f| f.accepted_done)
+                        && self.flights.values().all(|f| f.accepted_done || f.quick || f.looks());
+                    if self.flights.is_empty() || finishing {
+                        self.once_more("retry", "无法连接模型", known);
+                    }
                 }
             }
         }

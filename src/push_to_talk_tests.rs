@@ -1303,7 +1303,20 @@ async fn both_halves_go_along_if_wanted() {
     assert!(!r.a.cfg.provider.halves);
     r.a.cfg.provider.halves = true;
     r.type_in("点一下小格子");
-    r.until("the end", |r| r.a.task.finished.is_some()).await;
+    // The script has one answer per picture. While the three images are being encoded,
+    // a timer-driven second request would take the answer meant for after the click.
+    let mut pressed = vec![];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while r.a.task.finished.is_none() {
+            let event = r._ev.recv().await.unwrap();
+            r.a.on(event);
+            for action in r.presses() {
+                pressed.push(action);
+                r.hands_done(true);
+            }
+        }
+    }).await.expect("the two answers about the screen");
+    assert!(matches!(&pressed[..], [step] if step.starts_with("click(")), "{pressed:?}");
     let seen = all(&mut asked);
     assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [3, 4], "the old ones are not sent again");
     assert!(texts(&seen[0]).contains("The left part of the same screen") && texts(&seen[0]).contains("The right part"));

@@ -208,6 +208,17 @@ These go by the estimated cost, not by the bill.
 - `pictures` (false): when an answer was given up, a click was held back or it looked too early, keep reduced screenshots in `pictures` in the log folder, to find out why later. They stay on this PC.
 - `pictures_mb` (200): delete the oldest of these beyond so many MB. 0: no limit.
 
+### [voiceprint]
+
+Local speaker embeddings for offline testing. It is off by default and is not connected to live audio in P0, so `enabled` does not yet gate commands. See [docs/voiceprint.md](../docs/voiceprint.md) for the ONNX contract, model/DLL hashes, privacy, CLI and calibration limits.
+
+- `threshold` / `reject_threshold`: cosine-score lines for owner / uncertain / other.
+- `confirm_segments`: consecutive confirmed segments required by the core state machine; not wired to audio yet.
+- `window_ms` / `hop_ms`: model window and stride, from 0.5 to 1 second with a shorter stride.
+- `model_path`, `model_sha256`, `model_manifest`, `runtime_path`, `runtime_sha256`: local artifacts and exact required hashes.
+- `embedding_dir`: a relative folder below `%USERPROFILE%\.sayhand`.
+- `mode`, `fail_policy`: validated now and reserved for the later soft-gate integration.
+
 ## Prompts
 
 `prompts\openai\`, `prompts\deepseek\` and `prompts\live\` hold everything the models are told. They can be edited; that takes effect after "Quit" on the tray icon and a new start. An update never overwrites a file that was edited; the new one is in `defaults\prompts\`. For personal wishes the custom instructions are enough, so there is rarely a reason to edit the prompts.

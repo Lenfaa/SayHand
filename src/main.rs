@@ -58,6 +58,7 @@ mod type_box;
 mod ui;
 mod vision;
 mod voice;
+mod voiceprint;
 mod wincrypt;
 mod wire;
 mod write_along;
@@ -111,6 +112,16 @@ run 的选项：
   --memory <目录>      从这里读写自定义指令和使用记录；测试时默认不读不写
   --early-audio        连接建立前就开始播放 WAV
   --once <秒>          完成后退出，最长运行时间");
+
+const VOICEPRINT_HELP: &str = "声纹离线工具（P0 不接入实时音频，也不会执行门禁）：
+  voiceprint-enroll [--profile <名称>] [--replace] <wav>...
+                    用 3–5 个 PCM16 WAV 注册；总时长约 10–30 秒
+  voiceprint-test [--profile <名称>] <wav>
+                    输出窗口相似度、最终分数和本人/他人/不确定判定
+  voiceprint-status [--profile <名称>]
+                    查看加密注册数据与模型兼容信息，不输出向量
+  voiceprint-delete [--profile <名称>] --yes
+                    删除指定配置的本地加密注册数据";
 
 struct Args {
     rest: Vec<String>,
@@ -650,6 +661,7 @@ fn main() -> Result<()> {
 async fn command(mut args: Args) -> Result<()> {
     if args.flag("--help") || args.flag("-h") {
         println!("{HELP}");
+        println!("\n{VOICEPRINT_HELP}");
         return Ok(());
     }
     disable_quick_edit();
@@ -702,6 +714,33 @@ async fn command(mut args: Args) -> Result<()> {
         "models" => models(&chatgpt::Plan::open()?, &cfg).await,
         "check" => check(&cfg),
         "mic" => mic(&cfg),
+        "voiceprint-enroll" => {
+            let profile = args.value("--profile")?.unwrap_or_else(|| "default".into());
+            let replace = args.flag("--replace");
+            let files = std::mem::take(&mut args.rest).into_iter().map(PathBuf::from).collect::<Vec<_>>();
+            args.done()?;
+            voiceprint::enroll(&cfg, &profile, &files, replace)
+        }
+        "voiceprint-test" => {
+            let profile = args.value("--profile")?.unwrap_or_else(|| "default".into());
+            let wav = args.rest.first().context("voiceprint-test 缺少 WAV 文件")?.clone();
+            args.rest.remove(0);
+            args.done()?;
+            voiceprint::run_test(&cfg, &profile, Path::new(&wav))
+        }
+        "voiceprint-status" => {
+            let profile = args.value("--profile")?.unwrap_or_else(|| "default".into());
+            args.done()?;
+            voiceprint::status(&cfg, &profile)
+        }
+        "voiceprint-delete" => {
+            let profile = args.value("--profile")?.unwrap_or_else(|| "default".into());
+            if !args.flag("--yes") {
+                bail!("voiceprint-delete 需要明确加上 --yes");
+            }
+            args.done()?;
+            voiceprint::delete(&cfg, &profile)
+        }
         "cursor" => cursor(&cfg),
         "annotate-demo" => {
             let png = args.value("--png")?;

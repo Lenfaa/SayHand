@@ -32,6 +32,8 @@ webrtc = "=0.17.3"
 openh264 = "=0.9.9"
 opus = "=0.4.0"
 bytes = "1.12.2"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic", "std"] }
+sha2 = "0.10.9"
 
 [profile.dev.package."*"]
 opt-level = 3

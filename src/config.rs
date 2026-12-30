@@ -394,6 +394,83 @@ section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85
 section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceprintMode {
+    SoftGate,
+    AttributionOnly,
+    MultiUser,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceprintFailPolicy {
+    AllowAndMark,
+    Reject,
+    LogOnly,
+}
+
+section!(Voiceprint {
+    enabled: bool = false,
+    mode: VoiceprintMode = VoiceprintMode::SoftGate,
+    threshold: f32 = 0.75,
+    reject_threshold: f32 = 0.65,
+    confirm_segments: usize = 2,
+    window_ms: u64 = 800,
+    hop_ms: u64 = 200,
+    model_path: String = "models/voiceprint.onnx".into(),
+    model_sha256: String = String::new(),
+    model_manifest: String = "models/voiceprint.toml".into(),
+    runtime_path: String = "models/onnxruntime.dll".into(),
+    runtime_sha256: String = String::new(),
+    embedding_dir: String = "voiceprints".into(),
+    fail_policy: VoiceprintFailPolicy = VoiceprintFailPolicy::AllowAndMark
+});
+
+impl Voiceprint {
+    /// Settings that can be checked without loading a model or touching a user's recordings.
+    pub fn check(&self) -> Result<(), String> {
+        if !self.threshold.is_finite() || !(-1.0..=1.0).contains(&self.threshold) {
+            return Err("[voiceprint] threshold 应在 -1 到 1 之间".into());
+        }
+        if !self.reject_threshold.is_finite() || !(-1.0..=1.0).contains(&self.reject_threshold) {
+            return Err("[voiceprint] reject_threshold 应在 -1 到 1 之间".into());
+        }
+        if self.reject_threshold >= self.threshold {
+            return Err("[voiceprint] reject_threshold 必须小于 threshold".into());
+        }
+        if !(500..=1000).contains(&self.window_ms) {
+            return Err("[voiceprint] window_ms 应在 500 到 1000 之间".into());
+        }
+        if self.hop_ms == 0 || self.hop_ms > self.window_ms {
+            return Err("[voiceprint] hop_ms 应大于 0，且不大于 window_ms".into());
+        }
+        if self.confirm_segments == 0 || self.confirm_segments > 100 {
+            return Err("[voiceprint] confirm_segments 应在 1 到 100 之间".into());
+        }
+        let dir = Path::new(&self.embedding_dir);
+        if self.embedding_dir.trim().is_empty()
+            || dir.is_absolute()
+            || dir.components().any(|p| !matches!(p, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            return Err("[voiceprint] embedding_dir 必须是 %USERPROFILE%\\.sayhand 下的相对目录，不能包含 .. 或盘符".into());
+        }
+        Ok(())
+    }
+
+    fn beside(&mut self, dir: &Path) {
+        if !Path::new(&self.model_path).is_absolute() {
+            self.model_path = dir.join(&self.model_path).to_string_lossy().into_owned();
+        }
+        if !Path::new(&self.model_manifest).is_absolute() {
+            self.model_manifest = dir.join(&self.model_manifest).to_string_lossy().into_owned();
+        }
+        if !Path::new(&self.runtime_path).is_absolute() {
+            self.runtime_path = dir.join(&self.runtime_path).to_string_lossy().into_owned();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -424,6 +501,7 @@ pub struct Config {
     pub screen: Screen,
     pub session: Session,
     pub log: Log,
+    pub voiceprint: Voiceprint,
     /// What is in the user's file and not as the program is delivered, for the log.
     #[serde(skip)]
     own: serde_json::Map<String, serde_json::Value>,
@@ -436,6 +514,7 @@ impl Config {
     /// Files and folders named in the settings, seen from the folder these are in.
     pub fn beside(mut self, dir: &Path) -> Self {
         self.log.dir = dir.join(&self.log.dir).to_string_lossy().into_owned();
+        self.voiceprint.beside(dir);
         self.env_file = dir.join(".env");
         self
     }
@@ -747,6 +826,7 @@ impl Config {
 
     /// What can be read, but cannot work.
     fn check(&self) -> Result<(), String> {
+        self.voiceprint.check()?;
         let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
         let section = format!("[provider.{}]", b.name);
         if let Some(n) = self.transcribe.keys().find(|n| Ear::named(n).is_none()) {
@@ -1359,5 +1439,16 @@ mod tests {
         assert_eq!(own["provider.openai.note"], "changed");
         let own = own_lines("[service.secret_example]\nurl = \"https://secret.example\"\n[provider.custom]\nservice = \"secret_example\"\n");
         assert_eq!(serde_json::Value::from(own), serde_json::json!({"service": "changed", "provider.custom.service": "changed"}));
+    }
+
+    #[test]
+    fn voiceprint_is_off_by_default_and_bad_ranges_are_rejected() {
+        let c = read("").unwrap();
+        assert!(!c.voiceprint.enabled);
+        assert_eq!(c.voiceprint.window_ms, 800);
+        assert!(read("[voiceprint]\nreject_threshold = 0.8\nthreshold = 0.7").is_err());
+        assert!(read("[voiceprint]\nwindow_ms = 400").is_err());
+        assert!(read("[voiceprint]\nembedding_dir = \"../outside\"").is_err());
+        assert!(read("[voiceprint]\nembedding_dir = \"voiceprints\"\nwindow_ms = 600\nhop_ms = 200").is_ok());
     }
 }

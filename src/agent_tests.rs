@@ -2331,8 +2331,8 @@ async fn keypad(name: &str, per_answer: usize, session: bool) -> (f64, usize) {
 }
 
 /// `last`: what the model writes after the steps of each answer.
-/// `gaps`: for the single-step comparison, the milliseconds from each press to asking again.
-async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)], mut gaps: Option<&mut Vec<u64>>) -> (f64, usize) {
+/// `gaps`: how long the hand waits before asking again, once it knows how the answer ends.
+async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)], mut gaps: Option<&mut Vec<Duration>>) -> (f64, usize) {
     const AT: [(i32, i32); 6] = [(740, 435), (970, 435), (1200, 435), (740, 575), (970, 575), (1200, 575)];
     let ms = Duration::from_millis;
     let mut r = rig(name);
@@ -2360,17 +2360,24 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     r.hear("按顺序点一遍", 0.9, 0.9);
     // one question at a time, or the answers would be handed out twice
     r.a.task.silence_looks = SILENCE_LOOKS;
+    let mut ready = Instant::now();
     let (t0, mut asked, mut took) = (Instant::now(), 0, None);
     // a little longer, for the end of the last answer
     while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
-            // Count the requests that delivered the next step, not the final report after Enter.
-            if let Some(gaps) = &mut gaps
-                && let Ev::Model(id, _, ModelEv::Call { action: Action::Click { .. } | Action::Type { .. } | Action::Hotkey { .. }, .. }) = &e
-            {
-                let f = &r.a.flights[id];
-                if f.why == "next step" {
-                    gaps.push(r.a.laps.after_a_step(f.t0).expect("a question right after a press"));
+            if let Some(gaps) = &mut gaps {
+                // The press and the last bytes of the answer can arrive in either order.
+                // Stop at the next request, before encoding its picture or waiting for its answer.
+                match &e {
+                    Ev::Executed(o) => ready = ready.max(o.acted),
+                    Ev::Model(_, _, ModelEv::End { .. }) => ready = Instant::now(),
+                    Ev::Model(id, _, ModelEv::Call { action: Action::Click { .. } | Action::Type { .. } | Action::Hotkey { .. }, .. }) => {
+                        let f = &r.a.flights[id];
+                        if f.why == "next step" {
+                            gaps.push(f.t0.saturating_duration_since(ready));
+                        }
+                    }
+                    _ => {}
                 }
             }
             if matches!(e, Ev::Executed(_) | Ev::Model(..)) {
@@ -2399,7 +2406,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
 /// Nothing waits for the end of a pause that nothing comes after, or only a wait.
 #[tokio::test]
 async fn a_pause_at_the_end_of_every_answer_costs_next_to_nothing() {
-    async fn between_steps(name: &str, last: &[(&'static str, Value)]) -> u64 {
+    async fn between_steps(name: &str, last: &[(&'static str, Value)]) -> Duration {
         let mut gaps = vec![];
         let (_, asked) = keypad_with(name, 1, true, last, Some(&mut gaps)).await;
         assert!(asked >= 9);
@@ -2409,9 +2416,9 @@ async fn a_pause_at_the_end_of_every_answer_costs_next_to_nothing() {
     let plain = between_steps("keypad-plain", &[]).await;
     let (pause, wait) = (("pause", json!({"ms": 1200})), ("wait", json!({"for": "screen"})));
     for (name, last) in [("keypad-pause", vec![pause.clone()]), ("keypad-wait", vec![wait.clone()]), ("keypad-pause-wait", vec![pause, wait])] {
-        let ms = between_steps(name, &last).await;
-        println!("{name}: {ms} ms between steps, without it {plain} ms");
-        assert!(ms < plain + 3000, "{name}: {ms} ms between steps, without it {plain} ms");
+        let elapsed = between_steps(name, &last).await;
+        println!("{name}: {elapsed:?} between steps, without it {plain:?}");
+        assert!(elapsed < plain + Duration::from_secs(3), "{name}: {elapsed:?} between steps, without it {plain:?}");
     }
 }
 

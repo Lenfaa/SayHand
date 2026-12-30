@@ -390,7 +390,7 @@ impl Budget {
         if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
     }
 }
-section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
+section!(Screen { adaptive: bool = false, stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
 section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
 

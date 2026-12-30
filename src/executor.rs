@@ -283,6 +283,7 @@ pub struct Executor {
     pub settle: Settle,
     /// The least time for a piece of a line that is being drawn.
     pub stroke: Duration,
+    pub adaptive: bool,
     /// Bumped by anything that invalidates what is being done; every loop here watches it.
     pub generation: Arc<AtomicU64>,
     /// Combinations the model must never press: our own hotkeys.
@@ -933,7 +934,10 @@ impl Executor {
         let gone = || self.generation.load(Ordering::Relaxed) != gen_;
         let next = || if whole { self.next.get() } else { 0 };
         let t0 = Instant::now();
-        let mut over = self.store.wait(self.last_press, self.settle, || gone() || next() != 0);
+        let target = if self.adaptive && matches!(a, Action::Click { .. }) {
+            self.notes.pressed.or(a.point())
+        } else { None };
+        let mut over = self.store.wait_near(self.last_press, self.settle, target, || gone() || next() != 0);
         let mut opens = false;
         if next() != 0 && !gone() {
             self.hurried = true;
@@ -1297,6 +1301,7 @@ mod tests {
             letter: 3,
             settle,
             stroke: ms(60),
+            adaptive: false,
             generation: gen_.clone(),
             reserved: vec![Combo::parse("ctrl+alt+shift+enter").unwrap()],
             aimed: None,

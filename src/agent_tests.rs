@@ -2300,6 +2300,7 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
         letter: 3,
         settle: Settle { first: ms(350), quiet: ms(150), max: ms(1500) },
         stroke: ms(60),
+        adaptive: false,
         generation: r.a.generation.clone(),
         reserved: vec![],
         aimed: None,

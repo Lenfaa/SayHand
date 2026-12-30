@@ -166,6 +166,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 ### [screen]
 
+- `adaptive` is off by default. After a single click with a clear change confined to the target area, this caps the quiet period at 80 ms. Other actions keep the usual wait. This can capture a slow page before it finishes loading.
 - `stop_button` (true): show the task and a stop button at the top of the screen. SayHand always shows them when it was opened with a double-click.
 - `jpeg_quality` (85): quality of the screenshots, 1 to 100.
 - `fps` (30): how often the screen is captured on this PC, 1 to 60 times a second.

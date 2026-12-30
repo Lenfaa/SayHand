@@ -552,7 +552,7 @@ impl Executor {
 
     /// In the middle of a line: this is not the first piece of it, and one more comes.
     fn drawing(&self) -> bool {
-        self.speed == Speed::Fast && self.grip.button.is_some() && self.grip.moves > 1 && self.next.is(Next::MOVES)
+        self.speed != Speed::Slow && self.grip.button.is_some() && self.grip.moves > 1 && self.next.is(Next::MOVES)
     }
 
     /// The step just done and the next one belong to a drawing: nobody has to look what the screen makes of it in between.
@@ -575,7 +575,7 @@ impl Executor {
         let dur = Duration::from_secs_f64((dx.hypot(dy) / pace).clamp(least, DRAG[1]));
         let (ox, oy) = std::mem::replace(&mut self.grip.way, (dx, dy));
         // by more than 45 degrees
-        if self.speed == Speed::Fast && dx * ox + dy * oy < 0.7 * dx.hypot(dy) * ox.hypot(oy) {
+        if self.speed != Speed::Slow && dx * ox + dy * oy < 0.7 * dx.hypot(dy) * ox.hypot(oy) {
             self.pass(gen_, Instant::now() + CORNER)?;
         }
         let (t0, n) = (Instant::now(), (dur.as_millis() / 7).max(2) as u32);
@@ -711,6 +711,8 @@ impl Executor {
         });
         let pace = match self.speed {
             Speed::Slow => self.paces.slow,
+            Speed::Turbo if self.follows => [15.0, 30.0, 80.0],
+            Speed::Turbo => [30.0, 60.0, 150.0],
             Speed::Fast if self.follows && self.grip.drew => HOP,
             Speed::Fast if self.follows => self.paces.in_a_row,
             Speed::Fast => self.paces.fast,
@@ -1036,7 +1038,7 @@ impl Executor {
             Action::Release => {
                 if self.grip.button.is_some() {
                     self.pass(gen_, Instant::now() + DROP)?;
-                    self.grip.drew = self.speed == Speed::Fast && self.grip.moves > 1;
+                    self.grip.drew = self.speed != Speed::Slow && self.grip.moves > 1;
                 }
                 self.last_press = Instant::now();
                 self.let_go();
@@ -1268,6 +1270,15 @@ mod tests {
 
     fn rig_that_looks(speed: Speed, practice: bool, settle: Settle, short: bool) -> Rig {
         rig_with_closer(speed, practice, settle, short, None)
+    }
+
+    #[test]
+    fn turbo_double_click_still_moves_to_the_target_and_presses_twice() {
+        let r = rig(Speed::Turbo);
+        assert_eq!(r.go(Action::DoubleClick { x: 400, y: 300 }), Kind::Done { changed: false });
+        let events = r.events();
+        assert!(events.contains(&"to 400,300".to_owned()));
+        assert_eq!(events.iter().filter(|e| e.ends_with(" down")).count(), 2);
     }
 
     /// It looks at every place just before it presses there, and this is what it sees.

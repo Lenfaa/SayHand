@@ -150,7 +150,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 ### [mouse]
 
-- `speed` (`"fast"`): how fast the pointer moves, `fast` or `slow`.
+- `speed` defaults to `fast`. Choose `slow` to follow the pointer more easily or `turbo` for shorter movements. Only `fast` uses `fast_ms` and `in_a_row_ms`.
 - `fast_ms` (`[180, 260, 520]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
 - `in_a_row_ms` (`[110, 170, 320]`): the same, from the second step of an answer on.
 - `slow_ms` (`[380, 800, 1300]`): the same with `slow`.

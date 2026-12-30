@@ -38,6 +38,7 @@ pub enum Speed {
     Slow,
     #[serde(alias = "balanced")]
     Fast,
+    Turbo,
 }
 
 /// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
@@ -1285,6 +1286,7 @@ mod tests {
         let speed = |name: &str| Config::parse(&format!("[mouse]\nspeed = {name:?}"), None).unwrap().mouse.speed;
         assert_eq!(["fast", "balanced", "slow", "deliberate"].map(speed), [Speed::Fast, Speed::Fast, Speed::Slow, Speed::Slow]);
         assert_eq!(Config::default().mouse.speed, Speed::Fast);
+        assert_eq!(speed("turbo"), Speed::Turbo);
         // whoever never touched it gets the new line with the next version
         let now = renew("[mouse]\nspeed = \"balanced\"\n", "[mouse]\nspeed = \"balanced\"\n", include_str!("../defaults/settings.toml"));
         assert!(now.contains("speed = \"fast\""), "{now}");

@@ -45,7 +45,7 @@ embedding_dimension = 192
 - 用 `tools/export_voiceprint_onnx.py` 把 Kaldi/kaldi-native-fbank 同款前端（25 ms 窗 / 10 ms 步、`snip_edges=false` 反射边界、去直流、预加重 0.97、Povey 窗、512 点补零、功率谱、80 维 Kaldi mel 20–7600 Hz、`log(max(x, ε))`、逐维减均值）包进 ONNX 后，产物输入是 `input` float32 `[1, 12800]`（800 ms @ 16 kHz），输出 `embedding` `[1, 192]`。该脚本只依赖 numpy + onnx，`--verify` 会对比 kaldi-native-fbank 加源模型的结果，本机实测余弦 `1.000000`。
 - 本机导出产物的 SHA-256 为 `9f3dabbd36aa099441a0add3b382adc924e1e32966fe0b5d5dd14643579d1459`（不同 onnx 版本重新导出可能变化，以实际文件哈希填 `settings.toml` 为准），清单 id 用 `campplus-sv-zh-cn-16k-common-rawpcm-fbank-v1`，`window_ms` 必须保持 `800`：前端帧数是按 12800 个样本烘进图里的，改窗长要重新导出并换 id。
 - 运行库：本机验证用 ONNX Runtime 1.31.1 的 `onnxruntime.dll`（SHA-256 `68d0d5f502be4509e2a16f932627a95137d748b2fae519027f80125c0b1f550b`）；DLL 不随仓库分发，需自行获取并同步 `runtime_sha256`。它依赖 `MSVCP140.dll` / `VCRUNTIME140.dll`，所以最终程序并不是零运行库依赖的单文件。
-- 用合成夹具（非真人语音）实测的只是管线：debug 构建下 8 个 800 ms 窗口推理 116 ms，`owner-test.wav` 最终相似度 0.8735（本人），`other-test.wav` 0.6180（他人）。合成音不能代表真实说话人区分度，FAR/FRR/EER 仍需真人授权数据测量。除非你另外准备 ERes2Net/ECAPA 等同样导出为 raw-PCM 的模型，否则不必因为名称含 CAM++ 就假定任意下载文件可用。
+- 用合成夹具（非真人语音，24 kHz 经 `audio::at_rate` 重采样到 16 kHz）实测的只是管线：`owner-test.wav` 最终相似度 0.8735（本人），`other-test.wav` 0.6180（他人）。调试构建 8 个 800 ms 窗口推理约 116–150 ms；release 构建 10 次实测 82.5–106.1 ms（单窗约 11 ms，对 800 ms 窗约 70× 实时；若按 200 ms 步长滑窗，相当于每 200 ms 新增一次推理，约 17× 实时）；单次 CLI 冷启动全程（含加载 31 MB 模型与运行库）约 0.48–0.55 s，峰值工作集约 95 MB（release，本机 Windows 11 x64）。合成音不能代表真实说话人区分度，FAR/FRR/EER 仍需真人授权数据测量。除非你另外准备 ERes2Net/ECAPA 等同样导出为 raw-PCM 的模型，否则不必因为名称含 CAM++ 就假定任意下载文件可用。
 
 在 PowerShell 中计算 SHA-256：
 

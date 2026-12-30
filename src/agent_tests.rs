@@ -2325,7 +2325,8 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
 
 /// The whole way but for the microphone: real executor on the pretend desktop, and answers that come over the wire the way OpenAI sends
 /// them, as slowly as measured: 850 ms for the first step, and about 13 tokens of 5 ms each for every further one.
-/// Returns the seconds from the first question to the end, and how many questions it took.
+/// Seconds to the goal and the number of questions needed for the steps.
+/// Multi-step tests account for the final result report separately.
 async fn keypad(name: &str, per_answer: usize, session: bool) -> (f64, usize) {
     keypad_with(name, per_answer, session, &[]).await
 }
@@ -2353,6 +2354,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     // one question at a time, or the answers would be handed out twice
     r.a.task.silence_looks = SILENCE_LOOKS;
     let (t0, mut asked, mut took) = (Instant::now(), 0, None);
+    let mut checked = false;
     // a little longer, for the end of the last answer
     while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
@@ -2363,7 +2365,16 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
         while let Ok(q) = questions.try_recv() {
             assert_eq!(q["parallel_tool_calls"], true);
             assert_eq!(q["type"] == "response.create", session);
-            asked += 1;
+            // The final Enter changes the simulated screen before its outcome is delivered.
+            // A fast connection may already report that result during the 200 ms grace period.
+            if per_answer > 1 && reports_enter(&q, session) {
+                assert_eq!(sim.state(), "k_ok");
+                assert_eq!(asked, 9 / per_answer);
+                assert!(!checked, "duplicate post-goal request");
+                checked = true;
+            } else {
+                asked += 1;
+            }
         }
         if sim.state() == "k_ok" {
             took.get_or_insert(t0.elapsed());
@@ -2375,8 +2386,28 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     assert_eq!(sim.state(), "k_ok", "{}\n{}", r.log(), r.written());
     if per_answer > 1 {
         assert_eq!(r.a.rows, vec![per_answer; 9 / per_answer], "the count of steps is what the model sent");
+        println!("{name}: {asked} step requests, {} result reports", checked as usize);
     }
     (took.expect("it got there").as_secs_f64(), asked)
+}
+
+fn reports_enter(q: &Value, session: bool) -> bool {
+    if session {
+        outputs(q).iter().any(|result| result.ends_with("hotkey -> done"))
+    } else {
+        texts(q).lines().any(|line| line.ends_with("hotkey(enter) -> done"))
+    }
+}
+
+#[test]
+fn only_the_final_successful_hotkey_is_a_keypad_follow_up() {
+    let result = |s: &str| json!({"input":[{"type":"function_call_output","output":s}]});
+    assert!(reports_enter(&result("click, type_text, hotkey -> done"), true));
+    assert!(!reports_enter(&result("click, click, click -> done"), true));
+    assert!(!reports_enter(&result("hotkey -> failed"), true));
+    let prompt = |s: &str| json!({"input":[{"content":[{"text":s}]}]});
+    assert!(reports_enter(&prompt("9. hotkey(enter) -> done\n"), false));
+    assert!(!reports_enter(&prompt("9. hotkey(enter) -> started"), false));
 }
 
 /// Nothing waits for the end of a pause that nothing comes after, or only a wait.

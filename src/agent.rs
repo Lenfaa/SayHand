@@ -2195,15 +2195,15 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let ask = Ask { frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let mut ask = Ask { shared: Default::default(), frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
         // what is asked while the user still talks waits for a word of its own
         let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
+        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
             let id = self.next_id();
             self.log.ev("twin", json!({"id": id, "of": id - 1}));
-            self.launch(id, why, ask.clone(), hold, basis.clone(), known.clone());
+            self.launch(id, why, ask.twin(), hold, basis.clone(), known.clone());
         }
-        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
         self.launch(id, why, ask, hold, basis, known);
         if let Some(f) = self.flights.get_mut(&id) {
             f.ask = again;

@@ -3785,3 +3785,94 @@ async fn live_decisions_old_app_suggestions_cannot_bypass_source_checks() {
     r.a.on_listen(ListenEv::App { source: Some("a".into()), name: "记事本".into(), sure: 0.99, addressed: 0.99 });
     assert!(r.a.flights.is_empty() && r.presses().is_empty());
 }
+
+#[tokio::test]
+async fn stall_guard_stops_before_a_fifth_unproductive_decision() {
+    let mut r = rig("stall-guard");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("打开设置", 0.9, 0.9);
+    for _ in 0..4 {
+        let id = r.flight();
+        r.reply(id, Action::Click { x: 200, y: 300 });
+        assert_eq!(r.presses().len(), 1);
+        r.done(false);
+    }
+    assert!(r.a.acting.is_none() && r.asked().is_none());
+    assert!(r.a.task.steps.is_empty() && r.a.task.heard.is_empty());
+}
+
+#[tokio::test]
+async fn guard_counts_finished_standalone_waits_and_ignores_stale_events() {
+    let mut r = rig("stall-wait");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("等加载", 0.9, 0.9);
+    for i in 0..4 {
+        r.wait_answer(WaitFor::Screen);
+        let id = r.a.task.observed_wait.unwrap();
+        r.a.on(Ev::ObservedWait { id: id + 1, still: true });
+        assert_eq!(r.a.task.observed_wait, Some(id));
+        r.a.on(Ev::ObservedWait { id, still: true });
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+    assert!(r.a.task.heard.is_empty());
+}
+
+#[tokio::test]
+async fn guard_counts_a_missed_click_and_its_wait_once() {
+    let mut r = rig("stall-follow");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("打开设置", 0.9, 0.9);
+    for i in 0..4 {
+        let id = r.flight();
+        r.answers(id, vec![Action::Click { x: 200, y: 300 }, Action::Wait { on: WaitFor::Screen }]);
+        r.hands_done(false);
+        r.hands_done(false);
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+    assert!(r.a.task.heard.is_empty());
+}
+
+#[tokio::test]
+async fn guard_counts_scroll_then_wait_once() {
+    let mut r = rig("stall-scroll");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("继续向下滚动", 0.9, 0.9);
+    for i in 0..4 {
+        let id = r.flight();
+        r.answers(id, vec![Action::Scroll { x: 200, y: 300, down: true, notches: 2 }, Action::Wait { on: WaitFor::Screen }]);
+        r.hands_done(false);
+        r.hands_done(false);
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+}
+
+#[tokio::test]
+async fn guard_counts_a_wait_streamed_after_the_click_finished_once() {
+    let mut r = rig("stall-streamed");
+    r.a.cfg.session.stall_guard = true;
+    r.hear("打开设置", 0.9, 0.9);
+    for i in 0..4 {
+        let id = r.flight();
+        r.reply(id, Action::Click { x: 200, y: 300 });
+        r.hands_done(false);
+        r.reply(id, Action::Wait { on: WaitFor::Screen });
+        r.end(id);
+        r.hands_done(false);
+        assert_eq!(r.asked().is_some(), i < 3);
+    }
+}
+
+#[tokio::test]
+async fn guard_leaves_long_screen_watches_to_live() {
+    let mut r = rig("stall-live");
+    r.watching();
+    r.a.cfg.session.stall_guard = true;
+    r.hear("等它安装好", 0.9, 0.9);
+    for _ in 0..WAIT_LOOKS {
+        r.wait_answer(WaitFor::Screen);
+        let id = r.a.task.observed_wait.unwrap();
+        r.a.on(Ev::ObservedWait { id, still: true });
+    }
+    r.wait_answer(WaitFor::Screen);
+    assert!(r.a.task.waiting.is_some() && r.a.task.observed_wait.is_none() && r.asked().is_none());
+}

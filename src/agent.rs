@@ -199,6 +199,7 @@ pub enum Ev {
     Executed(Outcome),
     Guard(GuardEv),
     ScreenWaited(u64),
+    ObservedWait { id: u64, still: bool },
     Audio(AudioEv),
     /// What marks point at has moved, or is gone.
     Track(News),
@@ -241,6 +242,7 @@ struct Step {
     point: Option<(i32, i32)>,
     /// Nothing on the screen was seen to change after it.
     unmoved: bool,
+    no_feedback: bool,
     /// What it pressed, in the model's words.
     what: Option<String>,
     /// And whether that is small, so that it may well have been missed.
@@ -275,7 +277,7 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, small: false, words: None, acts: vec![], theirs: None }
+        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, no_feedback: false, what: None, small: false, words: None, acts: vec![], theirs: None }
     }
 
     /// From now on it is told with the places as they are on this picture.
@@ -320,6 +322,8 @@ impl Step {
 }
 
 struct Task {
+    progress: crate::progress::Progress,
+    observed_wait: Option<u64>,
     id: u64,
     heard: String,
     steps: Vec<Step>,
@@ -426,6 +430,8 @@ impl Task {
         let now = Instant::now();
         Self {
             id,
+            progress: Default::default(),
+            observed_wait: None,
             heard: String::new(),
             steps: vec![],
             touched: now,
@@ -491,11 +497,13 @@ impl Task {
 
     /// Whatever is waited for from now on is something else.
     fn wait_anew(&mut self) {
+        self.observed_wait = None;
         (self.screen_waits, self.glanced, self.stills, self.still) = (0, false, 0, false);
     }
 
     /// The user has said something to us.
     fn spoken_to(&mut self) {
+        if self.meant != self.heard.len() { self.progress = Default::default(); }
         self.meant = self.heard.len();
         self.spoken = Instant::now();
         // talk in the background does not count, only words for us
@@ -1319,6 +1327,20 @@ impl Agent {
             Ev::Model(id, size, e) => self.on_model(id, size, e),
             Ev::Executed(o) => self.on_executed(o),
             Ev::Guard(g) => self.on_guard(g),
+            Ev::ObservedWait { id, still } => {
+                if self.task.observed_wait.take_if(|n| *n == id).is_none() || !self.flights.is_empty() || self.acting.is_some() {
+                    return;
+                }
+                let action = Action::Wait { on: WaitFor::Screen };
+                let window = self.foreground();
+                let display = self.store.latest().map(|f| f.display);
+                let unchanged = still && self.can_monitor() && display.is_some();
+                let advice = self.task.progress.observe(id, window, display.unwrap_or_default(), unchanged.then_some(&action));
+                if advice == crate::progress::Advice::Stop {
+                    return self.stalled();
+                }
+                self.screen_ready();
+            }
             Ev::ScreenWaited(task) => {
                 if task == self.task.id && self.flights.is_empty() && self.acting.is_none() {
                     self.screen_ready();
@@ -2139,6 +2161,7 @@ impl Agent {
         let head = self.head.take_if(|_| conn.is_none());
         self.dirty = false;
         if !looks {
+            self.task.observed_wait = None;
             self.laps.asked();
         }
         (self.look, self.before_click, self.task.again) = (None, None, None);
@@ -3315,6 +3338,10 @@ impl Agent {
             }
             return;
         }
+        // Standalone waits do not use the executor. Count only waits that really timed out
+        // without feedback. A newer question or cancellation invalidates the observation.
+        let observe = self.can_monitor().then(|| self.next_id());
+        self.task.observed_wait = observe;
         let (store, tx, task) = (self.store.clone(), self.tx.clone(), self.task.id);
         let q = Duration::from_millis(self.cfg.screen.quiet_ms);
         let patient = Settle::patient(q);
@@ -3323,7 +3350,11 @@ impl Agent {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let over = store.wait(since, s, || false);
-            let _ = tx.send(Ev::ScreenWaited(task));
+            let event = match observe {
+                Some(id) => Ev::ObservedWait { id, still: !news && over == crate::frame::Over::Nothing },
+                None => Ev::ScreenWaited(task),
+            };
+            let _ = tx.send(event);
             log.ev("waited", json!({"ms": t0.elapsed().as_millis() as u64, "over": over.name(), "news": news}));
         });
     }
@@ -3745,9 +3776,31 @@ impl Agent {
 
     /// Everything the answer wanted has been done.
     fn row_over(&mut self) {
-        if self.acting.take().is_some() {
-            self.after_step("next step");
+        let Some(a) = self.acting.take() else { return };
+        if self.can_monitor() && self.generation.load(Ordering::Relaxed) == a.generation {
+            use crate::progress::Advice;
+            // A streamed wait can arrive after the press has finished. Assess the whole
+            // answer only once, and only a single click/scroll with an optional wait.
+            let mut steps = self.task.steps.iter_mut().rev().filter(|s| !s.mark && s.flight == a.flight);
+            let mut step = steps.next().filter(|s| s.no_feedback);
+            if matches!(step.as_ref().and_then(|s| s.acts.first()), Some(Action::Wait { on: WaitFor::Screen })) {
+                step = steps.next().filter(|s| s.no_feedback);
+            }
+            let target = step.filter(|_| steps.next().is_none()).filter(|s| matches!(s.acts.first(),
+                Some(Action::Click { .. } | Action::DoubleClick { .. } | Action::RightClick { .. } | Action::Scroll { .. })));
+            let action = target.as_ref().and_then(|s| s.acts.first());
+            let advice = self.task.progress.observe(a.flight, a.front, a.basis.frame.display, action);
+            match (target, advice) {
+                (Some(st), Advice::Inspect) => {
+                    self.sharp = true;
+                    st.result += "; no visible progress. Inspect the target before doing anything else";
+                }
+                (Some(st), Advice::Replan) => st.result += "; no progress. Change strategy or ask the user. Do not repeat a submission",
+                (_, Advice::Stop) => return self.stalled(),
+                _ => {}
+            }
         }
+        self.after_step("next step");
     }
 
     /// `row`: comes right after another step of the same answer.
@@ -3788,6 +3841,19 @@ impl Agent {
         }
     }
 
+    fn can_monitor(&self) -> bool {
+        self.cfg.session.stall_guard && !self.practice && !self.task.lasting && !self.task.open
+            && self.paused.is_none() && self.confirm.is_none() && self.task.holding().is_empty()
+    }
+
+    fn stalled(&mut self) {
+        self.log.ev("stalled", json!({"task": self.task.id}));
+        self.stop_task("操作没有进展");
+        let reason = "连续操作后画面没有变化，已停止。请确认目标或换一种操作。";
+        say!("{reason}");
+        ui::note(reason);
+    }
+
     fn on_executed(&mut self, o: Outcome) {
         if let (0, Kind::Failed((why, said))) = (o.step, &o.kind) {
             // something that was to stay down did not
@@ -3803,6 +3869,8 @@ impl Agent {
         let moved = self.where_it_was(&o);
         let times = self.pressed_here(o.step);
         let by = if self.paused.is_some() { ", because the user took over" } else { "" };
+        let guard = self.can_monitor() && self.generation.load(Ordering::Relaxed) == a.generation;
+        let followed_by_wait = matches!(a.queue.front().map(|q| &q.action), Some(Action::Wait { on: WaitFor::Screen }));
         let Some(st) = self.task.steps.iter_mut().find(|s| s.id == o.step) else { return };
         // what was done, and nothing about whether it helped: that is for the model to see on the next picture
         st.result = match &o.kind {
@@ -3829,6 +3897,10 @@ impl Agent {
         let bar = st.what.as_ref().is_some_and(|w| w.contains("任务栏") || w.to_lowercase().contains("taskbar"));
         if let Some(side) = st.point.filter(|_| bar && st.result.starts_with(DONE) && !self.practice).and_then(|p| displays::beside((self.taskbar)(p)?, p)) {
             st.result += &format!("; this place is not on the taskbar but {side} it");
+        }
+        st.no_feedback = guard && (!o.hurried || followed_by_wait) && !o.drifted && o.kind == Kind::Done { changed: false };
+        if guard && !st.no_feedback {
+            self.task.progress = Default::default();
         }
         let text = st.acts.first().map_or_else(|| st.text.clone(), Action::describe);
         let point = st.point;
@@ -3952,6 +4024,7 @@ impl Agent {
 
     /// Cancel everything that was decided so far, keep the task.
     fn interrupt(&mut self) {
+        self.task.observed_wait = None;
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.drop_flights(|_| true);
         (self.dirty, self.look, self.held, self.put_off) = (false, None, None, None);

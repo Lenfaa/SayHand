@@ -120,6 +120,7 @@ first_change_ms = 350              # wait this long for the first change after a
 max_settle_ms = 1500               # take the screenshot after this long even if the screen keeps changing
 
 [session]
+stall_guard = false                # stop repeated unchanged clicks, scrolling and waits across four model decisions
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
 go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
 stand_by_s = 60                    # with continuous listening, stay ready for this many seconds after a task: speech goes straight to the model and the pointer stays put (0-3600)

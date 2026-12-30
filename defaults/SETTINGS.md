@@ -173,6 +173,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 ### [session]
 
+- `stall_guard` is off by default. Repeated clicks or scrolls without visible changes across answers prompt the model to check the target and change tactics. Four repeated or alternating misses, or four consecutive short screen waits that time out without changes, stop the task. Long-running Live watches retain their own timeout. Successful actions can have no visible effect. Leave this off when repeated presses are intentional.
 - `ask_first` (true): ask the user before sending, deleting or paying.
 - `go_on_s` (0.8): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
 - `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then goes to the model at once, without judging first whether it was meant for it, and the pointer stays where it is. If it is long, talk that was not meant for it is taken for a request more easily. 0: over at once.

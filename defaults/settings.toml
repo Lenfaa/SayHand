@@ -2,6 +2,7 @@
 # API keys do not belong here: set the variable named by key_env, or put it into a .env file next to this file.
 
 [app]
+local_apps = false                 # exact, standalone app commands only. See SETTINGS.md
 language = "auto"                  # auto: as Windows | zh | en. The interface, and what it writes to you unless you ask for another language
 proxy = ""                         # "": follow the Windows system proxy | "none": connect directly | HTTP proxy address, e.g. 127.0.0.1:7890
 

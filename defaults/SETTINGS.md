@@ -51,6 +51,7 @@ Defaults are in brackets.
 
 ### [app]
 
+- `local_apps` is off by default. A standalone typed or push-to-talk command like “open Notepad” or “switch to Chrome” can reuse the foreground or only visible window of Notepad, Calculator, Paint, WeChat, Feishu, Chrome or Edge. Matching uses the executable name without verifying its signature. Only the first three can be launched from the system directory. “Switch to” only tries to reuse a window. The model can take over if nothing was attempted. If activation cannot be verified within five seconds of an attempt, the task stops. Compound commands, saved preferences and practice mode keep the usual path.
 - `language` (`"auto"`): the language of the interface and of what it writes to the user. `auto` follows Windows, `zh`, `en`.
 - `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Loopback, the external browser and WebRTC media are excluded.
 

@@ -35,6 +35,8 @@ mod laps;
 mod level_meter;
 mod listener;
 mod live_rtc;
+mod local_router;
+mod local_windows;
 mod log;
 mod memory;
 mod offers;

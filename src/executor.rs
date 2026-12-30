@@ -107,7 +107,12 @@ pub struct Basis {
     pub insist: bool,
 }
 
+pub const LOCAL_MISSED: Why = ("no local action attempted; use the screen", "未在本机找到唯一目标，改用画面");
+pub const LOCAL_REFUSED: Why = ("Windows could not start the app; do not repeat", "系统无法启动应用，请检查");
+pub const LOCAL_UNCERTAIN: Why = ("activation not verified; do not repeat", "已尝试打开，未能确认前台窗口，请检查");
+
 pub enum Job {
+    Local { gen_: u64, step: usize, app: crate::local_router::App, basis: Basis },
     /// Start moving; the click itself follows in `Do` with the same point.
     Aim { gen_: u64, x: i32, y: i32, basis: Basis },
     /// `follows`: right after another step of the same answer. `look`: just before the mouse button goes down the place is looked at once more,
@@ -400,6 +405,15 @@ impl Executor {
                     let r = self.check(&basis, None).and_then(|_| self.travel(gen_, x, y));
                     self.aimed = Some((gen_, x, y, r, t));
                 }
+                Job::Local { gen_, step, app, basis } => {
+                    let started = Instant::now();
+                    let kind = match self.activate(gen_, app, &basis) {
+                        Ok(changed) => Kind::Done { changed },
+                        Err(k) => k,
+                    };
+                    on(Outcome { step, kind, hurried: false, rested: false, drifted: false,
+                        notes: Notes::default(), started: Some(started), acted: Instant::now() });
+                }
                 Job::Do { gen_, step, action, basis, follows, look } => {
                     let mut started = None;
                     self.look = look;
@@ -427,6 +441,30 @@ impl Executor {
             }
         }
         self.let_go();
+    }
+
+    fn activate(&mut self, gen_: u64, app: crate::local_router::App, basis: &Basis) -> Result<bool, Kind> {
+        self.live(gen_)?;
+        if self.practice || self.grip.holds() { return Err(Kind::Failed(LOCAL_MISSED)); }
+        self.wait_for_hands(gen_, &Action::OpenApp { name: app.name.into() })?;
+        self.check(basis, None)?;
+        let current = || self.live(gen_).is_ok() && self.body.foreground() == basis.foreground;
+        use crate::local_router::Request;
+        match self.body.request_app(app, &current) {
+            Request::Missed => {
+                self.live(gen_)?;
+                return Err(Kind::Failed(LOCAL_MISSED));
+            }
+            Request::Refused => return Err(Kind::Failed(LOCAL_REFUSED)),
+            Request::Attempted => {}
+        }
+        let until = Instant::now() + APPEARS;
+        loop {
+            self.live(gen_).map_err(|_| Kind::Failed(LOCAL_UNCERTAIN))?;
+            if self.body.active_app(app) { return Ok(self.body.foreground() != basis.foreground); }
+            if Instant::now() >= until { return Err(Kind::Failed(LOCAL_UNCERTAIN)); }
+            nap(25);
+        }
     }
 
     // ---- what stays down ----
@@ -1131,6 +1169,7 @@ mod tests {
 
     #[derive(Default)]
     struct Shared {
+        after_launch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         events: Mutex<Vec<String>>,
         fg: AtomicU64,
         refuse: AtomicBool,
@@ -1183,6 +1222,13 @@ mod tests {
         }
         fn wheel(&mut self, d: i32) -> bool {
             self.log(format!("wheel {d}"))
+        }
+        fn request_app(&self, _: crate::local_router::App, _: &dyn Fn() -> bool) -> crate::local_router::Request {
+            use crate::local_router::Request;
+            if self.s.refuse.load(Ordering::Relaxed) { return Request::Refused; }
+            let Some(f) = self.s.after_launch.lock().unwrap().take() else { return Request::Missed };
+            f();
+            Request::Attempted
         }
         fn foreground(&self) -> u64 {
             self.s.fg.load(Ordering::Relaxed)
@@ -1251,6 +1297,36 @@ mod tests {
         ink: Ink,
         next: Arc<Next>,
         thread: std::thread::JoinHandle<()>,
+    }
+
+    #[test]
+    fn local_jobs_never_type_into_the_desktop_on_a_miss_or_cancellation() {
+        let r = rig(Speed::Fast);
+        let app = crate::local_router::command("打开记事本").unwrap();
+        for (gen_, expected) in [(1, Kind::Failed(LOCAL_MISSED)), (0, Kind::Aborted { typed: 0 })] {
+            r.tx.send(Job::Local { gen_, step: 1, app, basis: r.basis.clone() }).unwrap();
+            assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, expected);
+            assert!(r.events().is_empty());
+        }
+    }
+
+    #[test]
+    fn local_takeover_after_launch_does_not_report_a_safe_retry() {
+        let r = rig(Speed::Fast);
+        let generation = r.gen_.clone();
+        *r.s.after_launch.lock().unwrap() = Some(Box::new(move || generation.store(2, Ordering::Relaxed)));
+        let app = crate::local_router::command("打开记事本").unwrap();
+        r.tx.send(Job::Local { gen_: 1, step: 1, app, basis: r.basis.clone() }).unwrap();
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Failed(LOCAL_UNCERTAIN));
+    }
+
+    #[test]
+    fn local_launch_refused_is_not_a_window_lookup_miss() {
+        let r = rig(Speed::Fast);
+        r.s.refuse.store(true, Ordering::Relaxed);
+        let app = crate::local_router::command("打开记事本").unwrap();
+        r.tx.send(Job::Local { gen_: 1, step: 1, app, basis: r.basis.clone() }).unwrap();
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Failed(LOCAL_REFUSED));
     }
 
     fn rig(speed: Speed) -> Rig {

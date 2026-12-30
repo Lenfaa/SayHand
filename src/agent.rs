@@ -414,6 +414,7 @@ struct Task {
     told: bool,
     /// The last name the model gave it.
     called: Option<String>,
+    local_app: Option<crate::local_router::App>,
 }
 
 impl Task {
@@ -479,6 +480,7 @@ impl Task {
             answers: 0,
             told: false,
             called: None,
+            local_app: None,
         }
     }
 
@@ -497,6 +499,7 @@ impl Task {
     /// The user has said something to us.
     fn spoken_to(&mut self) {
         self.meant = self.heard.len();
+        self.local_app = None;
         self.spoken = Instant::now();
         // talk in the background does not count, only words for us
         (self.only_looked, self.taken) = (0, 0);
@@ -758,6 +761,7 @@ impl Drop for Flight {
 }
 
 struct Acting {
+    local: Option<(crate::local_router::App, usize)>,
     flight: u64,
     generation: u64,
     /// What the step being done goes by.
@@ -2105,6 +2109,18 @@ impl Agent {
         };
         self.put_off = None;
         self.look_up_what_is_kept();
+        if let Some(app) = self.task.local_app.take()
+            && why == "speech" && self.cfg.app.local_apps && self.opts.execute && self.opts.sim.is_none()
+            && self.paused.is_none() && self.task.steps.is_empty() && self.marking.is_none()
+            && self.flights.is_empty() && self.talks.is_empty() && !self.kept.any()
+        {
+            let id = self.next_id();
+            let basis = Basis { frame, foreground: self.foreground(), marks: self.ink.watch.rev(), insist: false };
+            self.start_acting(id, basis, Some((app, self.task.heard.len())));
+            self.log.ev("local_app", json!({"id": id}));
+            self.begin(Action::OpenApp { name: app.name.into() }, String::new(), None, false);
+            return;
+        }
         let mut conn = self.line().and_then(|l| {
             l.open();
             l.number()
@@ -2802,13 +2818,17 @@ impl Agent {
         }
         let others: Vec<_> = self.flights.extract_if(.., |k, _| *k != id).collect();
         others.iter().for_each(|(k, f)| self.see_out(*k, f, "another came first"));
+        self.start_acting(id, basis, None);
+        true
+    }
+
+    fn start_acting(&mut self, id: u64, basis: Basis, local: Option<(crate::local_router::App, usize)>) {
         self.halted = false;
         // whatever is given up is given up with a new number, so what is held down for the next answer stays down
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
-        true
+        self.acting = Some(Acting { local, flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
     }
 
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
@@ -3770,7 +3790,10 @@ impl Agent {
         let goes_down = action.presses() || action.grabs();
         let sure = point.or_else(|| self.tip.last()).is_some_and(|p| self.task.insists(p));
         let look = target.as_ref().filter(|_| self.cfg.provider.precise && goes_down && !sure).map(|t| t.what.clone());
-        let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look };
+        let job = match a.local {
+            Some((app, _)) => Job::Local { gen_: a.generation, step: id, app, basis: a.basis.clone() },
+            None => Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look },
+        };
         a.pressed.extend(point);
         self.task.steps.push(Step { flight, point, call, small: target.as_ref().is_some_and(|t| t.small), what: target.map(|t| clip(&t.what, WHAT)), private: action.private(), acts: vec![action.clone()], ..Step::plain(id, &action.describe(), &action.label(), STARTED) });
         self.announce();
@@ -3881,6 +3904,19 @@ impl Agent {
             say!("  以管理员身份运行本程序才能操作此窗口");
         }
         self.task.touched = Instant::now();
+        if let Some((_, heard)) = a.local {
+            if let Kind::Failed(why @ (crate::executor::LOCAL_UNCERTAIN | crate::executor::LOCAL_REFUSED)) = o.kind {
+                ui::note(why.1);
+                return self.stop_task("未确认应用启动");
+            }
+            if self.generation.load(Ordering::Relaxed) != a.generation || self.task.heard.len() != heard {
+                return self.after_step("not done");
+            }
+            if going {
+                self.task.led_to(heard, false);
+                return self.finish();
+            }
+        }
         match o.kind {
             Kind::Done { .. } => {
                 self.task.wait_anew();
@@ -3953,6 +3989,7 @@ impl Agent {
     /// Cancel everything that was decided so far, keep the task.
     fn interrupt(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.task.local_app = None;
         self.drop_flights(|_| true);
         (self.dirty, self.look, self.held, self.put_off) = (false, None, None, None);
         if let Some(id) = self.marking.take().and_then(|m| m.open) {

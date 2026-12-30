@@ -663,8 +663,19 @@ impl Agent {
         if !first && !new.contains(char::is_alphanumeric) && self.confirm.is_none() && !over {
             return self.all_said(new);
         }
+        let local = self.cfg.app.local_apps && self.opts.execute && self.opts.sim.is_none() && passed.is_empty()
+            && self.task.heard.is_empty() && self.task.steps.is_empty() && self.acting.is_none() && self.paused.is_none()
+            && self.confirm.is_none() && self.marking.is_none() && self.flights.is_empty() && self.talks.is_empty();
         self.stand_still();
         self.take_in(new, first, None);
+        if local && let Some(app) = crate::local_router::command(words) {
+            self.look_up_what_is_kept();
+            if !self.kept.any() {
+                // The first typed command may precede the first frame of this session.
+                self.task.local_app = Some(app);
+                return self.ask("speech");
+            }
+        }
         if answers {
             if phrases::is_confirm(words) {
                 return self.answer(true, CONFIRMED);

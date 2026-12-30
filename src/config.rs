@@ -112,7 +112,7 @@ impl Lang {
     }
 }
 
-section!(App { language: Language = Language::Auto, proxy: String = String::new() });
+section!(App { local_apps: bool = false, language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });

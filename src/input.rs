@@ -23,6 +23,8 @@ pub enum Button {
 
 /// The pointer here is the user's own one. Every call returns false when Windows refused the event (for example the target window runs as administrator).
 pub trait InputSink: Send {
+    fn request_app(&self, _app: crate::local_router::App, _current: &dyn Fn() -> bool) -> crate::local_router::Request { crate::local_router::Request::Missed }
+    fn active_app(&self, _app: crate::local_router::App) -> bool { false }
     fn cursor(&self) -> (i32, i32);
     fn move_to(&mut self, x: i32, y: i32) -> bool;
     fn button(&mut self, b: Button, down: bool) -> bool;
@@ -58,7 +60,7 @@ pub trait InputSink: Send {
 }
 
 /// Lower-case path of the program that owns a window, or "".
-fn program_of(w: HWND) -> String {
+pub(crate) fn program_of(w: HWND) -> String {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(w, Some(&mut pid));
@@ -197,6 +199,14 @@ fn normalized(v: i32, origin: i32, size: i32) -> i32 {
 }
 
 impl InputSink for RealInput {
+    fn request_app(&self, app: crate::local_router::App, current: &dyn Fn() -> bool) -> crate::local_router::Request {
+        crate::local_windows::request(app, current)
+    }
+
+    fn active_app(&self, app: crate::local_router::App) -> bool {
+        crate::local_windows::active(app)
+    }
+
     fn cursor(&self) -> (i32, i32) {
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };

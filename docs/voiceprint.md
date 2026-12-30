@@ -38,7 +38,14 @@ embedding_dimension = 192
 
 `id` 标识模型及导出契约；改变权重、前端或输出含义时必须使用新 id。模型和 DLL 的实际校验值配置在 `settings.toml`，清单缺失、采样率不匹配、算子不支持、输出维度不符都会阻止加载。
 
-3D-Speaker 的 CAM++/ERes2Net 可作为候选，但必须使用其许可证核验通过的权重，并导出包含完整前端的 ONNX。不得仅因为名称含 CAM++ 就假定某个下载文件符合该契约。项目尚未绑定具体下载地址，因为此工作环境中没有网络和模型产物可供核对。
+### 已核对的参考模型：3D-Speaker CAM++（中文通用）
+
+- 权重：`iic/speech_campplus_sv_zh-cn_16k-common`（ModelScope，CAM++ 200k 说话人，192 维，16 kHz）。模型卡标注 **Apache License 2.0**（2026-12-30 查询模型元数据得到，分发前请自行再核对模型卡与随附许可文本）。
+- 上游 ONNX（k2-fsa/sherpa-onnx 发布资源，Apache-2.0）：`3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`，28,281,139 字节，SHA-256 `e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25`。它的输入是 `x` float32 `[N, T, 80]`（Kaldi fbank），输出 `embedding` `[N, 192]`，元数据为 `framework=3d-speaker / sample_rate=16000 / output_dim=192 / normalize_samples=1 / feature_normalize_type=global-mean`。**它不满足下面的 raw-PCM 契约**，直接把特征当波形喂进去只会得到无意义向量。
+- 用 `tools/export_voiceprint_onnx.py` 把 Kaldi/kaldi-native-fbank 同款前端（25 ms 窗 / 10 ms 步、`snip_edges=false` 反射边界、去直流、预加重 0.97、Povey 窗、512 点补零、功率谱、80 维 Kaldi mel 20–7600 Hz、`log(max(x, ε))`、逐维减均值）包进 ONNX 后，产物输入是 `input` float32 `[1, 12800]`（800 ms @ 16 kHz），输出 `embedding` `[1, 192]`。该脚本只依赖 numpy + onnx，`--verify` 会对比 kaldi-native-fbank 加源模型的结果，本机实测余弦 `1.000000`。
+- 本机导出产物的 SHA-256 为 `9f3dabbd36aa099441a0add3b382adc924e1e32966fe0b5d5dd14643579d1459`（不同 onnx 版本重新导出可能变化，以实际文件哈希填 `settings.toml` 为准），清单 id 用 `campplus-sv-zh-cn-16k-common-rawpcm-fbank-v1`，`window_ms` 必须保持 `800`：前端帧数是按 12800 个样本烘进图里的，改窗长要重新导出并换 id。
+- 运行库：本机验证用 ONNX Runtime 1.31.1 的 `onnxruntime.dll`（SHA-256 `68d0d5f502be4509e2a16f932627a95137d748b2fae519027f80125c0b1f550b`）；DLL 不随仓库分发，需自行获取并同步 `runtime_sha256`。它依赖 `MSVCP140.dll` / `VCRUNTIME140.dll`，所以最终程序并不是零运行库依赖的单文件。
+- 用合成夹具（非真人语音）实测的只是管线：debug 构建下 8 个 800 ms 窗口推理 116 ms，`owner-test.wav` 最终相似度 0.8735（本人），`other-test.wav` 0.6180（他人）。合成音不能代表真实说话人区分度，FAR/FRR/EER 仍需真人授权数据测量。除非你另外准备 ERes2Net/ECAPA 等同样导出为 raw-PCM 的模型，否则不必因为名称含 CAM++ 就假定任意下载文件可用。
 
 在 PowerShell 中计算 SHA-256：
 
@@ -115,7 +122,7 @@ fail_policy = "allow_and_mark" # allow_and_mark / reject / log_only
 
 ## 合成夹具
 
-`tools/make_voiceprint_fixtures.py` 用 Python 标准库生成确定性的 24 kHz PCM16 WAV。它只用于接口和性能烟测：
+`tools/make_voiceprint_fixtures.py` 用 Python 标准库生成确定性的 24 kHz PCM16 WAV（每段 4 秒，3 段即 12.2 秒，刚好高于注册 10 秒下限）。它只用于接口和性能烟测：
 
 ```powershell
 python tools\make_voiceprint_fixtures.py --output .voiceprint-fixtures

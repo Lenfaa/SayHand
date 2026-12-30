@@ -14,7 +14,8 @@ import wave
 from pathlib import Path
 
 RATE = 24_000
-SECONDS = 2.2
+# 3 enrollment files must total at least 10 s (ENROLL_LEAST_MS), so keep each clip above 3.4 s.
+SECONDS = 4.0
 
 
 def signal(seed: int, formants: tuple[float, ...], f0: float) -> array.array:

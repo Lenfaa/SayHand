@@ -718,6 +718,10 @@ struct Flight {
     won: bool,
     /// Asked without a screenshot; may only open an app.
     quick: bool,
+    /// This screen request started in lean mode, even if the user has since started talking.
+    lean: bool,
+    /// Accepted done. The stream may still carry notes and usage, but no more actions.
+    accepted_done: bool,
     /// Some output arrived.
     got: bool,
     /// Its step was carried out; only more of them and the usage report are still to come.
@@ -846,7 +850,7 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
+        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, lean: false, accepted_done: false, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
     }
 
     /// Only looks after the marks.
@@ -2077,6 +2081,10 @@ impl Agent {
         self.vision.line.as_ref().filter(|_| self.cfg.model.session && usable)
     }
 
+    fn lean_requests(&self) -> bool {
+        self.cfg.model.lean && self.cfg.provider.api != crate::config::Api::OpenAi && self.all_there() && !self.listening() && !self.task.open
+    }
+
     fn ask(&mut self, why: &'static str) {
         let looks = after_marks(why);
         // while the user has the mouse, the model may still draw along with what they say
@@ -2195,7 +2203,8 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let ask = Ask { frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let lean = self.lean_requests();
+        let ask = Ask { transient_screen: lean, frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
         // what is asked while the user still talks waits for a word of its own
         let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
@@ -2398,6 +2407,7 @@ impl Agent {
             TIDY => note("tidy", &[]),
             HANDS_OFF => note("hands_off", &[("seconds", self.touch.elapsed().as_secs().max(1))]),
             WATCHED => note("watched", &[]),
+            "next step" if self.lean_requests() && !self.task.lasting => note("lean_done", &[]),
             STOPS_SHORT => note("stops_short", &[("seconds", self.task.last_heard.elapsed().as_secs())]),
             _ => {}
         }
@@ -2774,11 +2784,12 @@ impl Agent {
     }
 
     fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
-        let (quick, lined) = (ask.frame.is_none(), ask.link.is_some());
+        let (quick, lined, lean) = (ask.frame.is_none(), ask.link.is_some(), ask.transient_screen);
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
         let abort = (!lined).then(|| h.abort_handle());
         let mut f = Flight::new(why, basis, known, quick, abort);
+        f.lean = lean;
         f.cancel = (lined && self.cfg.provider.one_by_one()).then(|| h.abort_handle());
         self.flights.insert(id, f);
     }
@@ -2817,6 +2828,11 @@ impl Agent {
         let in_sight = matches!(&e, ModelEv::Call { action, .. } if self.in_sight(id, action, size));
         let by_task = self.by_task();
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
+        if f.accepted_done && !matches!(e, ModelEv::End { .. } | ModelEv::Failed(_))
+            && !matches!(&e, ModelEv::Call { action, .. } if aside(&action.name()))
+        {
+            return;
+        }
         f.heard_of = Instant::now();
         if !f.quick && !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
             self.unheard = 0;
@@ -2944,6 +2960,13 @@ impl Agent {
                             f.won = true;
                         } else if mine && !stale_words {
                             f.won = true;
+                            if f.lean && !only_marks {
+                                // Keep this stream for accounting, but retire competing answers.
+                                f.used = true;
+                                f.accepted_done = true;
+                                let task = f.known.task;
+                                self.drop_flights(|other| !other.used && !other.looks() && other.known.task == task && other.known.heard <= words);
+                            }
                             self.task.led_to(words, thought);
                             self.finish();
                             self.task.more |= by_task && newer;
@@ -3110,9 +3133,18 @@ impl Agent {
             ModelEv::Failed(err) => {
                 self.log.ev("ask_failed", json!({"id": id, "ms": ms, "error": err}));
                 say!("模型请求失败：{err}");
-                let (quick, looks, lined) = self.flights.remove(&id).map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
-                if lined {
+                let f = self.flights.remove(&id).expect("found above");
+                let (quick, looks) = (f.quick, f.looks());
+                if f.abort.is_none() {
                     self.line_failed();
+                }
+                // A lost usage report must not replay a completed command.
+                if f.accepted_done {
+                    self.flight_over(id, "", None, None);
+                    if let Some((_, why)) = self.held.take() {
+                        self.ask(why);
+                    }
+                    return;
                 }
                 if (quick || looks) && self.marking.as_ref().is_none_or(|m| m.flight != id) {
                     return; // the request with the screenshot does the same job; and marks can do without a second look

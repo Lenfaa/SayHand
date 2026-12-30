@@ -97,6 +97,8 @@ pub struct Link {
 
 #[derive(Clone)]
 pub struct Ask {
+    /// Send the current screen, but do not repeat it in later turns.
+    pub transient_screen: bool,
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
     /// Where on it the last press went, if it may have missed: that place gets a small red cross, only for the model.
@@ -131,7 +133,7 @@ impl Ask {
 
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
+        Self { transient_screen: false, frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
     }
 }
 
@@ -576,7 +578,13 @@ impl Vision {
         }
         // the whole screen comes last: on it the model says where to press
         if let Some(url) = &see.now {
-            content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
+            let mut screen = picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url);
+            if a.transient_screen && !remembers {
+                for part in &mut screen {
+                    part[ONCE] = json!(true);
+                }
+            }
+            content.extend(screen);
         }
         input.push(json!({"role": "user", "content": content}));
         set("instructions", json!(self.prompts.main(self.case)));

@@ -519,3 +519,112 @@ async fn whoever_names_nothing_is_told_again_after_it_has_learned_it() {
     }).collect();
     assert_eq!(seen, ["told", "told", "pressed", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lean_requests_keep_the_tool_result_and_send_only_the_current_screen() {
+    let mut r = held("lean-service", None);
+    let asked = own(&mut r, Places::Thousandths, vec![clicks(&[(500, 500)]), done()], says("")).await;
+    r.a.cfg.model = toml::from_str("lean = true").unwrap();
+    r.type_in("点一下中间");
+    assert_eq!(r.whys(), ["speech"]);
+    assert!(!r.a.flights.values().any(|f| f.quick));
+    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
+    let q = questions(&asked);
+    assert_eq!(q.len(), 2);
+    for body in &q {
+        let messages = body["messages"].to_string();
+        assert_eq!(messages.matches("data:image/jpeg;base64,").count(), 1);
+        assert!(!messages.contains("\"once\":"));
+        assert!(newest(body).contains("Screen now"));
+    }
+    assert_eq!(roles(&q[1]), ["system", "user", "assistant", "tool", "user"]);
+    let m = &q[1]["messages"];
+    assert!(m[1]["content"].to_string().contains("点一下中间"));
+    let note = r.a.vision.prompts.note("lean_done", &[]);
+    assert!(!note.is_empty() && !newest(&q[0]).contains(&note) && newest(&q[1]).contains(&note));
+    assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
+    assert!(m[3]["content"].as_str().unwrap().contains("done"));
+}
+
+#[tokio::test]
+async fn lean_fast_still_starts_both_screen_requests_and_performs_one_click() {
+    let mut r = held("lean-fast", None);
+    r.a.cfg.provider.api = Api::DeepSeek;
+    (r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (Pace::Fast, true);
+    r.a.cfg.model.lean = true;
+    r.type_in("点一下中间");
+    assert_eq!(r.whys(), ["speech", "speech"]);
+    assert!(!r.a.flights.values().any(|f| f.quick));
+    let first = *r.a.flights.keys().next().unwrap();
+    let second = r.flight();
+    r.reply(second, Action::Click { x: 10, y: 20 });
+    r.reply(first, Action::Click { x: 90, y: 80 });
+    assert_eq!(r.presses(), ["click(10, 20)"]);
+}
+
+#[tokio::test]
+async fn lean_keeps_confirmation_and_does_not_change_openai_dispatch() {
+    let mut r = held("lean-openai", None);
+    assert!(!r.a.cfg.model.lean);
+    r.a.cfg.model.lean = true;
+    r.type_in("打开记事本");
+    assert!(r.a.flights.values().any(|f| f.quick));
+
+    let mut r = held("lean-confirm", None);
+    r.a.cfg.model.lean = true;
+    r.a.cfg.provider.api = Api::DeepSeek;
+    r.a.cfg.provider.twice = false;
+    r.type_in("把这封信发出去");
+    assert_eq!(r.whys(), ["speech"]);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送邮件".into() });
+    assert!(r.a.confirm.is_some() && r.presses().is_empty());
+    r.type_in("取消");
+    assert!(r.a.confirm.is_none() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn lean_done_rejects_a_late_click_from_the_original_question() {
+    let mut r = held("lean-finished", None);
+    r.a.cfg.model.lean = true;
+    r.a.cfg.provider.api = Api::DeepSeek;
+    r.a.cfg.provider.twice = true;
+    r.type_in("点一下中间");
+    assert_eq!(r.whys(), ["speech", "speech"]);
+    let original = *r.a.flights.keys().next().unwrap();
+    let backup = r.flight();
+    assert_ne!(original, backup);
+    r.reply(backup, Action::Done);
+    assert!(r.a.task.finished.is_some());
+    r.reply(backup, Action::TakeNote { text: "已核对".into() });
+    r.reply(original, Action::Click { x: 90, y: 80 });
+    r.reply(backup, Action::Click { x: 120, y: 100 });
+    assert!(r.presses().is_empty());
+    r.end(original);
+    r.end(backup);
+    assert_eq!(r.a.task.steps.iter().filter_map(|s| s.words.as_deref()).collect::<Vec<_>>(), ["已核对"]);
+    assert!(r.a.flights.is_empty());
+}
+
+#[tokio::test]
+async fn lean_retries_a_broken_stream_only_before_done() {
+    let mut r = held("lean-disconnected", None);
+    r.a.cfg.model.lean = true;
+    r.a.cfg.provider.api = Api::DeepSeek;
+    r.a.cfg.provider.twice = true;
+    let disconnect = |r: &mut Rig, id| r.a.on_model(id, (1920, 1080), ModelEv::Failed("no network".into()));
+    r.type_in("点一下中间");
+    let first = *r.a.flights.keys().next().unwrap();
+    let second = r.flight();
+    r.reply(second, Action::Done);
+    disconnect(&mut r, second);
+    r.reply(first, Action::Click { x: 90, y: 80 });
+    assert!(r.a.task.finished.is_some() && r.presses().is_empty());
+    assert!(r.a.flights.is_empty() && r.a.task.again.is_none(), "{:?}", r.whys());
+
+    r.a.cfg.provider.twice = false;
+    r.type_in("点一下右边");
+    let next = r.flight();
+    disconnect(&mut r, next);
+    assert_eq!(r.whys(), ["retry"]);
+}

@@ -67,6 +67,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
 - `quick` (GPT and "normal" false, "fast" true): open apps with a separate request without a screenshot, about 0.5 s faster.
+- `lean` (false): with DeepSeek or custom services outside continuous listening, for typed commands and completed push-to-talk input, skip the extra text-only check and keep the `twice` setting. Later requests retain text, tool results and the current screen without resending those earlier full screens. This can save requests but slow down opening apps or make it harder to compare screens.
 - `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
 - `max_parallel` (GPT and "normal" 1, "fast" 3): how many requests may run at once while the user is speaking.
 - `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. If that one stays silent as well, the next ones come later and later, until you say something new. With `speed = "normal"` it waits three times as long, and gives the old one up first.

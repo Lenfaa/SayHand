@@ -2327,11 +2327,12 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
 /// them, as slowly as measured: 850 ms for the first step, and about 13 tokens of 5 ms each for every further one.
 /// Returns the seconds from the first question to the end, and how many questions it took.
 async fn keypad(name: &str, per_answer: usize, session: bool) -> (f64, usize) {
-    keypad_with(name, per_answer, session, &[]).await
+    keypad_with(name, per_answer, session, &[], None).await
 }
 
 /// `last`: what the model writes after the steps of each answer.
-async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)]) -> (f64, usize) {
+/// `gaps`: for the single-step comparison, the milliseconds from each press to asking again.
+async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)], mut gaps: Option<&mut Vec<u64>>) -> (f64, usize) {
     const AT: [(i32, i32); 6] = [(740, 435), (970, 435), (1200, 435), (740, 575), (970, 575), (1200, 575)];
     let ms = Duration::from_millis;
     let mut r = rig(name);
@@ -2343,7 +2344,14 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     todo.extend([press((860, 726)), ("type_text", json!({"text": "收到"})), ("hotkey", json!({"keys": "enter"}))]);
     let script: Script = Arc::new(std::sync::Mutex::new(todo.chunks(per_answer).map(|c| [c, last].concat()).collect()));
     let mut questions = if session {
-        r.on_a_line(move |_| Some(stream(&script.lock().unwrap().pop_front().unwrap_or_else(waits), 850))).await
+        // When timing the pauses, a second request must not take the next step of the script.
+        let first = if gaps.is_some() {
+            r.a.cfg.model.hedge_ms = 30_000;
+            30
+        } else {
+            850
+        };
+        r.on_a_line(move |_| Some(stream(&script.lock().unwrap().pop_front().unwrap_or_else(waits), first))).await
     } else {
         let (url, questions) = pretend_openai(script).await;
         r.with_model(url, None);
@@ -2356,6 +2364,15 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     // a little longer, for the end of the last answer
     while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
+            // Count the requests that delivered the next step, not the final report after Enter.
+            if let Some(gaps) = &mut gaps
+                && let Ev::Model(id, _, ModelEv::Call { action: Action::Click { .. } | Action::Type { .. } | Action::Hotkey { .. }, .. }) = &e
+            {
+                let f = &r.a.flights[id];
+                if f.why == "next step" {
+                    gaps.push(r.a.laps.after_a_step(f.t0).expect("a question right after a press"));
+                }
+            }
             if matches!(e, Ev::Executed(_) | Ev::Model(..)) {
                 r.a.on(e);
             }
@@ -2382,12 +2399,19 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
 /// Nothing waits for the end of a pause that nothing comes after, or only a wait.
 #[tokio::test]
 async fn a_pause_at_the_end_of_every_answer_costs_next_to_nothing() {
-    let (plain, _) = keypad("keypad-plain", 1, true).await;
+    async fn between_steps(name: &str, last: &[(&'static str, Value)]) -> u64 {
+        let mut gaps = vec![];
+        let (_, asked) = keypad_with(name, 1, true, last, Some(&mut gaps)).await;
+        assert!(asked >= 9);
+        assert_eq!(gaps.len(), 8, "{name}: {gaps:?}");
+        gaps.iter().sum()
+    }
+    let plain = between_steps("keypad-plain", &[]).await;
     let (pause, wait) = (("pause", json!({"ms": 1200})), ("wait", json!({"for": "screen"})));
     for (name, last) in [("keypad-pause", vec![pause.clone()]), ("keypad-wait", vec![wait.clone()]), ("keypad-pause-wait", vec![pause, wait])] {
-        let (s, asked) = keypad_with(name, 1, true, &last).await;
-        println!("{name}: {s:.1} s, without it {plain:.1} s");
-        assert!(asked >= 9 && s < plain + 3.0, "{s:.1} s, without it {plain:.1} s");
+        let ms = between_steps(name, &last).await;
+        println!("{name}: {ms} ms between steps, without it {plain} ms");
+        assert!(ms < plain + 3000, "{name}: {ms} ms between steps, without it {plain} ms");
     }
 }
 

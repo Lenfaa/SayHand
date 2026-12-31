@@ -1,6 +1,7 @@
 //! Answers that nobody waits for any more. One that comes over the open connection cannot be called off: it is given to its end, and the
 //! conversation may go on from it.
 use super::*;
+use std::sync::atomic::AtomicU8;
 
 /// Why an answer is given up: it was only a look at our own marks.
 const CHECK: &str = "check";
@@ -16,7 +17,92 @@ pub(super) struct Tail {
     won: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Progress(AtomicU8);
+
+const RETURNING: u8 = 1;
+const ENDED: u8 = 2;
+
+impl Progress {
+    /// Observe terminal events before they can wait in the agent's queue.
+    pub(super) fn note(&self, event: &ModelEv) {
+        let progress = match event {
+            ModelEv::End { .. } | ModelEv::Failed(_) => ENDED,
+            ModelEv::Coming => return, // also emitted as a heartbeat while local work is pending
+            _ => RETURNING,
+        };
+        self.0.fetch_max(progress, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Response {
+    progress: Arc<Progress>,
+    worker: tokio::task::AbortHandle,
+}
+
+impl Response {
+    pub(super) fn new(progress: Arc<Progress>, worker: tokio::task::AbortHandle) -> Self {
+        Self { progress, worker }
+    }
+}
+
+struct Look {
+    at: Instant,
+    display: usize,
+    front: u64,
+    task: u64,
+}
+
+impl Look {
+    fn new(basis: &Basis, task: u64) -> Self {
+        Self { at: basis.frame.at, display: basis.frame.display, front: basis.foreground, task }
+    }
+}
+
+pub(super) struct Gone {
+    why: &'static str,
+    look: Look,
+    response: Option<Response>,
+}
+
 impl Agent {
+    pub(super) fn note_held_back_looks(&self, step: usize, acting: &Acting) {
+        let basis = Look::new(&acting.basis, acting.task);
+        let mut candidates = Vec::new();
+        let (mut waiting_count, mut returning_count, mut unknown_count) = (0, 0, 0);
+        let mut consider = |id, look: &Look, response: Option<&Response>, waiting| {
+            if id == acting.flight || look.display != basis.display || look.task != basis.task || look.at <= basis.at {
+                return;
+            }
+            let (bucket, state) = match response {
+                Some(r) => match r.progress.0.load(Ordering::Relaxed) {
+                    ENDED => return,
+                    _ if r.worker.is_finished() => return,
+                    _ if waiting => (&mut waiting_count, "waiting"),
+                    RETURNING => (&mut returning_count, "given_up_returning"),
+                    _ => (&mut unknown_count, "unknown"),
+                },
+                None => (&mut unknown_count, "unknown"),
+            };
+            *bucket += 1;
+            let known_window = |w| w != 0 && w != ANY_WINDOW;
+            let same_window = (known_window(basis.front) && known_window(look.front)).then_some(basis.front == look.front);
+            candidates.push(json!({"id": id, "state": state, "frame_ms": (look.at - basis.at).as_millis() as u64, "same_window": same_window}));
+        };
+        for (&id, f) in &self.flights {
+            if !f.quick && !f.accepted_done {
+                consider(id, &Look::new(&f.basis, f.known.task), f.response.as_ref(), true);
+            }
+        }
+        for (&id, g) in &self.gone {
+            consider(id, &g.look, g.response.as_ref(), false);
+        }
+        self.log.ev("held_back_looks", json!({"step": step, "id": acting.flight, "screen": basis.display + 1,
+            "match": "later_capture_same_display_and_task", "waiting": waiting_count, "given_up_returning": returning_count,
+            "unknown": unknown_count, "candidates": candidates}));
+    }
+
     /// Every answer takes the place of the one before, so the conversation can only go on from the last one, whatever came of it.
     pub(super) fn one_lane(&self) -> bool {
         self.vision.line.as_ref().is_some_and(|l| l.one_lane())
@@ -38,7 +124,7 @@ impl Agent {
         if f.abort.is_some() || f.quick {
             return;
         }
-        self.gone.insert(id, why);
+        self.gone.insert(id, Gone { why, look: Look::new(&f.basis, f.known.task), response: f.response.clone() });
         if f.won || self.one_lane() {
             self.tails.insert(id, Tail { known: f.known.clone(), won: f.won });
         }
@@ -75,7 +161,7 @@ impl Agent {
     pub(super) fn too_late(&mut self, id: u64, e: ModelEv) {
         match e {
             ModelEv::End { ms, usage, usd, tier, calls, tokens, place } => {
-                if let Some(why) = self.gone.remove(&id) {
+                if let Some(Gone { why, .. }) = self.gone.remove(&id) {
                     let names: Vec<_> = calls.iter().map(|c| c.1.as_str()).collect();
                     self.log.ev("given_up_over", json!({"id": id, "for": why, "ms": ms, "usage": usage, "usd": usd, "tier": tier, "calls": names}));
                 }
@@ -88,7 +174,7 @@ impl Agent {
                 }
             }
             ModelEv::Failed(error) => {
-                if let Some(why) = self.gone.remove(&id) {
+                if let Some(Gone { why, .. }) = self.gone.remove(&id) {
                     self.log.ev("given_up_over", json!({"id": id, "for": why, "error": error}));
                 }
                 // with it goes the picture it was about, which is large

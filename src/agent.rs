@@ -709,6 +709,7 @@ struct Flight {
     t0: Instant,
     why: &'static str,
     basis: Basis,
+    response: Option<overtaken::Response>,
     /// None for a question over the line: its answer is read to the end in any case, so that its cost is known.
     abort: Option<AbortHandle>,
     /// Only where one question at a time is to be paid for: it ends as soon as nobody waits for it any more, see `see_out`.
@@ -761,6 +762,7 @@ impl Drop for Flight {
 
 struct Acting {
     flight: u64,
+    task: u64,
     generation: u64,
     /// What the step being done goes by.
     basis: Basis,
@@ -848,7 +850,7 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, accepted_done: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
+        Self { t0: now, why, basis, response: None, abort, cancel: None, known, won: false, quick, got: false, used: false, accepted_done: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
     }
 
     /// Only looks after the marks.
@@ -971,7 +973,7 @@ pub struct Agent {
     /// Answers that were given up before their end; it may still come.
     tails: BTreeMap<u64, overtaken::Tail>,
     /// Answers that nobody waits for any more, but that are given to their end: why they were given up. For the log.
-    gone: BTreeMap<u64, &'static str>,
+    gone: BTreeMap<u64, overtaken::Gone>,
     laps: Laps,
     snaps: Snaps,
     /// A press that was held back because its target had changed.
@@ -2778,10 +2780,20 @@ impl Agent {
     fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
         let (quick, lined) = (ask.frame.is_none(), ask.link.is_some());
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
-        let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
+        let progress = (!quick).then(|| Arc::new(overtaken::Progress::default()));
+        let observed = progress.clone();
+        let h = tokio::spawn(async move {
+            vision.ask(ask, hold, |size, e| {
+                if let Some(p) = &observed {
+                    p.note(&e);
+                }
+                drop(tx.send(Ev::Model(id, size, e)));
+            }).await
+        });
         let abort = (!lined).then(|| h.abort_handle());
         let mut f = Flight::new(why, basis, known, quick, abort);
         f.cancel = (lined && self.cfg.provider.one_by_one()).then(|| h.abort_handle());
+        f.response = progress.map(|p| overtaken::Response::new(p, h.abort_handle()));
         self.flights.insert(id, f);
     }
 
@@ -2797,7 +2809,7 @@ impl Agent {
         }
         let Some(f) = self.flights.get_mut(&id).filter(|f| !f.used) else { return false };
         f.won = true;
-        let (basis, plain, ms) = (f.basis.clone(), f.plain, f.t0.elapsed().as_millis() as u64);
+        let (basis, task, plain, ms) = (f.basis.clone(), f.known.task, f.plain, f.t0.elapsed().as_millis() as u64);
         let left: Vec<_> = self.flights.iter().filter(|&(&k, f)| k != id && !f.quick).map(|(k, f)| f.so_far(*k, &self.log)).collect();
         if !left.is_empty() {
             self.log.ev("won", json!({"id": id, "ms": ms, "plain": plain, "left": left}));
@@ -2809,7 +2821,7 @@ impl Agent {
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
+        self.acting = Some(Acting { flight: id, task, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, wiped: vec![] });
         true
     }
 
@@ -3826,6 +3838,9 @@ impl Agent {
             return;
         }
         let Some(mut a) = self.acting.take_if(|a| a.running == Some(o.step)) else { return };
+        if o.kind == Kind::Stale(TARGET_CHANGED) {
+            self.note_held_back_looks(o.step, &a);
+        }
         let moved = self.where_it_was(&o);
         let times = self.pressed_here(o.step);
         let by = if self.paused.is_some() { ", because the user took over" } else { "" };

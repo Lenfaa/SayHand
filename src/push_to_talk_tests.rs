@@ -345,12 +345,20 @@ async fn it_is_told_when_the_user_is_done_and_how_much_it_took() {
 /// From the key to the question: a recording stands in for the microphone, and a server on this PC for DeepSeek's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_key_records_until_it_is_let_go() {
-    let (url, mut got) = service::stand_in(|n, _| match n {
-        0..=3 => (503, "busy".into()),
-        _ => (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()),
-    })
-    .await;
-    let mut r = held("record", Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
+    record_and_retry(503, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_key_or_empty_balance_waits_for_a_manual_retry() {
+    record_and_retry(401, 1).await;
+    record_and_retry(402, 1).await;
+}
+
+async fn record_and_retry(status: u16, attempts: usize) {
+    let (url, mut got) = service::stand_in(move |n, _| {
+        if n < attempts { (status, "refused".into()) } else { (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()) }
+    }).await;
+    let mut r = held(&format!("record-{status}"), Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
     let file = r.dir.join("speech.wav");
     std::fs::write(&file, crate::transcriber::wav(&service::speech(3.0), crate::audio::RATE)).unwrap();
     r.a.opts.source = Source::Wav(file);
@@ -374,6 +382,10 @@ async fn the_key_records_until_it_is_let_go() {
     r.a.on_guard(GuardEv::Talk(false));
     assert!(!r.a.key_is_down() && r.a.listening());
     next(&mut r).await;
+    assert_eq!(got.len(), attempts, "automatic requests after HTTP {status}");
+    if status == 401 || status == 402 {
+        assert!(r.written().contains(if status == 401 { "Key(DeepSeek)" } else { "Money(DeepSeek)" }));
+    }
     let first = got.recv().await.unwrap().samples;
     let seconds = first.len() as f64 / crate::audio::RATE as f64;
     assert!((0.7..1.3).contains(&seconds), "as long as the key was held, and a little for the last word: {seconds}");
@@ -387,8 +399,8 @@ async fn the_key_records_until_it_is_let_go() {
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
     next(&mut r).await;
-    for _ in 0..4 {
-        assert_eq!(got.recv().await.unwrap().samples, first);
+    for _ in 0..attempts {
+        assert_eq!(got.try_recv().unwrap().samples, first);
     }
     assert_eq!((r.a.task.heard.as_str(), r.whys()), ("打开记事本。", vec!["speech"]));
     assert!(r.a.unwritten.is_none());

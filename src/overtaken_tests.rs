@@ -283,16 +283,26 @@ async fn the_log_tells_the_way_from_the_words_to_the_hand() {
 async fn the_log_tells_what_became_of_a_press_that_was_held_back() {
     let mut r = alone("log-held");
     r.hear("点保存", 0.9, 0.9);
-    for (x, same) in [(104, true), (700, false)] {
+    for (i, (x, same)) in [(104, true), (700, false)].into_iter().enumerate() {
         let id = r.flight();
         r.reply(id, Action::Click { x: 100, y: 100 });
+        let blocked = r.a.acting.as_ref().unwrap().running.unwrap();
         assert_eq!(r.presses().len(), 1);
         let lit = crate::frame::Recolored { changed: 0.8, alike: Some(0.97), contrast: (60.0, 55.0), shift: [-20.0, -20.0, -4.0] };
         hand(&mut r, Kind::Stale(crate::executor::TARGET_CHANGED), crate::executor::Notes { waited: None, recolored: Some([Some(lit), Some(lit)]), ..Default::default() });
         assert!(r.presses().is_empty(), "nothing is pressed because of it");
         let step = lines(&r, "step").pop().unwrap();
         assert!(step["only_color"] == true && step["changed_target"][0]["alike"] == 0.97, "{step}");
-        let id = r.flight();
+        let retry = r.flight();
+        let looks = lines(&r, "held_back_looks");
+        assert_eq!(looks.len(), i + 1);
+        let observed = looks.last().unwrap();
+        assert_eq!(observed["step"], blocked);
+        assert_eq!(observed["id"], id);
+        assert_eq!(observed["candidates"], json!([]), "the only new request was the retry {retry}");
+        assert!(retry > id && ["waiting", "given_up_returning", "unknown"].iter().all(|k| observed[k] == 0), "{observed}");
+        eprintln!("{observed}");
+        let id = retry;
         r.reply(id, Action::Click { x, y: 100 });
         let after = lines(&r, "after_held_back").pop().unwrap();
         assert!(after["same_place"] == same && after["id"] == id, "{after}");
@@ -300,6 +310,80 @@ async fn the_log_tells_what_became_of_a_press_that_was_held_back() {
         r.presses();
     }
     assert_eq!(lines(&r, "after_held_back").len(), 2);
+}
+
+#[tokio::test]
+async fn held_back_looks_distinguishes_waiting_returning_and_unknown() {
+    use super::overtaken::{Progress, Response};
+
+    for same_frame_only in [true, false] {
+        let mut r = alone(if same_frame_only { "log-held-same-frame" } else { "log-held-looks" });
+        r.hear("点保存", 0.9, 0.9);
+        let blocked = r.flight();
+        r.a.flights.get_mut(&blocked).unwrap().basis.foreground = 11;
+        r.reply(blocked, Action::Click { x: 100, y: 100 });
+        let basis = r.a.acting.as_ref().unwrap().basis.clone();
+        let known = r.a.flights[&blocked].known.clone();
+        let add = |r: &mut Rig, ms, display, front, quick, event: ModelEv| {
+            let id = r.a.next_id();
+            let frame = if ms == 0 && display == basis.frame.display {
+                basis.frame.clone()
+            } else {
+                Arc::new(Frame { at: basis.frame.at + Duration::from_millis(ms), display, ..flat(1920, 1080, 210) })
+            };
+            let basis = Basis { frame, foreground: front, ..basis.clone() };
+            let mut f = Flight::new("test", basis, known.clone(), quick, None);
+            let progress = Arc::new(Progress::default());
+            progress.note(&event);
+            let worker = tokio::spawn(std::future::pending::<()>());
+            f.response = Some(Response::new(progress, worker.abort_handle()));
+            r.a.flights.insert(id, f);
+            (id, worker)
+        };
+        let (_, same) = add(&mut r, 0, 0, 11, false, ModelEv::Alive);
+        let mut workers = vec![same];
+        let mut expected = Vec::new();
+        if !same_frame_only {
+            let (returning, worker) = add(&mut r, 4, 0, 12, false, ModelEv::Alive);
+            workers.push(worker);
+            let (unknown, worker) = add(&mut r, 3, 0, 0, false, ModelEv::Coming);
+            workers.push(worker);
+            let (cancelled, worker) = add(&mut r, 5, 0, 11, false, ModelEv::Coming);
+            r.a.flights.get_mut(&cancelled).unwrap().cancel = Some(worker.abort_handle());
+            workers.push(worker);
+            let (ended, worker) = add(&mut r, 6, 0, 11, false, ModelEv::Alive);
+            workers.push(worker);
+            // A response retained for continuation is also in `gone`.
+            r.a.flights.get_mut(&returning).unwrap().won = true;
+            let retired = |f: &Flight| f.basis.frame.at > basis.frame.at;
+            r.a.drop_for(WORDS, retired);
+            r.end(ended);
+            assert!(r.a.tails.contains_key(&returning) && !r.a.gone.contains_key(&cancelled) && !r.a.gone.contains_key(&ended));
+            let (waiting, worker) = add(&mut r, 2, 0, 11, false, ModelEv::Coming);
+            workers.push(worker);
+            for (ms, display, quick, event) in [(7, 1, false, ModelEv::Alive), (8, 0, true, ModelEv::Alive), (9, 0, false, ModelEv::Failed(String::new()))] {
+                workers.push(add(&mut r, ms, display, 11, quick, event).1);
+            }
+            let (other_task, worker) = add(&mut r, 10, 0, 11, false, ModelEv::Alive);
+            r.a.flights.get_mut(&other_task).unwrap().known.task += 1;
+            workers.push(worker);
+            expected.extend([
+                json!({"id": waiting, "state": "waiting", "frame_ms": 2, "same_window": true}),
+                json!({"id": returning, "state": "given_up_returning", "frame_ms": 4, "same_window": false}),
+                json!({"id": unknown, "state": "unknown", "frame_ms": 3, "same_window": null}),
+            ]);
+        }
+        hand(&mut r, Kind::Stale(TARGET_CHANGED), Default::default());
+        let looks = lines(&r, "held_back_looks");
+        assert_eq!(looks.len(), 1);
+        let observed = &looks[0];
+        eprintln!("{observed}");
+        assert_eq!(observed["candidates"], json!(expected));
+        assert!(["waiting", "given_up_returning", "unknown"].iter().all(|k| observed[k] == usize::from(!same_frame_only)), "{observed}");
+        for worker in workers {
+            worker.abort();
+        }
+    }
 }
 
 #[tokio::test]

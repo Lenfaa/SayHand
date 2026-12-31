@@ -1452,6 +1452,7 @@ mod tests {
     fn voiceprint_is_off_by_default_and_bad_ranges_are_rejected() {
         let c = read("").unwrap();
         assert!(!c.voiceprint.enabled);
+        assert_eq!(c.voiceprint.profile, "default");
         assert_eq!(c.voiceprint.window_ms, 800);
         assert!(read("[voiceprint]\nreject_threshold = 0.8\nthreshold = 0.7").is_err());
         assert!(read("[voiceprint]\nwindow_ms = 400").is_err());

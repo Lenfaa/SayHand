@@ -1,85 +1,240 @@
-//! Passive, bounded sliding-window speaker scores.
+//! Live voiceprint services: a passive bounded sliding-window worker and a sentence gate.
 //!
-//! This worker never feeds a decision back into transcription or the executor. It can therefore
-//! make a late classification without delaying or suppressing the existing command path.
+//! The passive worker never affects the command path. The sentence gate is called only after a
+//! complete sentence was transcribed and is still before `ListenEv::Words` reaches Agent.
 
 use crate::audio::{self, VoiceFrame, VoiceTap};
 use crate::config::{Voiceprint, VoiceprintFailPolicy, VoiceprintMode};
 use crate::log::Log;
 use crate::transcriber;
-use crate::voiceprint::embedding;
+use crate::voiceprint::embedding::{self, Decision};
 use crate::voiceprint::model::Model;
-use crate::voiceprint::store::Store;
+use crate::voiceprint::store::{Enrolled, Store};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
 /// 640 ms of queued 40 ms chunks. When inference falls behind, the audio thread drops a chunk and
 /// the worker detects the sequence gap instead of silently joining unrelated audio.
 const TAP_CHUNKS: usize = 16;
 
-/// Keeps the bounded audio tap installed for as long as the run lasts.
-pub struct Runtime {
-    _tap: VoiceTap,
+struct Engine {
+    cfg: Voiceprint,
+    log: Log,
+    model: Model,
+    enrolled: Enrolled,
 }
 
-pub fn start(cfg: &Voiceprint, log: Log) -> Result<Option<Runtime>> {
+#[derive(Clone)]
+enum Live {
+    Ready(Arc<Engine>),
+    Unavailable { cfg: Voiceprint, log: Log, why: Arc<str> },
+}
+
+static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+static LIVE: LazyLock<RwLock<Option<(u64, Live)>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Keeps the bounded audio tap and sentence gate installed for as long as the run lasts.
+pub struct Runtime {
+    token: u64,
+    _tap: Option<VoiceTap>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Ok(mut live) = LIVE.write()
+            && live.as_ref().is_some_and(|(token, _)| *token == self.token)
+        {
+            live.take();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentVerdict {
+    pub allow: bool,
+    pub mark: bool,
+    decision: Option<Decision>,
+}
+
+pub fn start(cfg: &Voiceprint, log: Log, gates_commands: bool) -> Result<Option<Runtime>> {
     if !cfg.enabled {
         return Ok(None);
     }
     cfg.check().map_err(anyhow::Error::msg)?;
-    supported(cfg)?;
-    let (tap, frames) = audio::voice_tap(TAP_CHUNKS)?;
-    let worker_cfg = cfg.clone();
-    let worker_log = log.clone();
-    std::thread::Builder::new()
-        .name("sayhand-voiceprint".into())
-        .spawn(move || run_worker(worker_cfg, worker_log, frames))
-        .context("无法启动声纹旁路线程")?;
-    Ok(Some(Runtime { _tap: tap }))
+    supported(cfg, gates_commands)?;
+    if LIVE.read().map_err(|_| anyhow::anyhow!("voiceprint live lock is poisoned"))?.is_some() {
+        bail!("a voiceprint live service is already running");
+    }
+
+    let (live, tap) = match prepare(cfg) {
+        Ok((model, enrolled)) => {
+            let manifest = model.manifest();
+            log.ev(
+                "voiceprint",
+                json!({
+                    "state": "ready",
+                    "passive": true,
+                    "profile": enrolled.profile,
+                    "model": manifest.id,
+                    "mode": mode(&cfg.mode),
+                    "policy": policy(&cfg.fail_policy),
+                    "window_ms": cfg.window_ms,
+                    "hop_ms": cfg.hop_ms
+                }),
+            );
+            let engine = Arc::new(Engine { cfg: cfg.clone(), log: log.clone(), model, enrolled });
+            let (tap, frames) = audio::voice_tap(TAP_CHUNKS)?;
+            let worker = engine.clone();
+            let worker_log = log.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("sayhand-voiceprint".into())
+                .spawn(move || run_worker(worker, worker_log, frames))
+                .context("无法启动声纹旁路线程")
+            {
+                return Err(error);
+            }
+            (Live::Ready(engine), Some(tap))
+        }
+        Err(error) => {
+            let why = format!("{error:#}");
+            log.ev(
+                "voiceprint",
+                json!({"state": "unavailable", "mode": mode(&cfg.mode), "policy": policy(&cfg.fail_policy), "why": why}),
+            );
+            (Live::Unavailable { cfg: cfg.clone(), log: log.clone(), why: Arc::from(why) }, None)
+        }
+    };
+    let token = NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed);
+    *LIVE.write().map_err(|_| anyhow::anyhow!("voiceprint live lock is poisoned"))? = Some((token, live));
+    Ok(Some(Runtime { token, _tap: tap }))
 }
 
-fn supported(cfg: &Voiceprint) -> Result<()> {
+fn supported(cfg: &Voiceprint, gates_commands: bool) -> Result<()> {
     if cfg.mode == VoiceprintMode::MultiUser {
         bail!("[voiceprint] mode = \"multi_user\" 尚未实现");
     }
-    if cfg.fail_policy == VoiceprintFailPolicy::Reject {
-        bail!("[voiceprint] fail_policy = \"reject\" 尚未接入；当前旁路只能使用 allow_and_mark 或 log_only");
+    if cfg.mode == VoiceprintMode::AttributionOnly && cfg.fail_policy == VoiceprintFailPolicy::Reject {
+        bail!("[voiceprint] attribution_only 不能与 fail_policy = \"reject\" 同用");
+    }
+    if cfg.fail_policy == VoiceprintFailPolicy::Reject && !gates_commands {
+        bail!("[voiceprint] 当前持续语音模型不经过 Gate，不能安全启用 fail_policy = \"reject\"");
     }
     Ok(())
 }
 
-fn run_worker(cfg: Voiceprint, log: Log, frames: Receiver<VoiceFrame>) {
-    let prepared = prepare(&cfg);
-    let (model, enrolled) = match prepared {
-        Ok(value) => value,
+/// True after an enabled runtime has installed a sentence gate.
+pub fn live_active() -> bool {
+    LIVE.read().is_ok_and(|live| live.is_some())
+}
+
+/// Judge one delivered sentence on a blocking worker. Disabled voiceprints allow without work.
+pub async fn judge_segment(sound: Vec<i16>) -> SegmentVerdict {
+    if !live_active() {
+        return SegmentVerdict { allow: true, mark: false, decision: None };
+    }
+    match tokio::task::spawn_blocking(move || judge_now(&sound)).await {
+        Ok(verdict) => verdict,
         Err(error) => {
-            log.ev(
-                "voiceprint",
-                json!({"state": "unavailable", "mode": mode(&cfg.mode), "policy": policy(&cfg.fail_policy), "why": format!("{error:#}")}),
-            );
-            return;
+            let why = format!("sentence worker failed: {error}");
+            if let Ok(live) = LIVE.read()
+                && let Some((_, live)) = live.as_ref()
+            {
+                match live {
+                    Live::Ready(engine) => engine.failed(&why),
+                    Live::Unavailable { cfg, log, why } => unavailable(cfg, log, why),
+                }
+            } else {
+                SegmentVerdict { allow: true, mark: false, decision: None }
+            }
         }
+    }
+}
+
+fn judge_now(sound: &[i16]) -> SegmentVerdict {
+    let Some(live) = LIVE.read().ok().and_then(|live| live.as_ref().map(|(_, live)| live.clone())) else {
+        return SegmentVerdict { allow: true, mark: false, decision: None };
     };
-    let manifest = model.manifest();
+    match live {
+        Live::Ready(engine) => engine.judge(sound),
+        Live::Unavailable { cfg, log, why } => unavailable(&cfg, &log, &why),
+    }
+}
+
+impl Engine {
+    fn judge(&self, sound: &[i16]) -> SegmentVerdict {
+        let began = Instant::now();
+        let vectors = match self.model.windows(sound, self.cfg.window_ms) {
+            Ok(vectors) => vectors,
+            Err(error) => return self.failed(&format!("{error:#}")),
+        };
+        let embedding = match embedding::average_embeddings(&vectors, self.model.manifest().embedding_dimension) {
+            Ok(embedding) => embedding,
+            Err(error) => return self.failed(&format!("{error:#}")),
+        };
+        let score = match embedding::cosine(&embedding, &self.enrolled.embedding) {
+            Ok(score) => score,
+            Err(error) => return self.failed(&format!("{error:#}")),
+        };
+        let decision = embedding::decide(score, self.cfg.threshold, self.cfg.reject_threshold);
+        let verdict = policy_verdict(self.cfg.fail_policy, decision);
+        self.log.ev(
+            "voiceprint",
+            json!({
+                "state": "segment",
+                "profile": self.enrolled.profile,
+                "decision": decision.name(),
+                "score": ((score as f64) * 1_000_000.0).round() / 1_000_000.0,
+                "ms": began.elapsed().as_millis() as u64,
+                "mode": mode(&self.cfg.mode),
+                "policy": policy(&self.cfg.fail_policy),
+                "allow": verdict.allow,
+                "mark": verdict.mark
+            }),
+        );
+        verdict
+    }
+
+    fn failed(&self, why: &str) -> SegmentVerdict {
+        self.log.ev(
+            "voiceprint",
+            json!({"state": "failed", "stage": "segment", "policy": policy(&self.cfg.fail_policy), "why": why}),
+        );
+        failure(&self.cfg)
+    }
+}
+
+fn unavailable(cfg: &Voiceprint, log: &Log, why: &str) -> SegmentVerdict {
     log.ev(
         "voiceprint",
-        json!({
-            "state": "ready",
-            "passive": true,
-            "profile": enrolled.profile,
-            "model": manifest.id,
-            "mode": mode(&cfg.mode),
-            "policy": policy(&cfg.fail_policy),
-            "window_ms": cfg.window_ms,
-            "hop_ms": cfg.hop_ms
-        }),
+        json!({"state": "gate_unavailable", "policy": policy(&cfg.fail_policy), "why": why}),
     );
+    failure(cfg)
+}
 
-    let window = audio::RATE as usize * cfg.window_ms as usize / 1000;
-    let hop = audio::RATE as usize * cfg.hop_ms as usize / 1000;
+fn failure(cfg: &Voiceprint) -> SegmentVerdict {
+    SegmentVerdict {
+        allow: cfg.fail_policy != VoiceprintFailPolicy::Reject,
+        mark: cfg.fail_policy == VoiceprintFailPolicy::AllowAndMark,
+        decision: None,
+    }
+}
+
+fn policy_verdict(policy: VoiceprintFailPolicy, decision: Decision) -> SegmentVerdict {
+    SegmentVerdict {
+        allow: policy != VoiceprintFailPolicy::Reject || decision != Decision::Other,
+        mark: policy == VoiceprintFailPolicy::AllowAndMark,
+        decision: Some(decision),
+    }
+}
+
+fn run_worker(engine: Arc<Engine>, log: Log, frames: Receiver<VoiceFrame>) {
+    let window = audio::RATE as usize * engine.cfg.window_ms as usize / 1000;
+    let hop = audio::RATE as usize * engine.cfg.hop_ms as usize / 1000;
     let mut windows = Windows::new(window, hop);
     while let Ok(frame) = frames.recv() {
         let Some(sound) = windows.push(frame) else { continue };
@@ -87,7 +242,7 @@ fn run_worker(cfg: Voiceprint, log: Log, frames: Receiver<VoiceFrame>) {
             continue;
         }
         let began = Instant::now();
-        let vector = match model.windows(&sound, cfg.window_ms) {
+        let vector = match engine.model.windows(&sound, engine.cfg.window_ms) {
             Ok(mut all) if all.len() == 1 => all.pop().expect("there is one"),
             Ok(_) => {
                 log.ev("voiceprint", json!({"state": "failed", "why": "internal window count mismatch"}));
@@ -98,32 +253,32 @@ fn run_worker(cfg: Voiceprint, log: Log, frames: Receiver<VoiceFrame>) {
                 return;
             }
         };
-        let score = match embedding::cosine(&vector, &enrolled.embedding) {
+        let score = match embedding::cosine(&vector, &engine.enrolled.embedding) {
             Ok(score) => score,
             Err(error) => {
                 log.ev("voiceprint", json!({"state": "failed", "why": format!("{error:#}")}));
                 return;
             }
         };
-        let decision = embedding::decide(score, cfg.threshold, cfg.reject_threshold);
+        let decision = embedding::decide(score, engine.cfg.threshold, engine.cfg.reject_threshold);
         log.ev(
             "voiceprint",
             json!({
                 "state": "score",
                 "passive": true,
-                "profile": enrolled.profile,
+                "profile": engine.enrolled.profile,
                 "decision": decision.name(),
                 "score": ((score as f64) * 1_000_000.0).round() / 1_000_000.0,
                 "ms": began.elapsed().as_millis() as u64,
-                "mode": mode(&cfg.mode),
-                "policy": policy(&cfg.fail_policy),
-                "mark": cfg.fail_policy == VoiceprintFailPolicy::AllowAndMark
+                "mode": mode(&engine.cfg.mode),
+                "policy": policy(&engine.cfg.fail_policy),
+                "mark": engine.cfg.fail_policy == VoiceprintFailPolicy::AllowAndMark
             }),
         );
     }
 }
 
-fn prepare(cfg: &Voiceprint) -> Result<(Model, super::store::Enrolled)> {
+fn prepare(cfg: &Voiceprint) -> Result<(Model, Enrolled)> {
     let store = Store::usual(cfg)?;
     let enrolled = store.load(&cfg.profile)?;
     let model = Model::open(cfg)?;
@@ -247,11 +402,35 @@ mod tests {
         let mut cfg = Voiceprint::default();
         cfg.enabled = true;
         cfg.mode = VoiceprintMode::MultiUser;
-        assert!(supported(&cfg).is_err());
+        assert!(supported(&cfg, true).is_err());
         cfg.mode = VoiceprintMode::SoftGate;
         cfg.fail_policy = VoiceprintFailPolicy::Reject;
-        assert!(supported(&cfg).is_err());
+        assert!(supported(&cfg, true).is_ok());
+        assert!(supported(&cfg, false).is_err(), "continuous Live bypasses Gate");
+        cfg.mode = VoiceprintMode::AttributionOnly;
+        assert!(supported(&cfg, true).is_err());
+        cfg.mode = VoiceprintMode::SoftGate;
         cfg.fail_policy = VoiceprintFailPolicy::LogOnly;
-        assert!(supported(&cfg).is_ok());
+        assert!(supported(&cfg, false).is_ok());
+    }
+
+    #[test]
+    fn unavailable_voiceprint_obeys_the_configured_failure_policy() {
+        let mut cfg = Voiceprint::default();
+        cfg.fail_policy = VoiceprintFailPolicy::AllowAndMark;
+        assert_eq!(failure(&cfg), SegmentVerdict { allow: true, mark: true, decision: None });
+        cfg.fail_policy = VoiceprintFailPolicy::LogOnly;
+        assert_eq!(failure(&cfg), SegmentVerdict { allow: true, mark: false, decision: None });
+        cfg.fail_policy = VoiceprintFailPolicy::Reject;
+        assert_eq!(failure(&cfg), SegmentVerdict { allow: false, mark: false, decision: None });
+    }
+
+    #[test]
+    fn reject_blocks_confident_others_but_not_uncertain_or_the_owner() {
+        assert!(!policy_verdict(VoiceprintFailPolicy::Reject, Decision::Other).allow);
+        assert!(policy_verdict(VoiceprintFailPolicy::Reject, Decision::Uncertain).allow);
+        assert!(policy_verdict(VoiceprintFailPolicy::Reject, Decision::Owner).allow);
+        assert!(policy_verdict(VoiceprintFailPolicy::LogOnly, Decision::Other).allow);
+        assert!(policy_verdict(VoiceprintFailPolicy::AllowAndMark, Decision::Other).mark);
     }
 }

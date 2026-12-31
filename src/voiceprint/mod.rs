@@ -1,7 +1,7 @@
 //! Local speaker embedding and offline diagnostics.
 //!
-//! The live hook is a bounded passive observer. It cannot reject a command, alter the confirmation
-//! gate, or affect Esc, pause and user takeover. Those controls remain in their existing paths.
+//! Live scoring uses a bounded passive tail and an optional sentence gate before `ListenEv::Words`.
+//! It never alters the confirmation gate or affects Esc, pause and user takeover.
 
 mod embedding;
 mod model;
@@ -17,7 +17,7 @@ use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub use runtime::Runtime;
+pub use runtime::{Runtime, judge_segment, live_active};
 
 const ENROLL_LEAST_FILES: usize = 3;
 const ENROLL_MOST_FILES: usize = 5;
@@ -25,8 +25,8 @@ const ENROLL_LEAST_MS: u64 = 10_000;
 const ENROLL_MOST_MS: u64 = 30_000;
 
 /// Starts the passive sliding-window worker when configured. Disabled is a no-op.
-pub fn start_runtime(cfg: &crate::config::Voiceprint, log: crate::log::Log) -> Result<Option<Runtime>> {
-    runtime::start(cfg, log)
+pub fn start_runtime(cfg: &crate::config::Voiceprint, log: crate::log::Log, gates_commands: bool) -> Result<Option<Runtime>> {
+    runtime::start(cfg, log, gates_commands)
 }
 
 pub fn enroll(cfg: &Config, profile: &str, files: &[PathBuf], replace: bool) -> Result<()> {
@@ -136,7 +136,7 @@ pub fn status(cfg: &Config, profile: &str) -> Result<()> {
     println!("注册时间: {}", enrolled.created_at);
     println!("来源: {} 个文件，{} 个音频样本，约 {:.1} 秒", enrolled.source_files, enrolled.audio_samples, enrolled.duration_ms as f64 / 1000.0);
     println!("与当前配置的模型哈希相同: {}", if same_hash { "是" } else { "否或尚未配置" });
-    println!("运行期接入: 仅被动滑窗记录；不会拦截或放行现有语音命令");
+    println!("运行期接入: 滑窗旁路；soft_gate + reject 可在完整句子提交前拒绝");
     Ok(())
 }
 

@@ -1,8 +1,8 @@
-# 本地声纹模块（P1 被动旁路）
+# 本地声纹模块（P1 滑窗旁路与句子门禁）
 
 本模块只做本地说话人 embedding、离线评分和加密注册。它是逐句归属、防误触和多用户分流的软门禁基础，**不是身份认证，也不能保护付款、删除或不可撤销操作**。现有确认闸门、双击 Esc、暂停和用户接管逻辑不经过本模块。
 
-`enabled = true` 时，模块从 24 kHz 音频链路复制 40 ms 块到有界旁路，在自己的线程里每 `hop_ms` 对最近 `window_ms` 重新打分并记录事件。它不等待，也不把结果交回 Gate、转写、`agent.rs` 或 `executor.rs`；队列满、推理失败或注册不匹配都不会改变现有语音命令。默认 `enabled = false` 时不创建线程、不加载模型，只保留音频线程中的一个原子状态检查和未启用的旁路分支。
+`enabled = true` 时，模块从 24 kHz 音频链路复制 40 ms 块到有界旁路，在自己的后台线程里每 `hop_ms` 对最近 `window_ms` 重新打分并记录事件；这条滑窗路径不等待，也不改变命令。另有一个句子门禁：`open_mic` 的完整句子转写完成且收到 `Cut::Stands` 后，在交给 `ListenEv::Words` 前比较整句 embedding；按住说话路径在最终转写文本提交前比较完整录音。推理在有界线程任务中运行，不阻塞音频采集线程。`agent.rs` 与 `executor.rs` 不包含声纹决策。默认 `enabled = false` 时不创建线程、不加载模型，只保留音频线程中的一个原子状态检查和未启用的分支。
 
 ## 模型与运行库
 
@@ -72,7 +72,7 @@ model_manifest = "models/voiceprint.toml"
 runtime_path = "models/onnxruntime.dll"
 runtime_sha256 = "把 DLL 校验值填在这里"
 embedding_dir = "voiceprints"
-fail_policy = "allow_and_mark" # 当前旁路接受 allow_and_mark / log_only
+fail_policy = "allow_and_mark" # allow_and_mark / log_only / reject
 ```
 
 `model_path`、`model_manifest` 和 `runtime_path` 相对设置文件目录解析。`window_ms` 必须与模型清单一致，`profile` 选择要比较的加密注册。`reject_threshold` 必须低于 `threshold`：分数达到 `threshold` 为“本人”，低于 `reject_threshold` 为“他人”，两者之间为“不确定”。这些数值需要用自己的模型、麦克风和房间数据校准，不是跨模型通用常数。
@@ -105,15 +105,15 @@ fail_policy = "allow_and_mark" # 当前旁路接受 allow_and_mark / log_only
 
 ## 流式取舍与当前策略
 
-0.5–1 秒窗口意味着标签最早只能在说完约 0.5–1 秒后稳定，推理慢时还会更晚。当前旁路不等待，因此只做事后归属和校准记录；它不会让听写或其他命令晚一个窗口。若要“先判后发”，必须有限缓冲并接受额外延迟。重叠窗口不能冒充独立句子，试探性的 `Cut::Try` 也要等 `Cut::Stands` 或正确的去重后才能影响 `confirm_segments`，所以本阶段不把滑窗直接计入连续确认。
+0.5–1 秒滑窗意味着标签最早只能在说完约 0.5–1 秒后稳定；这条路径只做事后归属和校准记录，不让听写晚一个窗口。句子门禁则以完整 `Cut::Try` 音频计算 embedding，但即使推理提前开始，结果也必须等 `Cut::Stands` 与转写都完成才可能提交，因此会透明承担该句的模型延迟。重叠滑窗不能冒充独立句子，也不计入 `confirm_segments`。
 
-当前 `fail_policy` 也不改变现有安全逻辑：
+当前 `fail_policy`：
 
-- `allow_and_mark`：保持原行为；每个分数日志带有 `mark: true`。
-- `log_only`：只记录被动分数，不带标记。
-- `reject`：将来只可能在新语音命令入口拒绝继续处理；不能停止推理模型、取消已确认动作或接管 Esc、暂停和用户操作。
+- `allow_and_mark`：滑窗与整句分数都保持原行为，日志带 `mark: true`。
+- `log_only`：只记录分数，不带标记，也允许句子进入现有流程。
+- `reject`：只在 `soft_gate` 下，完整句子的判定为 `other` 时，不提交该句文字；`owner` 和 `uncertain` 仍放行。模型不可用、注册缺失或推理失败时，这条策略也拒绝新的语音句子。它不能停止推理模型、取消已经确认的动作，也不接管 Esc、暂停、用户接管或键盘输入。
 
-`reject` 和 `mode = "multi_user"` 在当前版本会明确拒绝启动声纹旁路，不会退化成看似有效但实际只记录的配置。模型加载失败、注册缺失或模型不兼容时只写一条 `state: "unavailable"` 的脱敏事件，原有功能继续运行。下一步必须先完成真人阈值校准和句子边界融合，再增加“先判后发”或拒绝路径。
+`mode = "multi_user"` 仍会明确拒绝启动。`allow_and_mark` / `log_only` 下模型加载失败、注册缺失或模型不兼容只写一条 `state: "unavailable"` 的脱敏事件，原有功能继续运行；`reject` 下则按上述失败策略拒绝新语音句子。OpenAI 持续 Live 模式不经过 `Gate`，无法覆盖其转写，因此在该模式下请求 `reject` 会在启动时明确报错；它仍可使用只记录策略。无论哪种策略，都不会改变现有确认闸门和直接输入控制。
 
 ## 风险与不能承诺的结果
 

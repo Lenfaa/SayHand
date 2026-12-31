@@ -6,6 +6,7 @@
 use super::*;
 use crate::transcriber::{self, Transcriber};
 use crate::voice::{self, Cut, Gate};
+use crate::voiceprint;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
@@ -37,12 +38,14 @@ struct Piece {
     /// The pause after it was one.
     stands: bool,
     words: Option<Result<String, String>>,
+    voice: Option<bool>,
 }
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
 /// said is written down to its end, otherwise nobody waits for the rest.
 pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
     let (done, mut written) = mpsc::unbounded_channel();
+    let (judged, mut gated) = mpsc::unbounded_channel();
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
     // what the others know about it
@@ -66,8 +69,10 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                             number += 1;
                             // after a hitch the sound of a while comes all at once
                             let ended = (now - voice::LENGTH * ago as u32).max(began);
-                            pieces.push_back(Piece { number, began, ended, stands: false, words: None });
-                            let (by, ledger, log, done) = (by.clone(), ledger.clone(), log.clone(), done.clone());
+                            let check_voice = voiceprint::live_active();
+                            let voice_sound = check_voice.then(|| sound.clone());
+                            pieces.push_back(Piece { number, began, ended, stands: false, words: None, voice: (!check_voice).then_some(true) });
+                            let (by, ledger, log, done, judged) = (by.clone(), ledger.clone(), log.clone(), done.clone(), judged.clone());
                             // one that is taken back is read to its end too, for it has to be paid
                             tokio::spawn(async move {
                                 let words = by.piece(&sound, &ledger).await;
@@ -79,6 +84,12 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                                 log.ev("written_down", e);
                                 let _ = done.send((number, words));
                             });
+                            if let Some(sound) = voice_sound {
+                                tokio::spawn(async move {
+                                    let allow = voiceprint::judge_segment(sound).await.allow;
+                                    let _ = judged.send((number, allow));
+                                });
+                            }
                         }
                         Cut::On => drop(pieces.pop_back()),
                         Cut::Stands => {
@@ -93,10 +104,18 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                     p.words = Some(words);
                 }
             }
+            Some((n, allow)) = gated.recv() => {
+                if let Some(p) = pieces.iter_mut().find(|p| p.number == n) {
+                    p.voice = Some(allow);
+                }
+            }
         }
-        while let Some(p) = pieces.pop_front_if(|p| p.stands && p.words.is_some()) {
+        while let Some(p) = pieces.pop_front_if(|p| p.stands && p.words.is_some() && p.voice.is_some()) {
             match p.words {
                 Some(Ok(text)) if text.chars().any(char::is_alphanumeric) => {
+                    if !p.voice.unwrap_or(true) {
+                        continue;
+                    }
                     (trusted, failing) = (true, false);
                     told = speaking || !pieces.is_empty();
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });

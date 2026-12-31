@@ -5,6 +5,7 @@
 use super::*;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
+use crate::voiceprint;
 use std::sync::atomic::AtomicBool;
 
 /// How the user's words get here.
@@ -315,7 +316,13 @@ impl Agent {
                 // not wanted any more, but what was left from before still is
                 None => (Err(String::new()), again),
                 Some(Err(e)) => (Err(e), again),
-                Some(Ok((_, Some(words)))) => (Ok(words), None),
+                Some(Ok((sound, Some(words)))) => {
+                    if !voiceprint::live_active() || voiceprint::judge_segment(sound).await.allow {
+                        (Ok(words), None)
+                    } else {
+                        (Err(ui::t("声纹与注册配置不匹配，语音命令未提交", "Voiceprint did not match the enrolled profile; the spoken command was not submitted").into()), None)
+                    }
+                }
                 Some(Ok((sound, None))) => {
                     let (spoken, silent) = (transcriber::speaks(&sound), audio::peak(&sound) == 0.0);
                     match again.filter(|_| !spoken).or_else(|| spoken.then(|| Arc::new(sound))) {
@@ -324,7 +331,13 @@ impl Agent {
                         None => (Err(ui::t(concat!("未检测到语音，可用 ", env!("CARGO_PKG_NAME"), " mic 检查麦克风"), concat!("Nothing heard. ", env!("CARGO_PKG_NAME"), " mic checks the microphone")).into()), None),
                         Some(sound) => match transcriber.write_down(&sound, &ledger, &log).await {
                             Ok(t) if t.is_empty() => (Err(ui::t("未识别出文字", "No words recognized").into()), None),
-                            Ok(t) => (Ok(t), None),
+                            Ok(t) => {
+                                if !voiceprint::live_active() || voiceprint::judge_segment(sound.as_ref().clone()).await.allow {
+                                    (Ok(t), None)
+                                } else {
+                                    (Err(ui::t("声纹与注册配置不匹配，语音命令未提交", "Voiceprint did not match the enrolled profile; the spoken command was not submitted").into()), None)
+                                }
+                            }
                             Err(e) => (Err(ui::t(format!("转写失败：{e}\n  录音已保留，短按 {key} 重试"), format!("Could not write it down: {e}\n  The recording is kept. Tap {key} to try again"))), Some(sound)),
                         },
                     }

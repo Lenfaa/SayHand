@@ -394,13 +394,14 @@ fn dragged_off(screen: [i32; 4], at: (i32, i32), grab: (f32, f32), w: f32, k: f3
 }
 
 /// Keep the whole strip inside the work area (x0, y0, x1, y1): the middle is clamped, for the strip grows to both sides of it.
+/// Half a pixel is kept free at every edge, for the offset is rounded to whole pixels when it is drawn.
 fn clamped_off(screen: [i32; 4], work: [i32; 4], off: (f32, f32), w: f32, h: f32, k: f32) -> (f32, f32) {
     let mid_x = screen[0] as f32 + screen[2] as f32 / 2.0 + off.0 * k;
     let top_y = screen[1] as f32 + (off.1 + TOP) * k;
     let half = w * k / 2.0;
-    let (lo_x, hi_x) = (work[0] as f32 + half, work[2] as f32 - half);
+    let (lo_x, hi_x) = (work[0] as f32 + half + 0.5, work[2] as f32 - half - 0.5);
     let x = if lo_x <= hi_x { mid_x.clamp(lo_x, hi_x) } else { (work[0] + work[2]) as f32 / 2.0 };
-    let (lo_y, hi_y) = (work[1] as f32, work[3] as f32 - h * k);
+    let (lo_y, hi_y) = (work[1] as f32 + 0.5, work[3] as f32 - h * k - 0.5);
     let y = if lo_y <= hi_y { top_y.clamp(lo_y, hi_y) } else { work[1] as f32 };
     ((x - screen[0] as f32 - screen[2] as f32 / 2.0) / k, (y - screen[1] as f32) / k - TOP)
 }
@@ -988,6 +989,8 @@ struct Stage {
     flight: Flight,
     state: State,
     screen: [i32; 4],
+    /// What the taskbar leaves free on that display: the strip is kept inside it as it grows.
+    work: [i32; 4],
     k: f32,
     pictures: Pictures,
     look: Option<Look>,
@@ -1036,13 +1039,15 @@ impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>, gate: Arc<AtomicBool>, place: Option<(f32, f32, [i32; 4])>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
         let (mut screen, mut k, mut off) = ([x0, y0, x1 - x0, y1 - y0], scaling((0, 0)), (0.0, 0.0));
+        let mut work = work_area((0, 0));
         if let Some((x, y, monitor)) = place {
             let all: Vec<[i32; 4]> = crate::displays::list().iter().map(|d| [d.x, d.y, d.x + d.w as i32, d.y + d.h as i32]).collect();
             if let Some([a, b, c, d]) = saved_on(monitor, &all) {
                 screen = [a, b, c - a, d - b];
                 let mid = ((a + c) / 2, (b + d) / 2);
                 k = scaling(mid);
-                off = clamped_off(screen, work_area(mid), (x, y), HIGH, HIGH, k);
+                work = work_area(mid);
+                off = clamped_off(screen, work, (x, y), HIGH, HIGH, k);
             }
         }
         let threshold = unsafe { (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1)) };
@@ -1058,6 +1063,7 @@ impl Stage {
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
             state,
             screen,
+            work,
             k,
             pictures: Pictures::new(k, FLYING)?,
             look: None,
@@ -1138,6 +1144,7 @@ impl Stage {
                 }
             }
             self.settle();
+            self.keep_inside(now);
             self.hover();
             self.draw();
             if quick {
@@ -1280,7 +1287,8 @@ impl Stage {
             self.move_to(screen, k);
         }
         let off = dragged_off(self.screen, at, grab, w, self.k);
-        self.off = clamped_off(self.screen, work_area(at), off, w, h, self.k);
+        self.work = work_area(at);
+        self.off = clamped_off(self.screen, self.work, off, w, h, self.k);
         self.drag = Some(Drag { start, grab });
         self.rests = false;
         self.touchable();
@@ -1328,7 +1336,22 @@ impl Stage {
             (self.pictures, self.k, self.flight.plain) = (p, k, None);
         }
         self.screen = screen;
+        self.work = work_area((screen[0] + screen[2] / 2, screen[1] + screen[3] / 2));
         (self.strip, self.look) = (None, None);
+    }
+
+    /// The strip grows to both sides of its middle: as it grows, the middle moves in so that the whole of it stays on the display.
+    fn keep_inside(&mut self, now: Instant) {
+        if self.look.is_none() || self.drag.is_some() {
+            return;
+        }
+        let (w, h) = (self.wide.at(now).max(HIGH), self.high.at(now).max(HIGH));
+        let off = clamped_off(self.screen, self.work, self.off, w, h, self.k);
+        if off != self.off {
+            self.off = off;
+            self.rests = false;
+            self.touchable();
+        }
     }
 
     /// Where the corner of the strip is on the desktop now, and how large it is in units.
@@ -2091,6 +2114,36 @@ mod tests {
         let c = clamped_off(screen, [0, 32, 100, 1080], (0.0, 0.0), 400.0, 44.0, 1.0);
         let s = shifted(screen, c, k);
         assert_eq!(s[0] as f32 + s[2] as f32 / 2.0, 50.0, "its middle is the middle of what is free");
+    }
+
+    #[test]
+    fn a_strip_that_grows_at_the_right_edge_stays_on_the_display() {
+        // screen: x0, y0, width, height; work: x0, y0, x1, y1 — as `display` and `work_area` give them
+        let (screen, work, k) = ([0, 0, 1920, 1080], [0, 32, 1920, 1080], 1.0f32);
+        // the ball dragged to the right edge: its middle is as far right as the ball allows
+        let off = clamped_off(screen, work, (5000.0, 0.0), HIGH, HIGH, k);
+        let s = shifted(screen, off, k);
+        let right = s[0] as f32 + s[2] as f32 / 2.0 + HIGH * k / 2.0;
+        assert!(right <= work[2] as f32 && right >= work[2] as f32 - 1.5, "at the edge, inside it: {right}");
+        // it grows into the strip with the stop button: the middle moves in, the whole strip stays inside
+        let l = layout(&look(Face { bar: bar("执行中", true, true), live: true, open: true, up: true, mic: true, ..Default::default() }), &Even, k);
+        assert!(l.w > HIGH && l.buttons.iter().any(|(p, _, _)| *p == Press::Stop));
+        let grown = clamped_off(screen, work, off, l.w, l.h, k);
+        let s = shifted(screen, grown, k);
+        let left = s[0] as f32 + (s[2] as f32 - l.w * k) / 2.0;
+        assert!(left >= work[0] as f32 - 0.01 && left + l.w * k <= work[2] as f32 + 0.01, "the grown strip is inside: {left} + {}", l.w);
+        assert!(grown.0 < off.0, "its middle moved in, away from the edge");
+        // the stop button is drawn and pressed at the same place, inside the work area
+        let stop = l.buttons.iter().find(|(p, _, _)| *p == Press::Stop).unwrap().1;
+        let rect = l.areas(s, k, false, true).into_iter().find(|(p, _)| *p == Press::Stop).unwrap().1;
+        let want = [(left + stop[0] * k) as i32, (s[1] as f32 + TOP * k) as i32, (left + (stop[0] + stop[2]) * k).ceil() as i32, (s[1] as f32 + (TOP + stop[3]) * k).ceil() as i32];
+        assert_eq!(rect, want);
+        assert!(rect[2] <= work[2] && rect[0] >= work[0], "the stop button can be pressed: {rect:?}");
+        // when it shrinks back to the ball it stays where its middle is, still inside
+        let back = clamped_off(screen, work, grown, HIGH, HIGH, k);
+        let s = shifted(screen, back, k);
+        let left = s[0] as f32 + (s[2] as f32 - HIGH * k) / 2.0;
+        assert!(left >= work[0] as f32 && left + HIGH * k <= work[2] as f32, "the ball is inside: {left}");
     }
 
     #[test]

@@ -353,6 +353,13 @@ pub fn display(at: (i32, i32)) -> [i32; 4] {
     [i.rcMonitor.left, i.rcMonitor.top, i.rcMonitor.right, i.rcMonitor.bottom]
 }
 
+/// The work area of the display with this point on it: what the taskbar leaves free.
+pub fn work_area(at: (i32, i32)) -> [i32; 4] {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
+    [i.rcWork.left, i.rcWork.top, i.rcWork.right, i.rcWork.bottom]
+}
+
 /// The scaling of the display with this point on it.
 pub fn scaling(at: (i32, i32)) -> f32 {
     let (mut x, mut y) = (96, 96);

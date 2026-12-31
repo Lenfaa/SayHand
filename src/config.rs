@@ -393,6 +393,8 @@ impl Budget {
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
 section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
+// Where the user has left the ball: offset in units from the middle of the upper edge, and the display (x0, y0, x1, y1). All zero: as delivered.
+section!(BallPlace { x: f64 = 0.0, y: f64 = 0.0, monitor: [i32; 4] = [0, 0, 0, 0] });
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -424,6 +426,7 @@ pub struct Config {
     pub screen: Screen,
     pub session: Session,
     pub log: Log,
+    pub ball: BallPlace,
     /// What is in the user's file and not as the program is delivered, for the log.
     #[serde(skip)]
     own: serde_json::Map<String, serde_json::Value>,
@@ -970,6 +973,11 @@ pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String>
     Ok(out)
 }
 
+/// The settings as they count for the work: where the ball stands is no business of it, and writing it down must not begin the work anew.
+pub fn for_work(own: &str) -> String {
+    without(own, "ball").unwrap_or_else(|_| own.to_string())
+}
+
 /// The settings without this section. Remarks stay: they may belong to what comes next.
 pub fn without(own: &str, section: &str) -> Result<String, String> {
     let path: Vec<&str> = section.split('.').collect();
@@ -1359,5 +1367,22 @@ mod tests {
         assert_eq!(own["provider.openai.note"], "changed");
         let own = own_lines("[service.secret_example]\nurl = \"https://secret.example\"\n[provider.custom]\nservice = \"secret_example\"\n");
         assert_eq!(serde_json::Value::from(own), serde_json::json!({"service": "changed", "provider.custom.service": "changed"}));
+    }
+
+    #[test]
+    fn the_place_of_the_ball_is_read_and_written_and_left_out_of_the_work() {
+        let c = read("").unwrap();
+        assert_eq!((c.ball.x, c.ball.y, c.ball.monitor), (0.0, 0.0, [0, 0, 0, 0]), "as delivered: the middle of the upper edge");
+        let t = "[ball]\nx = 12.5\ny = -3.25\nmonitor = [1920, 0, 4480, 1440]\n";
+        let c = read(t).unwrap();
+        assert_eq!((c.ball.x, c.ball.y, c.ball.monitor), (12.5, -3.25, [1920, 0, 4480, 1440]));
+        let own = "# mine\n[model]\nprovider = \"openai\"\n";
+        let written = with_line(own, "ball", "x", "12.50").unwrap();
+        let written = with_line(&written, "ball", "y", "-3.25").unwrap();
+        let written = with_line(&written, "ball", "monitor", "[1920, 0, 4480, 1440]").unwrap();
+        let c = read(&written).unwrap();
+        assert_eq!((c.ball.x, c.ball.y, c.ball.monitor), (12.5, -3.25, [1920, 0, 4480, 1440]));
+        assert_eq!(for_work(&written), for_work(own), "the work does not begin anew for it");
+        assert!(written.contains("# mine"), "what the user wrote stays");
     }
 }

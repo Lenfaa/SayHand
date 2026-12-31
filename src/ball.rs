@@ -5,18 +5,21 @@
 //! All sizes are in units: pixels at 100 % scaling.
 use crate::annotate::{Draw, Measure, Rgb};
 use crate::annotate_window::{D2, Dib};
-use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
+use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling, work_area};
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
 use anyhow::{Context, Result};
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -100,6 +103,8 @@ pub enum Wish {
     Mend(Trouble),
     /// This was typed.
     Line(String),
+    /// The user has dragged the ball here: offset in units from the middle of the upper edge, and the display it stands on (x0, y0, x1, y1).
+    Place { x: f32, y: f32, monitor: [i32; 4] },
 }
 
 // ---- what is shown ----
@@ -373,6 +378,44 @@ fn field((x, y): (f32, f32), (w, h): (f32, f32), row: i32, k: f32) -> [i32; 4] {
     let edge = (HIGH * k - row as f32) / 2.0;
     [x + WORDS * k, y + edge, x + (w - SIDE) * k, y + h * k - edge].map(|v| v.round() as i32)
 }
+
+// ---- where the user has dragged it ----
+
+/// The screen as the user has moved it: `off` in units from the middle of the upper edge. Everything drawn or pressed goes by this.
+fn shifted(screen: [i32; 4], off: (f32, f32), k: f32) -> [i32; 4] {
+    [screen[0] + (off.0 * k).round() as i32, screen[1] + (off.1 * k).round() as i32, screen[2], screen[3]]
+}
+
+/// The offset that keeps the grabbed point under the cursor: `grab` in units from the corner of the strip, `w` its width in units.
+fn dragged_off(screen: [i32; 4], at: (i32, i32), grab: (f32, f32), w: f32, k: f32) -> (f32, f32) {
+    let x = at.0 as f32 - grab.0 * k + w * k / 2.0 - (screen[0] as f32 + screen[2] as f32 / 2.0);
+    let y = at.1 as f32 - grab.1 * k - TOP * k - screen[1] as f32;
+    (x / k, y / k)
+}
+
+/// Keep the whole strip inside the work area (x0, y0, x1, y1): the middle is clamped, for the strip grows to both sides of it.
+fn clamped_off(screen: [i32; 4], work: [i32; 4], off: (f32, f32), w: f32, h: f32, k: f32) -> (f32, f32) {
+    let mid_x = screen[0] as f32 + screen[2] as f32 / 2.0 + off.0 * k;
+    let top_y = screen[1] as f32 + (off.1 + TOP) * k;
+    let half = w * k / 2.0;
+    let (lo_x, hi_x) = (work[0] as f32 + half, work[2] as f32 - half);
+    let x = if lo_x <= hi_x { mid_x.clamp(lo_x, hi_x) } else { (work[0] + work[2]) as f32 / 2.0 };
+    let (lo_y, hi_y) = (work[1] as f32, work[3] as f32 - h * k);
+    let y = if lo_y <= hi_y { top_y.clamp(lo_y, hi_y) } else { work[1] as f32 };
+    ((x - screen[0] as f32 - screen[2] as f32 / 2.0) / k, (y - screen[1] as f32) / k - TOP)
+}
+
+/// The display a saved place belongs to now: the one it was saved on, or the one holding its middle, or none.
+fn saved_on(monitor: [i32; 4], all: &[[i32; 4]]) -> Option<[i32; 4]> {
+    all.iter().copied().find(|d| *d == monitor).or_else(|| {
+        let mid = (monitor[0] + monitor[2] / 2, monitor[1] + monitor[3] / 2);
+        all.iter().copied().find(|[x0, y0, x1, y1]| (*x0..*x1).contains(&mid.0) && (*y0..*y1).contains(&mid.1))
+    })
+}
+
+/// The user is dragging the ball: where the press was, and the grab in units from the corner of the strip.
+#[derive(Clone, Copy)]
+struct Drag { start: (i32, i32), grab: (f32, f32) }
 
 // ---- movement ----
 
@@ -852,6 +895,8 @@ enum Cmd {
     Hide(bool),
     /// It comes from here on the desktop, so large: middle and side of its picture.
     From((f32, f32), f32),
+    /// The user drags the ball: where the press was, where the pointer is, whether it is let go.
+    Drag { start: (i32, i32), at: (i32, i32), done: bool },
     Quit,
 }
 
@@ -878,10 +923,10 @@ impl Pointer for Ball {
 
 impl Ball {
     /// `buttons`: where the hook finds out what can be pressed. `wish` hears what the user wants.
-    pub fn start(buttons: StopButton, wish: impl Fn(Wish) + Send + 'static) -> Result<Self> {
+    pub fn start(buttons: StopButton, gate: Arc<AtomicBool>, place: Option<(f32, f32, [i32; 4])>, wish: impl Fn(Wish) + Send + 'static) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
         let own = tx.clone();
-        std::thread::spawn(move || match Stage::new(buttons, own, Box::new(wish)) {
+        std::thread::spawn(move || match Stage::new(buttons, own, Box::new(wish), gate, place) {
             Ok(s) => {
                 let _ = up_tx.send(Ok(()));
                 s.serve(rx)
@@ -912,6 +957,11 @@ impl Ball {
     /// The hook has found out that the user means this.
     pub fn pressed(&self, p: Press) {
         let _ = self.0.send(Cmd::Pressed(p));
+    }
+
+    /// The hook has found out that the user is dragging the ball: where the press was, where the pointer is now, whether it is let go.
+    pub fn drag(&self, start: (i32, i32), at: (i32, i32), done: bool) {
+        let _ = self.0.send(Cmd::Drag { start, at, done });
     }
 
     /// Only while nothing goes on; it comes out whenever somebody is listened to.
@@ -971,12 +1021,31 @@ struct Stage {
     steady: bool,
     /// On its way from a window: since when, from where, how large, and what is drawn meanwhile.
     comes: Option<(Instant, (f32, f32), f32, Picture)>,
+    /// Where the user has dragged it, in units from the middle of the upper edge.
+    off: (f32, f32),
+    /// The drag going on, and the press held back for one (the ball takes clicks itself).
+    drag: Option<Drag>,
+    press: Option<(i32, i32)>,
+    /// How far the pointer must move before a press becomes a drag.
+    threshold: (i32, i32),
+    /// Shared with the mouse hook: the ball is there to be dragged.
+    gate: Arc<AtomicBool>,
 }
 
 impl Stage {
-    fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
+    fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>, gate: Arc<AtomicBool>, place: Option<(f32, f32, [i32; 4])>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
-        let k = scaling((0, 0));
+        let (mut screen, mut k, mut off) = ([x0, y0, x1 - x0, y1 - y0], scaling((0, 0)), (0.0, 0.0));
+        if let Some((x, y, monitor)) = place {
+            let all: Vec<[i32; 4]> = crate::displays::list().iter().map(|d| [d.x, d.y, d.x + d.w as i32, d.y + d.h as i32]).collect();
+            if let Some([a, b, c, d]) = saved_on(monitor, &all) {
+                screen = [a, b, c - a, d - b];
+                let mid = ((a + c) / 2, (b + d) / 2);
+                k = scaling(mid);
+                off = clamped_off(screen, work_area(mid), (x, y), HIGH, HIGH, k);
+            }
+        }
+        let threshold = unsafe { (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1)) };
         let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
@@ -988,7 +1057,7 @@ impl Stage {
             glass: Glass::new(w!("sayhand ball"))?,
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
             state,
-            screen: [x0, y0, x1 - x0, y1 - y0],
+            screen,
             k,
             pictures: Pictures::new(k, FLYING)?,
             look: None,
@@ -1012,13 +1081,18 @@ impl Stage {
             wobbled: None,
             steady: false,
             comes: None,
+            off,
+            drag: None,
+            press: None,
+            threshold,
+            gate,
         })
     }
 
     fn serve(mut self, rx: Receiver<Cmd>) {
         loop {
             let now = Instant::now();
-            let (quick, lively) = (self.hurries(now), self.moves(now));
+            let (quick, lively) = (self.hurries(now), self.moves(now) || self.drag.is_some() || self.press.is_some());
             // the last picture of a movement is drawn at once; breathing needs fewer pictures; without anything that moves it only looks now and then whether the mouse is on it
             let wait = if quick || !self.rests { Duration::ZERO } else if lively { Duration::from_millis(33) } else { self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.takes { 60 } else if self.glass.shown { 80 } else { 250 })) };
             let mut next = match rx.recv_timeout(wait) {
@@ -1039,10 +1113,28 @@ impl Stage {
             }
             if let Some((x, y, right)) = PRESSED.take() {
                 match self.buttons.at(x, y) {
-                    Some(p) => self.on(Cmd::Pressed(if right { Press::Menu } else { p })),
+                    Some(_) if right => self.on(Cmd::Pressed(Press::Menu)),
+                    // a real press on the ball may be a drag: hold it back until it moves
+                    Some(p) if self.gate.load(Ordering::Relaxed) && p != Press::Field => self.press = Some((x, y)),
+                    Some(p) => self.on(Cmd::Pressed(p)),
                     // only its shadow is there
                     None if !right => self.stop_typing(),
                     None => {}
+                }
+            }
+            if let Some(start) = self.press {
+                let mut p = POINT::default();
+                let at = if unsafe { GetCursorPos(&mut p) }.is_ok() { (p.x, p.y) } else { start };
+                let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+                let far = (at.0 - start.0).abs() >= self.threshold.0 || (at.1 - start.1).abs() >= self.threshold.1;
+                if self.drag.is_some_and(|d| d.start == start) || far {
+                    self.press = None;
+                    self.drag_to(start, at, !down);
+                } else if !down {
+                    self.press = None;
+                    if let Some(p) = self.buttons.at(start.0, start.1) {
+                        self.on(Cmd::Pressed(p));
+                    }
                 }
             }
             self.settle();
@@ -1073,6 +1165,8 @@ impl Stage {
     fn on(&mut self, c: Cmd) {
         let now = Instant::now();
         match c {
+            Cmd::Pressed(_) if self.drag.is_some() => {}
+            Cmd::Drag { start, at, done } => self.drag_to(start, at, done),
             Cmd::At(x, y) => self.flight.go(x, y, self.home(now)),
             Cmd::Press => (self.flight.busy, self.flight.tapped) = (now, Some(now)),
             Cmd::Stay => {
@@ -1168,6 +1262,35 @@ impl Stage {
         }
     }
 
+    /// The user drags the ball: keep the grab under the cursor, onto the display the pointer is on, inside its work area.
+    fn drag_to(&mut self, start: (i32, i32), at: (i32, i32), done: bool) {
+        if self.look.is_none() || self.comes.is_some() || self.state.typing.is_some() {
+            self.drag = None;
+            return;
+        }
+        let now = Instant::now();
+        let (corner, (w, h)) = self.place(now);
+        let grab = match self.drag {
+            Some(d) if d.start == start => d.grab,
+            _ => ((start.0 as f32 - corner.0) / self.k, (start.1 as f32 - corner.1) / self.k),
+        };
+        let [a, b, c, d] = display(at);
+        let (screen, k) = ([a, b, c - a, d - b], scaling(at));
+        if screen != self.screen || k != self.k {
+            self.move_to(screen, k);
+        }
+        let off = dragged_off(self.screen, at, grab, w, self.k);
+        self.off = clamped_off(self.screen, work_area(at), off, w, h, self.k);
+        self.drag = Some(Drag { start, grab });
+        self.rests = false;
+        self.touchable();
+        if done {
+            self.drag = None;
+            let [x, y, sw, sh] = self.screen;
+            (self.wish)(Wish::Place { x: self.off.0, y: self.off.1, monitor: [x, y, x + sw, y + sh] });
+        }
+    }
+
     fn type_now(&mut self) {
         if self.state.typing.is_some() || self.state.engine != Engine::On {
             return;
@@ -1176,7 +1299,8 @@ impl Stage {
         let hint = if self.state.face.live && self.state.face.mic { t("说话或输入", "Talk or type") } else { t("输入", "Type") };
         let (k, wide) = (self.k, self.screen[2] as f32 / self.k - 24.0);
         let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
-        let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        let s = shifted(self.screen, self.off, k);
+        let at = (s[0] + s[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, s[1] + ((TOP + 12.0) * k) as i32);
         let said = move |s| {
             let _ = own.send(match s {
                 Said::Room(r) => Cmd::Room(r),
@@ -1210,7 +1334,8 @@ impl Stage {
     /// Where the corner of the strip is on the desktop now, and how large it is in units.
     fn place(&self, now: Instant) -> ((f32, f32), (f32, f32)) {
         let (w, h) = (self.wide.at(now).max(HIGH), self.high.at(now).max(HIGH));
-        ((self.screen[0] as f32 + (self.screen[2] as f32 - w * self.k) / 2.0, self.screen[1] as f32 + self.top.at(now) * self.k), (w, h))
+        let s = shifted(self.screen, self.off, self.k);
+        ((s[0] as f32 + (s[2] as f32 - w * self.k) / 2.0, s[1] as f32 + self.top.at(now) * self.k), (w, h))
     }
 
     /// How much the strip is squeezed from above and below, and from the sides.
@@ -1225,7 +1350,7 @@ impl Stage {
     fn hover(&mut self) {
         let may = self.look.is_some() && self.comes.is_none() && (self.state.typing.is_some() || self.state.idle());
         let mut p = POINT::default();
-        let over = may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
+        let over = may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(shifted(self.screen, self.off, self.k), self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
         if over != std::mem::replace(&mut self.over, over) {
             self.cross.go(if over { 1.0 } else { 0.0 }, Instant::now());
             self.rests = false;
@@ -1236,14 +1361,15 @@ impl Stage {
     /// Tell the hook where the buttons are.
     fn touchable(&self) {
         let Some(look) = &self.look else { return self.buttons.set_all(vec![]) };
-        self.buttons.set_all(self.layout.areas(self.screen, self.k, look.typing.is_some(), self.over));
+        self.buttons.set_all(self.layout.areas(shifted(self.screen, self.off, self.k), self.k, look.typing.is_some(), self.over));
     }
 
     /// Where the tip of the pointer is while it is in the ball.
     fn home(&self, now: Instant) -> (f32, f32) {
         let k = self.k;
-        let x = self.screen[0] as f32 + (self.screen[2] as f32 - self.wide.at(now) * k) / 2.0;
-        let y = self.screen[1] as f32 + self.top.at(now).max(-HIGH) * k;
+        let s = shifted(self.screen, self.off, k);
+        let x = s[0] as f32 + (s[2] as f32 - self.wide.at(now) * k) / 2.0;
+        let y = s[1] as f32 + self.top.at(now).max(-HIGH) * k;
         (x + (LEFT + TIP * FRAME) * k, y + ((HIGH / 2.0 - MID * FRAME) + TIP * FRAME) * k)
     }
 
@@ -1252,6 +1378,7 @@ impl Stage {
         let now = Instant::now();
         // it is not in two places
         let Some(look) = self.state.look(now).filter(|_| self.comes.is_none()) else {
+            self.gate.store(false, Ordering::Relaxed);
             if self.look.take().is_some() {
                 self.stop_typing();
                 self.glass.hide();
@@ -1265,6 +1392,7 @@ impl Stage {
         // the hook finds out what is pressed, but it is only there while the work is; and while the user types it leaves the strip alone, so
         // what is pressed beside the text would go through to the window behind
         self.glass.take_clicks(self.state.engine != Engine::On || look.typing.is_some());
+        self.gate.store(self.state.engine == Engine::On && look.typing.is_none(), Ordering::Relaxed);
         if self.look.as_ref() == Some(&look) {
             return;
         }
@@ -1338,7 +1466,8 @@ impl Stage {
         let Some((since, from, side, p)) = &self.comes else { return false };
         let k = self.k;
         let t = now.saturating_duration_since(*since).as_secs_f32() / ARRIVES;
-        let to = (self.screen[0] as f32 + self.screen[2] as f32 / 2.0 + (LEFT + MID * FRAME - HIGH / 2.0) * k, self.screen[1] as f32 + (TOP + HIGH / 2.0) * k);
+        let s = shifted(self.screen, self.off, k);
+        let to = (s[0] as f32 + s[2] as f32 / 2.0 + (LEFT + MID * FRAME - HIGH / 2.0) * k, s[1] as f32 + (TOP + HIGH / 2.0) * k);
         if t >= 1.0 {
             self.comes = None;
             // right where it has come to
@@ -1362,12 +1491,13 @@ impl Stage {
     fn picture(&mut self, look: &Look, now: Instant) -> (Picture, (i32, i32)) {
         let k = self.k;
         let ((left, _), (w, h)) = self.place(now);
+        let s = shifted(self.screen, self.off, k);
         let top = self.top.at(now);
         let (white, grey, ink) = (self.white.at(now).clamp(0.0, 1.0), self.grey.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
         // the window is a little larger than the strip, for the shadow; its corner is on a whole pixel
-        let corner = ((left - SHADOW * k).floor(), self.screen[1] as f32 + ((top - TOP) * k).floor());
+        let corner = ((left - SHADOW * k).floor(), s[1] as f32 + ((top - TOP) * k).floor());
         let size = (((w + 2.0 * SHADOW) * k).ceil() as usize + 1, ((h + TOP + SHADOW) * k).ceil() as usize + 1);
-        let (x, y) = (left - corner.0, self.screen[1] as f32 + top * k - corner.1);
+        let (x, y) = (left - corner.0, s[1] as f32 + top * k - corner.1);
         let key = [size.0 as f32, size.1 as f32, x, y, w * k, white];
         let (flat, thin) = self.wobble(now);
         if self.strip.as_ref().is_none_or(|s| s.0 != key || self.high.moves(now) || self.wobbled.is_some()) {
@@ -1662,7 +1792,7 @@ mod tests {
                 ("paused with a key", Face::default()),
             ];
             for k in [1.0f32, 1.5, 2.0] {
-                let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {})).unwrap();
+                let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {}), Arc::new(AtomicBool::new(false)), None).unwrap();
                 s.move_to([0, 0, (460.0 * k) as i32, (110.0 * k) as i32], k);
                 let (cw, ch) = ((460.0 * k) as u32, (110.0 * k) as u32);
                 let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 7));
@@ -1739,7 +1869,7 @@ mod tests {
         }
         assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
         let (tx, rx) = channel();
-        let ball = Ball::start(StopButton::default(), move |w| drop(tx.send(w))).unwrap();
+        let ball = Ball::start(StopButton::default(), Arc::new(AtomicBool::new(false)), None, move |w| drop(tx.send(w))).unwrap();
         ball.engine(Engine::Starting);
         ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
         let until = |f: &dyn Fn() -> Option<HWND>| {
@@ -1812,7 +1942,7 @@ mod tests {
         }
         assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
         let ((tx, rx), buttons) = (channel(), StopButton::default());
-        let ball = Ball::start(buttons.clone(), move |w| drop(tx.send(w))).unwrap();
+        let ball = Ball::start(buttons.clone(), Arc::new(AtomicBool::new(false)), None, move |w| drop(tx.send(w))).unwrap();
         ball.engine(Engine::Starting);
         ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
         let wait = || std::thread::sleep(Duration::from_millis(1200));
@@ -1918,5 +2048,70 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn the_grab_stays_under_the_cursor() {
+        let screen = [0, 0, 1920, 1080];
+        for k in [1.0f32, 1.25, 1.5, 2.0] {
+            let (w, grab) = (250.0, (37.0, 11.0));
+            let at = (700, 300);
+            let off = dragged_off(screen, at, grab, w, k);
+            let s = shifted(screen, off, k);
+            let corner = (s[0] as f32 + (s[2] as f32 - w * k) / 2.0, s[1] as f32 + TOP * k);
+            assert!((corner.0 + grab.0 * k - at.0 as f32).abs() <= k / 2.0 + 0.01);
+            assert!((corner.1 + grab.1 * k - at.1 as f32).abs() <= k / 2.0 + 0.01);
+        }
+        // crossing to a display with another scaling: the same point of the strip stays under the cursor
+        let (grab, at) = ((37.0, 11.0), (2500, 400));
+        let off1 = dragged_off([0, 0, 1920, 1080], at, grab, 250.0, 1.0);
+        let off2 = dragged_off([1920, 0, 2560, 1440], at, grab, 250.0, 1.5);
+        let c1 = shifted([0, 0, 1920, 1080], off1, 1.0);
+        let c2 = shifted([1920, 0, 2560, 1440], off2, 1.5);
+        let p1 = (c1[0] as f32 + (1920.0 - 250.0) / 2.0 + grab.0, c1[1] as f32 + TOP + grab.1);
+        let p2 = (c2[0] as f32 + (2560.0 - 250.0 * 1.5) / 2.0 + grab.0 * 1.5, c2[1] as f32 + TOP * 1.5 + grab.1 * 1.5);
+        assert!((p1.0 - at.0 as f32).abs() < 1.0 && (p1.1 - at.1 as f32).abs() < 1.0);
+        assert!((p2.0 - at.0 as f32).abs() < 1.0 && (p2.1 - at.1 as f32).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_strip_stays_inside_the_work_area() {
+        let screen = [0, 0, 1920, 1080];
+        let work = [0, 32, 1920, 1080]; // taskbar at the top
+        let (w, h, k) = (250.0, 44.0, 1.0);
+        for off in [(-5000.0, -5000.0), (5000.0, 5000.0), (0.0, -40.0)] {
+            let c = clamped_off(screen, work, off, w, h, k);
+            let s = shifted(screen, c, k);
+            let left = s[0] as f32 + (s[2] as f32 - w * k) / 2.0;
+            let top = s[1] as f32 + TOP * k;
+            assert!(left >= work[0] as f32 - 0.01 && left + w * k <= work[2] as f32 + 0.01, "{off:?} -> {c:?}");
+            assert!(top >= work[1] as f32 - 0.01 && top + h * k <= work[3] as f32 + 0.01, "{off:?} -> {c:?}");
+        }
+        // a strip wider than the work area: its middle stays inside
+        let c = clamped_off(screen, [0, 32, 100, 1080], (0.0, 0.0), 400.0, 44.0, 1.0);
+        let s = shifted(screen, c, k);
+        assert_eq!(s[0] as f32 + s[2] as f32 / 2.0, 50.0, "its middle is the middle of what is free");
+    }
+
+    #[test]
+    fn a_saved_place_comes_back_where_it_was() {
+        let all = [[0, 0, 1920, 1080], [1920, 0, 4480, 1440]];
+        assert_eq!(saved_on([1920, 0, 4480, 1440], &all), Some([1920, 0, 4480, 1440]));
+        assert_eq!(saved_on([5000, 0, 7000, 1000], &all), None, "a display that is gone");
+        assert_eq!(saved_on([1900, 100, 2100, 300], &all), Some([1920, 0, 4480, 1440]), "its middle is still on one");
+        // save -> restore: the corner comes back within half a pixel of the scaling
+        for k in [1.0f32, 1.25, 1.5] {
+            let screen = [0, 0, 1920, 1080];
+            let off = (123.456, -7.89);
+            let s = shifted(screen, off, k);
+            let back = ((s[0] - screen[0]) as f32 / k, (s[1] - screen[1]) as f32 / k);
+            let s2 = shifted(screen, back, k);
+            assert!((s2[0] - s[0]).abs() <= 1 && (s2[1] - s[1]).abs() <= 1);
+            let saved = format!("{:.2},{:.2}", off.0, off.1);
+            let mut it = saved.split(',').map(|v| v.parse::<f32>().unwrap());
+            let (x, y) = (it.next().unwrap(), it.next().unwrap());
+            let s3 = shifted(screen, (x, y), k);
+            assert!((s3[0] - s[0]).abs() as f32 <= k / 2.0 + 0.01 && (s3[1] - s[1]).abs() as f32 <= k / 2.0 + 0.01);
+        }
     }
 }

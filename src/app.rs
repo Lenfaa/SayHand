@@ -4,11 +4,11 @@
 use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
 use crate::ball::{Ball, Engine, Wish};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
 use crate::overlay::{Press, StopButton};
-use crate::prompts::{Home, read_text};
+use crate::prompts::{Home, read_text, write_text};
 use crate::trouble::{Cure, Trouble};
 use crate::ui::{Face, Front, t};
 use crate::{Args, settings_window, tray, ui};
@@ -75,6 +75,8 @@ pub struct App {
     pub ball: Ball,
     /// Shared by the ball, which knows where its buttons are, and the mouse hook.
     pub buttons: StopButton,
+    /// Shared by the ball and the mouse hook: the ball is there to be dragged.
+    pub drag_gate: Arc<AtomicBool>,
     folder: std::path::PathBuf,
     orders: UnboundedSender<Order>,
     /// Into the work, while there is one.
@@ -267,6 +269,7 @@ impl App {
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
             Wish::Line(l) => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Place { x, y, monitor } => self.save_place(x, y, monitor),
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -277,6 +280,16 @@ impl App {
             Wish::Press(Press::Hide) => self.dismiss(),
             Wish::Press(_) => {}
         }
+    }
+
+    /// Where the user has left the ball, for the next start. The work does not begin anew for it.
+    fn save_place(&self, x: f32, y: f32, monitor: [i32; 4]) {
+        let file = self.accounts().0.settings();
+        let Ok(own) = read_text(&file) else { return };
+        let Ok(t) = config::with_line(&own, "ball", "x", &format!("{x:.2}")) else { return };
+        let Ok(t) = config::with_line(&t, "ball", "y", &format!("{y:.2}")) else { return };
+        let Ok(t) = config::with_line(&t, "ball", "monitor", &format!("[{}, {}, {}, {}]", monitor[0], monitor[1], monitor[2], monitor[3])) else { return };
+        let _ = write_text(&file, &t);
     }
 }
 
@@ -300,7 +313,7 @@ enum End {
 async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
     let made = || -> Result<_> {
         let home = Home(app.folder.clone());
-        *app.read.lock().unwrap() = read_text(&home.settings())?;
+        *app.read.lock().unwrap() = config::for_work(&read_text(&home.settings())?);
         let mut cfg = Config::load(&home.settings(), None, None)?.beside(&home.0);
         accounts::fit(&mut cfg);
         ui::speak(cfg.lang());
@@ -360,6 +373,7 @@ async fn reread(app: Arc<App>) {
         tick.tick().await;
         // whoever writes it may have it to themselves for a moment
         let Ok(now) = read_text(&file) else { continue };
+        let now = config::for_work(&now);
         if rewritten(&mut app.read.lock().unwrap(), &mut last, now) {
             app.changed(false);
         }
@@ -432,10 +446,19 @@ pub fn start(guide: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
-    let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
+    let gate = Arc::new(AtomicBool::new(false));
+    let place = read_text(&home.settings()).ok().and_then(|t| {
+        let b = toml::from_str::<toml::Table>(&t).ok()?.get("ball")?.clone();
+        let x = b.get("x")?.as_float()? as f32;
+        let y = b.get("y")?.as_float()? as f32;
+        let m: Vec<i32> = b.get("monitor")?.as_array()?.iter().filter_map(|v| v.as_integer().map(|i| i as i32)).collect();
+        Some((x, y, <[i32; 4]>::try_from(m).ok()?))
+    });
+    let ball = Ball::start(buttons.clone(), gate.clone(), place, move |w| drop(wishes.send(Order::Wish(w))))?;
     let app = Arc::new(App {
         ball,
         buttons,
+        drag_gate: gate,
         folder: home.0,
         orders,
         work: Mutex::default(),
@@ -451,7 +474,7 @@ pub fn start(guide: bool) -> Result<()> {
     });
     app.accounts().apply_proxy();
     app.speak();
-    *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
+    *app.read.lock().unwrap() = config::for_work(&read_text(&app.accounts().0.settings()).unwrap_or_default());
     runtime.spawn(reread(app.clone()));
     let ears = Arc::downgrade(&app);
     ui::set_front(move |f| {
@@ -518,5 +541,16 @@ mod tests {
         let (mut known, mut last) = ("a".to_string(), String::new());
         let mut see = |now: &str| rewritten(&mut known, &mut last, now.into());
         assert_eq!(["a", "a", "ab", "abc", "abc", "abc", "a", "a"].map(&mut see), [false, false, false, false, true, false, false, true]);
+    }
+
+    #[test]
+    fn writing_the_place_of_the_ball_does_not_begin_the_work_anew() {
+        let own = "[model]\nprovider = \"openai\"\n";
+        let (mut known, mut last) = (config::for_work(own), String::new());
+        let written = config::with_line(own, "ball", "x", "1.00").unwrap();
+        let mut see = |now: &str| rewritten(&mut known, &mut last, config::for_work(now));
+        assert!(!see(&written) && !see(&written), "our own writing is no change of the user's");
+        let changed = config::with_line(&written, "model", "provider", "\"deepseek\"").unwrap();
+        assert!(!see(&changed) && see(&changed), "but what the user changes counts, once they are done with it");
     }
 }

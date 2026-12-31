@@ -575,6 +575,13 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     if sim.is_none() {
         let (gtx, app) = (tx.clone(), face.clone());
         let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
+        let core = match &face {
+            Some(a) => {
+                let a = a.clone();
+                core.dragging_with(a.drag_gate.clone(), input_hook::drag_threshold(), Arc::new(move |s, at, done| a.ball.drag(s, at, done)))
+            }
+            None => core,
+        };
         _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
             Some(a) => a.guard(g),
             None => drop(gtx.send(Ev::Guard(g))),

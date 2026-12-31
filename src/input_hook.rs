@@ -8,7 +8,7 @@ use crate::overlay::{Press, StopButton};
 use anyhow::{Result, anyhow};
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -95,11 +95,21 @@ pub struct Core {
     hidden: u8,
     /// This press is on a menu that belongs to what the user types for us.
     on_our_menu: bool,
+    /// A left press on the ball that may become a drag, and the drag going on.
+    held_ball: Option<HeldBall>,
+    dragging: Option<HeldBall>,
+    drag_gate: Option<Arc<AtomicBool>>,
+    drag_sink: Option<Arc<dyn Fn((i32, i32), (i32, i32), bool) + Send + Sync>>,
+    threshold: (i32, i32),
 }
+
+/// A press held back: where it was, and what it meant if it never moves far enough.
+#[derive(Clone)]
+struct HeldBall { start: (i32, i32), ev: GuardEv }
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false }
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false, held_ball: None, dragging: None, drag_gate: None, drag_sink: None, threshold: (4, 4) }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -109,6 +119,14 @@ impl Core {
             Some(Hold::Key(k)) => Self { talk: Some(k), chord: None, ..self },
             None => Self { talk: None, chord: None, ..self },
         }
+    }
+
+    /// The ball may be dragged while `gate` says so; `sink` hears (press, pointer now, let go). `threshold`: how far it must move first.
+    pub fn dragging_with(mut self, gate: Arc<AtomicBool>, threshold: (i32, i32), sink: Arc<dyn Fn((i32, i32), (i32, i32), bool) + Send + Sync>) -> Self {
+        self.drag_gate = Some(gate);
+        self.threshold = (threshold.0.max(1), threshold.1.max(1));
+        self.drag_sink = Some(sink);
+        self
     }
 
     /// Where the right Alt is AltGr, Windows says before it that the left Ctrl went down or up as well. Without its Alt that must not be seen.
@@ -234,6 +252,15 @@ impl Core {
         }
         match m {
             Mouse::Move(dx, dy) => {
+                if let Some(h) = self.dragging.clone() {
+                    if let Some(s) = &self.drag_sink { s(h.start, at, false); }
+                } else if let Some(h) = &self.held_ball {
+                    let (dx, dy) = (at.0 - h.start.0, at.1 - h.start.1);
+                    if dx.abs() >= self.threshold.0 || dy.abs() >= self.threshold.1 {
+                        self.dragging = self.held_ball.take();
+                        if let (Some(h), Some(s)) = (&self.dragging, &self.drag_sink) { s(h.start, at, false); }
+                    }
+                }
                 let v = self.lease.on_move((dx, dy), now);
                 // while the pointer is on loan it is not where the user's mouse is
                 if !v.hide {
@@ -242,6 +269,18 @@ impl Core {
                 (None, v)
             }
             Mouse::Button(b, false) => {
+                if b == 0 {
+                    if let Some(h) = self.dragging.take() {
+                        if let Some(s) = &self.drag_sink { s(h.start, at, true); }
+                        self.hidden &= !1;
+                        return (None, Verdict { hide: true, warp: None });
+                    }
+                    if let Some(h) = self.held_ball.take() {
+                        // it never moved far enough: the click it meant
+                        self.hidden &= !1;
+                        return (Some(h.ev), Verdict { hide: true, warp: None });
+                    }
+                }
                 let hide = self.hidden & (1 << b) != 0;
                 self.hidden &= !(1 << b);
                 if !hide {
@@ -269,6 +308,13 @@ impl Core {
                         Press::No => GuardEv::Refuse,
                         p => GuardEv::Front(p),
                     };
+                    // a real left press on the ball may be a drag: hold the click back until it moves
+                    if b == 0 && self.lease.home().is_none() && self.drag_sink.is_some()
+                        && self.drag_gate.as_ref().is_some_and(|g| g.load(Ordering::Relaxed))
+                    {
+                        self.held_ball = Some(HeldBall { start: at, ev });
+                        return (None, Verdict { hide: true, warp: None });
+                    }
                     return (Some(ev), Verdict { hide: true, warp: None });
                 }
                 if b == 0 && self.lease.home().is_none()
@@ -289,6 +335,11 @@ impl Core {
             }
         }
     }
+}
+
+/// How far the pointer must move before a press on the ball becomes a drag, as Windows says.
+pub fn drag_threshold() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1)) }
 }
 
 fn held() -> u8 {
@@ -737,5 +788,54 @@ mod tests {
             c.key(k, true, true, t);
         }
         assert_eq!(c.key(vk("enter").unwrap(), true, true, t), (None, false), "the model cannot confirm for the user");
+    }
+
+    #[test]
+    fn a_press_on_the_ball_is_a_drag_only_when_it_moves() {
+        use std::sync::Mutex;
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Ball, [100, 12, 144, 56])]);
+        let gate = Arc::new(AtomicBool::new(true));
+        let seen: Arc<Mutex<Vec<((i32, i32), (i32, i32), bool)>>> = Arc::default();
+        let sink = { let seen = seen.clone(); Arc::new(move |s, a, d| seen.lock().unwrap().push((s, a, d))) };
+        let mut c = with(Watch::default(), stop.clone());
+        c.c = c.c.dragging_with(gate.clone(), (4, 4), sink);
+        let t = Instant::now();
+        let hidden = || Verdict { hide: true, warp: None };
+        // a click that never moves: the press it meant, on release
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (110, 30), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (110, 30), false, t), (Some(GuardEv::Front(Press::Ball)), hidden()));
+        assert!(seen.lock().unwrap().is_empty());
+        // far enough: only dragging, and no press on release
+        c.c.mouse(Mouse::Button(0, true), (110, 30), false, t);
+        assert_eq!(c.c.mouse(Mouse::Move(5, 0), (115, 30), false, t), (None, Verdict::default()));
+        assert_eq!(seen.lock().unwrap().last(), Some(&((110, 30), (115, 30), false)));
+        c.c.mouse(Mouse::Move(50, 20), (165, 50), false, t);
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (165, 50), false, t), (None, hidden()));
+        assert_eq!(seen.lock().unwrap().last(), Some(&((110, 30), (165, 50), true)));
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        // out and back to where it began: still no press
+        c.c.mouse(Mouse::Button(0, true), (110, 30), false, t);
+        c.c.mouse(Mouse::Move(30, 0), (140, 30), false, t);
+        c.c.mouse(Mouse::Move(-30, 0), (110, 30), false, t);
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (110, 30), false, t), (None, hidden()));
+        assert_eq!(seen.lock().unwrap().last().unwrap().2, true);
+        // injected input never drags
+        let before = seen.lock().unwrap().len();
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (110, 30), true, t), (None, Verdict::default()));
+        c.c.mouse(Mouse::Button(0, false), (110, 30), true, t);
+        assert_eq!(seen.lock().unwrap().len(), before);
+        // the gate closed: the press counts at once
+        gate.store(false, Ordering::Relaxed);
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (110, 30), false, t), (Some(GuardEv::Front(Press::Ball)), hidden()));
+        c.c.mouse(Mouse::Button(0, false), (110, 30), false, t);
+        // the right button is the menu, never a drag
+        gate.store(true, Ordering::Relaxed);
+        assert_eq!(c.c.mouse(Mouse::Button(1, true), (110, 30), false, t), (Some(GuardEv::Front(Press::Menu)), hidden()));
+        c.c.mouse(Mouse::Button(1, false), (110, 30), false, t);
+        // while the user types the strip belongs to the box
+        stop.set_all(vec![(Press::Field, [100, 12, 300, 56])]);
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (110, 30), false, t), (None, Verdict::default()));
+        c.c.mouse(Mouse::Button(0, false), (110, 30), false, t);
     }
 }

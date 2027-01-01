@@ -5,6 +5,7 @@ use crate::input::{InputSink, Button};
 use crate::config::{Mouse, Speed, Way};
 use crate::frame::{Drift, Frame, FrameStore, Over, Recolored, Rect, Settle};
 use crate::annotate::Watch;
+use crate::ease::curve;
 use crate::keys::{Combo, ENTER, TAB, modifier};
 use crate::pointer_lease::{Lease, Point};
 use crate::overlay::{Tip, way_in};
@@ -386,27 +387,21 @@ impl From<&Mouse> for Paces {
     }
 }
 
-/// Points of a slightly curved path with a smooth start and stop.
+/// Points of a straight path: off quickly, and slower and slower towards its end.
 pub fn path(from: (i32, i32), to: (i32, i32), pace: Way) -> (Vec<(i32, i32)>, Duration) {
-    let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
-    let dist = dx.hypot(dy);
+    let (dx, dy) = ((to.0 - from.0) as f32, (to.1 - from.1) as f32);
+    let dist = dx.hypot(dy) as f64;
     let [base, per_1000px, max] = pace;
     if dist < 1.0 {
         return (vec![], Duration::ZERO);
     }
     let ms = (base + per_1000px * dist / 1000.0).min(max);
     let n = (ms / 7.0).ceil().max(2.0) as usize;
-    let bend = (dist * 0.06).min(28.0) * if (from.0 ^ to.1) & 1 == 0 { 1.0 } else { -1.0 };
-    let pts = (1..=n)
-        .map(|i| {
-            let t = i as f64 / n as f64;
-            let s = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
-            let off = bend * (std::f64::consts::PI * s).sin();
-            let (x, y) = (from.0 as f64 + dx * s - dy / dist * off, from.1 as f64 + dy * s + dx / dist * off);
-            if i == n { to } else { (x.round() as i32, y.round() as i32) }
-        })
-        .collect();
-    (pts, Duration::from_secs_f64(ms / 1000.0))
+    let at = |i: usize| {
+        let s = curve([0.36, 0.0, 0.16, 1.0], i as f32 / n as f32);
+        (from.0 + (dx * s).round() as i32, from.1 + (dy * s).round() as i32)
+    };
+    ((1..=n).map(|i| if i == n { to } else { at(i) }).collect(), Duration::from_secs_f64(ms / 1000.0))
 }
 
 /// Enter alone or with something else, which sends a text or takes it as it is.

@@ -17,6 +17,12 @@ pub trait Pointer: Send + Sync {
     fn at(&self, x: i32, y: i32);
     /// Show that something is being clicked here.
     fn press(&self);
+    /// It flies there and is the ball that writes a text from then on, which is drawn elsewhere.
+    fn lend(&self, _: i32, _: i32) {}
+    /// It is a pointer again, from here on.
+    fn back(&self, x: i32, y: i32) {
+        self.at(x, y);
+    }
     /// A task is going on: it stays where it is, also when there is nothing to do for a while.
     fn stay(&self) {}
     /// Nothing to do any more: it goes.
@@ -129,8 +135,10 @@ const AT_WORK: Duration = Duration::from_millis(400);
 #[derive(Default)]
 struct Place {
     at: Option<(i32, i32)>,
-    /// It is seen here instead, beside words that are being written. Nothing is ever pressed there.
+    /// It is seen here instead, at words that are being written or were. Nothing is ever pressed there.
     beside: Option<(i32, i32)>,
+    /// It writes.
+    lent: bool,
     /// When it last did something.
     used: Option<Instant>,
     since: Option<Instant>,
@@ -163,22 +171,39 @@ impl Tip {
         {
             let mut n = self.now.lock().unwrap();
             let now = Some(Instant::now());
-            (n.at, n.beside, n.used, n.since) = (Some((x, y)), None, now, now);
+            (n.at, n.beside, n.lent, n.used, n.since) = (Some((x, y)), None, false, now, now);
         }
         self.pointer.at(x, y);
     }
 
-    /// Go along with words that are being written, unless there is something to do with it: that always comes first.
-    pub fn beside(&self, x: i32, y: i32) -> bool {
+    /// Go and write, unless there is something else to do with it: that always comes first.
+    pub fn lend(&self, (x, y): (i32, i32)) -> bool {
         {
             let mut n = self.now.lock().unwrap();
             if n.used.is_some_and(|t| t.elapsed() < AT_WORK) {
                 return false;
             }
-            (n.beside, n.since) = (Some((x, y)), Some(Instant::now()));
+            (n.beside, n.lent, n.since) = (Some((x, y)), true, Some(Instant::now()));
         }
-        self.pointer.at(x, y);
+        self.pointer.lend(x, y);
         true
+    }
+
+    /// It has written so far. False: it had to go, and the rest is written without it.
+    pub fn along(&self, at: (i32, i32)) -> bool {
+        let mut n = self.now.lock().unwrap();
+        if n.lent {
+            (n.beside, n.since) = (Some(at), Some(Instant::now()));
+        }
+        n.lent
+    }
+
+    /// Nothing more to write.
+    pub fn back(&self, (x, y): (i32, i32)) {
+        if self.along((x, y)) {
+            self.now.lock().unwrap().lent = false;
+            self.pointer.back(x, y);
+        }
     }
 
     pub fn press(&self) {

@@ -134,6 +134,10 @@ impl Measure for SimPainter {
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         self.d2.text(text, font, max_w)
     }
+
+    fn letters(&self, text: &str, font: f32, max_w: f32) -> std::rc::Rc<[(usize, f32)]> {
+        self.d2.letters(text, font, max_w)
+    }
 }
 
 impl Painter for SimPainter {
@@ -371,8 +375,8 @@ mod tests {
         put("c", Shape::Circle([648.0, 456.0, 716.0, 488.0]), "", Look::named("red", "auto", "auto"));
         let red = |p: [u8; 3]| p[2] > 200 && p[0] < 120 && p[1] < 120;
         let count = |f: &Frame, r: [usize; 4], ok: &dyn Fn([u8; 3]) -> bool| (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| (x, y))).filter(|&(x, y)| ok(px(f, x, y))).count();
-        // the last stroke, and then the watcher has to pass it on
-        std::thread::sleep(ink.watch.seen().settled_at.unwrap() - Instant::now() + Duration::from_millis(150));
+        // the last stroke, the ball that has written goes, and then the watcher has to pass it on
+        std::thread::sleep(ink.watch.seen().settled_at.unwrap() - Instant::now() + Duration::from_millis(480));
         let seen = wait_for(&store, "a red plate and a red circle", |f| count(f, [1200, 640, 1240, 660], &red) > 300 && count(f, [600, 430, 760, 510], &red) > 200);
         let a = ink.watch.seen().marks[0].area.map(|v| v as usize);
         assert!(count(&seen, [a[0], a[1], a[2], a[3]], &|p| p.iter().all(|&c| c > 230)) > 100, "the letters can be read");

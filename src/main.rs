@@ -22,6 +22,7 @@ mod console_input;
 mod conversation;
 mod crops;
 mod displays;
+mod ease;
 mod executor;
 mod fast;
 mod frame;

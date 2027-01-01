@@ -140,7 +140,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 - `fast_ms` (`[55, 75, 140]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
 - `in_a_row_ms` (`[40, 60, 110]`): the same, from the second step of an answer on.
 - `slow_ms` (`[380, 800, 1300]`): the same with `slow`.
-- `size` (16): size of the pointer, 12 to 64.
+- `size` (18): height of the pointer in pixels at 100% display scaling, 12 to 64.
 - `rest_s` (0.5): the pointer stays where it is during a task. It returns to the ball this many seconds after the task ends, 0 to 3600.
 - `still_ms` (50): the user's mouse has to be still for so long before it is borrowed.
 - `patience_ms` (2000): give up on a click if the mouse is not free for so long.

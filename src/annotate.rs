@@ -1,9 +1,11 @@
 //! Marks on the screen: circles, boxes, arrows, lines and texts, drawn the way a person draws them, stroke by stroke and
 //! letter by letter, corrected in place, carried around and wiped again. Everything here is in desktop pixels; `annotate_window` paints it.
+use crate::ease::curve;
 use crate::overlay::Tip;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -18,8 +20,8 @@ pub type Rf = [f32; 4];
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 pub const INK: Rgb = Rgb(124, 92, 255);
-/// Behind words: as dark as our pointer.
-pub const PLATE: Rgb = Rgb(34, 37, 45);
+/// Behind words, and around the ball that writes them.
+pub const PLATE: Rgb = Rgb(8, 9, 11);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(20, 20, 24);
 
@@ -156,11 +158,21 @@ impl Shape {
 pub trait Measure {
     /// Width and height of `text` at `font` pixels, wrapped at `max_w`.
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32);
-    /// Where the dot behind the last letter is when so many of them are written, counted from the corner of the text.
-    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
-        let there: String = text.chars().take(shown as usize + 1).collect();
-        let (w, h) = self.text(there.rsplit('\n').next()?, font, 1e6);
-        Some((w % max_w, self.text(&there, font, max_w).1 - h / 2.0))
+    /// Where each letter stands: in which row, and how far it reaches from where the row begins.
+    fn letters(&self, text: &str, font: f32, max_w: f32) -> Rc<[(usize, f32)]> {
+        let (mut row, mut x) = (0, 0.0);
+        text.chars().map(|c| {
+            if c == '\n' {
+                row += 1;
+                return (row - 1, std::mem::take(&mut x));
+            }
+            let w = self.text(c.encode_utf8(&mut [0; 4]), font, f32::MAX).0;
+            if x > 0.0 && x + w > max_w + 0.01 {
+                (row, x) = (row + 1, 0.0);
+            }
+            x += w;
+            (row, x)
+        }).collect()
     }
 }
 
@@ -225,6 +237,14 @@ impl Slide {
     }
 }
 
+/// The ball goes on to another text: to this place, from this moment on.
+#[derive(Clone, Debug)]
+struct Pass {
+    next: String,
+    to: P,
+    at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum How {
     Faded,
@@ -263,8 +283,15 @@ pub struct Mark {
     /// What could be read when the text last changed, at `typed_at`: the part that differs is wiped, then the new part is written.
     was: String,
     typed_at: Instant,
-    /// How it is being written: at this moment so many letters were there, and so many come each second.
-    run: (Instant, f32, f32),
+    /// How it is being written: from this moment on, when so many letters are there, so many come each second; the newest last.
+    runs: Vec<(Instant, f32, f32)>,
+    /// Since when the ball that writes it is there, and whether it came from somewhere.
+    ball: (Instant, bool),
+    /// It was so far outside, and has been on its way back to the words since then.
+    back: Option<(f32, Instant)>,
+    passes: Option<Pass>,
+    /// Our pointer was the ball, and is a pointer again.
+    left: bool,
     /// There is more of the text to come.
     more: bool,
     /// Since when all of it is known.
@@ -283,30 +310,97 @@ pub enum Draw {
     Fill { rect: Rf, ellipse: bool, color: Rgb, alpha: f32 },
     Stroke { points: Vec<P>, width: f32, color: Rgb, alpha: f32 },
     Text { area: Rf, text: String, font: f32, pad: P, center: bool, color: Rgb, plate: Option<Rgb>, alpha: f32 },
-    /// A text that is being written. Of its letters `shown` have begun to appear, each takes `soft` letters' time for that, and behind the last
-    /// one is a dot so large (0 to 1) as long as more is to come.
-    Writing { area: Rf, text: String, font: f32, pad: P, color: Rgb, plate: Option<Rgb>, alpha: f32, shown: f32, soft: f32, dot: f32 },
+    /// A text of its own, from this corner on; its rows end after `wide`.
+    Words { text: String, at: P, font: f32, wide: f32, color: Rgb, plate: Option<Plate>, alpha: f32, upto: Option<Upto>, ball: Option<Ball> },
+}
+
+/// What is behind a text, with round corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plate {
+    pub rect: Rf,
+    pub round: f32,
+    pub color: Rgb,
+}
+
+/// So far a text is written: up to here in the row between these heights, and all rows above. `below`: those below are there as well.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Upto {
+    pub x: f32,
+    pub row: [f32; 2],
+    pub below: bool,
+}
+
+/// The ball that writes, and the ring around it, which runs together with a plate that is as near as `neck`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ball {
+    pub at: P,
+    pub ring: f32,
+    pub white: f32,
+    pub neck: f32,
+    pub dark: Rgb,
+    pub alpha: f32,
 }
 
 const ERASE: Duration = Duration::from_millis(300);
 const FADE: Duration = Duration::from_millis(700);
 /// Pen speed in pixels per second at 100 %.
 const PEN: f32 = 1700.0;
-const LETTERS_PER_S: f32 = 60.0;
-/// So long one letter takes to appear, and the dot behind the last one to go.
-const APPEARS: f32 = 0.12;
-const DOT_GOES: f32 = 0.18;
+const LETTERS_PER_S: f32 = 76.0;
 /// Long text is written faster rather than taking long.
 const MAX_WRITE: f32 = 1.0;
 /// How long it takes to make room.
 const MAKES_ROOM: Duration = Duration::from_millis(200);
-/// Our pointer comes to the words, and from the end of a line to the next, in this time.
-const TO_THE_WORDS: Duration = Duration::from_millis(220);
 /// Letters are wiped faster than they are written.
 const WIPED_PER_S: f32 = 90.0;
 const MAX_WIPE: f32 = 0.35;
 pub const FONT: f32 = 18.0;
 const TEXT_W: f32 = 560.0;
+
+// The ball that writes. All lengths as a part of the size of the letters, all times in seconds.
+/// A row of a text, what is behind a single one, and the room at its sides.
+pub const ROWS: f32 = 1.9;
+const HIGH: f32 = 2.2;
+const SIDE: f32 = 0.7;
+/// From the middle: the white ball, the dark ring around it, and the dark dot both are when there is nothing to write.
+const BALL: f32 = 0.42;
+const RING: f32 = 0.67;
+const DOT: f32 = 0.39;
+const NECK: f32 = 0.5;
+/// It runs so far ahead of the letters, and what is behind them ends so far ahead of it.
+const AHEAD: f32 = 0.5;
+const SPARE: f32 = 0.92;
+/// So long our pointer flies to where a text begins; the white ball grows in it, or in a dot that was not there before; then the first letter comes.
+pub const COMES: f32 = 0.13;
+const GROWS: [f32; 2] = [0.15, 0.09];
+const AGAIN: f32 = 0.11;
+/// The ring opens and lets the words out, and one more row opens.
+const OPENS: f32 = 0.06;
+/// Where no more words are known it waits a moment, slips out beside them, and is back quickly. In the end it is a dot that goes.
+const WAITS: f32 = 0.12;
+const SLIPS: f32 = 0.23;
+const BACK: f32 = 0.09;
+const HIDES: f32 = 0.09;
+/// To the next text it goes from here if this one is finished so soon.
+const FLIES: f32 = 0.4;
+const SOON: f32 = 0.35;
+
+const EVEN: [f32; 4] = [0.45, 0.0, 0.55, 1.0];
+const AWAY: [f32; 4] = [0.7, 0.0, 0.3, 1.0];
+const DOWN: [f32; 4] = [0.55, 0.0, 0.5, 1.0];
+const OFF: [f32; 4] = [0.9, 0.0, 0.55, 0.75];
+
+fn secs(s: f32) -> Duration {
+    Duration::from_micros((s * 1e6).round() as u64)
+}
+
+/// How much of `long` seconds is over, on a curve.
+fn far(by: [f32; 4], from: Instant, long: f32, now: Instant) -> f32 {
+    curve(by, (now.saturating_duration_since(from).as_secs_f32() / long).min(1.0))
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
 /// Edges of diagram boxes closer than this are meant to line up, and arrow ends this close to a box are meant to touch it.
 const ALIGN: f32 = 14.0;
 const NEAR: f32 = 28.0;
@@ -447,7 +541,11 @@ impl Mark {
             pen0: 0.0,
             was: String::new(),
             typed_at: now,
-            run: (now, 0.0, LETTERS_PER_S),
+            runs: vec![],
+            ball: (now, false),
+            back: None,
+            passes: None,
+            left: false,
             more: false,
             whole: now,
             room: None,
@@ -459,6 +557,8 @@ impl Mark {
         if lines {
             // first the shape, then the words in it
             m.typed_at = now + m.duration();
+        } else {
+            m.typed_at = now + secs(COMES + AGAIN);
         }
         m.begin();
         m
@@ -639,12 +739,25 @@ impl Mark {
     /// The text is a different one from `typed_at` on.
     fn begin(&mut self) {
         let (wiping, letters) = self.pace();
-        self.run = (self.typed_at + Duration::from_secs_f32(wiping), 0.0, speed(letters as f32));
+        self.runs = vec![(self.typed_at + secs(wiping), 0.0, speed(letters as f32))];
+    }
+
+    fn run(&self) -> (Instant, f32, f32) {
+        *self.runs.last().expect("there is always one")
     }
 
     /// So many letters have been written, or would have been if there were more.
     fn written(&self, now: Instant) -> f32 {
-        self.run.1 + now.saturating_duration_since(self.run.0).as_secs_f32() * self.run.2
+        let i = self.runs.partition_point(|r| r.0 <= now);
+        let (from, done, rate) = self.runs[i.max(1) - 1];
+        let n = done + now.saturating_duration_since(from).as_secs_f32() * rate;
+        self.runs.get(i).map_or(n, |next| n.min(next.1))
+    }
+
+    /// When this one of the new letters begins to be written.
+    fn when(&self, letter: usize) -> Instant {
+        let (from, done, rate) = *self.runs.iter().rev().find(|r| r.1 <= letter as f32).unwrap_or(&self.runs[0]);
+        from + secs((letter as f32 - done).max(0.0) / rate)
     }
 
     /// The text that can be read at `now`.
@@ -662,17 +775,56 @@ impl Mark {
         new[..head].iter().collect::<String>() + &middle + &new[new.len() - tail..].iter().collect::<String>()
     }
 
+    /// The same while it is a text of its own, with what the ball is about to pass: the words, how many of their letters are there, and whether
+    /// that is not at their end, so that others stand below.
+    fn there(&self, now: Instant) -> (String, f32, bool) {
+        let (head, tail) = kept(&self.was, &self.text);
+        let (wiping, letters) = self.pace();
+        let t = now.saturating_duration_since(self.typed_at).as_secs_f32();
+        let (all, n) = if t < wiping {
+            let old = self.was.chars().count() - head - tail;
+            (&self.was, old as f32 * (1.0 - t / wiping))
+        } else {
+            (&self.text, self.written(now).min(letters as f32))
+        };
+        if tail == 0 {
+            return (all.clone(), head as f32 + n, false);
+        }
+        let all: Vec<char> = all.chars().collect();
+        let text = all[..head].iter().collect::<String>() + &part(&all[head..all.len() - tail], n.ceil() as usize) + &all[all.len() - tail..].iter().collect::<String>();
+        (text, head as f32 + n, true)
+    }
+
     /// When the last letter is written, the last line drawn and the mark in its place.
     fn finished_at(&self) -> Instant {
-        let left = self.pace().1 as f32 - self.run.1;
-        let written = (self.born + self.duration()).max(self.run.0 + Duration::from_secs_f32(left.max(0.0) / self.run.2));
+        let (from, done, rate) = self.run();
+        let written = (self.born + self.duration()).max(from + secs((self.pace().1 as f32 - done).max(0.0) / rate));
         self.slide.as_ref().map_or(written, |s| written.max(s.end))
     }
 
-    /// When its last letter is there completely, and the dot behind it gone.
-    fn appears_until(&self) -> Instant {
+    /// When the ball leaves the words: at once after the last one, or a moment later if more may come.
+    fn slips_at(&self) -> Instant {
         let end = self.finished_at();
-        if self.is_text() { (end + Duration::from_secs_f32(APPEARS)).max(end.max(self.whole) + Duration::from_secs_f32(DOT_GOES)) } else { end }
+        let late = end + secs(WAITS);
+        if self.more { late } else { end.max(self.whole.min(late)) }
+    }
+
+    /// When it has nothing to do with this text any more.
+    fn over(&self) -> Instant {
+        self.passes.as_ref().map_or((self.slips_at() + secs(SLIPS)).max(self.whole), |p| p.at)
+    }
+
+    /// The ball is at this text.
+    fn has_ball(&self, now: Instant) -> bool {
+        self.is_text() && self.live(now) && (self.more || now < self.over() || self.passes.as_ref().is_some_and(|p| now < p.at + secs(FLIES)))
+    }
+
+    /// How far it has got on its way from the words to beside them.
+    fn out(&self, now: Instant) -> f32 {
+        match self.back {
+            Some((k, t)) if now < t + secs(BACK) => k * (1.0 - far(AWAY, t, BACK, now)),
+            _ => far(AWAY, self.slips_at(), SLIPS, now),
+        }
     }
 
     /// Decide when it goes, counted from when it is finished.
@@ -690,37 +842,61 @@ impl Mark {
         if self.text == new {
             return false;
         }
-        // the letters that are on their way appear as they would have, whatever comes behind them
-        let goes_on = new.starts_with(self.text.as_str()) && self.appears_until() > now;
-        let (from, done) = (self.run.0.max(now), self.written(now).min(self.pace().1 as f32));
-        if !goes_on {
-            (self.was, self.typed_at) = (self.visible(now), now);
-        }
-        self.text = new.to_string();
-        if goes_on {
-            self.run = (from, done, speed(self.pace().1 as f32 - done));
+        let here = if self.is_text() { now >= self.ball.0 && (self.more || now < self.over()) } else { now < self.finished_at() };
+        let (begun, out) = (now >= self.typed_at, self.out(now));
+        // beside the words it first has to come back
+        let from = if self.is_text() && here && begun && out > 0.0 {
+            self.back = Some((out, now));
+            now + secs(BACK)
         } else {
-            self.begin();
+            now
+        };
+        (self.passes, self.left) = (None, false);
+        if new.starts_with(self.text.as_str()) && (here || !begun) {
+            let (start, done, _) = self.run();
+            let done = if start > now { done } else { self.written(now).min(self.pace().1 as f32) };
+            self.text = new.to_string();
+            let run = (from.max(start), done, speed(self.pace().1 as f32 - done));
+            if start > now {
+                self.runs.pop();
+            }
+            self.runs.push(run);
+            return true;
         }
+        let was = self.visible(now);
+        if here || !self.is_text() {
+            self.typed_at = if begun { from } else { self.typed_at };
+        } else if begun {
+            self.ball = (now, false);
+            self.typed_at = now + secs(COMES + AGAIN);
+        }
+        (self.was, self.text) = (was, new.to_string());
+        self.begin();
         true
+    }
+
+    /// Where the rows of a text of its own end.
+    fn wide(&self) -> f32 {
+        TEXT_W * self.scale() * self.size.max(1.0)
     }
 
     /// Font size and padding of the text, and the place it takes: its own corner, or the middle of its shape.
     fn text_area(&self, now: Instant, m: &dyn Measure) -> Option<(Rf, f32, P)> {
         let s = self.scale();
         let mut font = FONT * s * self.size;
-        let old = now < self.run.0 && !self.was.is_empty();
+        let old = now < self.runs[0].0 && !self.was.is_empty();
         // while the old words are being wiped they still need their room
         let measure = |font: f32, max_w: f32| {
             let (a, b) = (m.text(&self.text, font, max_w), if old { m.text(&self.was, font, max_w) } else { (0.0, 0.0) });
             (a.0.max(b.0), a.1.max(b.1))
         };
-        // at the sides there is room for the dot
-        let pad = (15.0 * s * self.size.max(1.0), 8.0 * s * self.size.max(1.0));
         if let Shape::Text(at) = self.shape {
-            let (tw, th) = measure(font, TEXT_W * s * self.size.max(1.0));
+            let room = |text: &str| m.letters(text, font, self.wide()).iter().fold((0.0, 1), |r: (f32, usize), l| (r.0.max(l.1), r.1.max(l.0 + 1)));
+            let (new, was) = (room(&self.text), if old { room(&self.was) } else { (0.0, 1) });
+            let pad = (SIDE * font, (HIGH - ROWS) / 2.0 * font);
             // far enough from the edge of the screen for the closing button on the corner
-            let (w, h, b, edge) = (tw + 2.0 * pad.0, th + 2.0 * pad.1, self.place.bounds, BUTTON * s);
+            let (w, h) = (new.0.max(was.0).ceil() + 2.0 * pad.0, new.1.max(was.1) as f32 * ROWS * font + 2.0 * pad.1);
+            let (b, edge) = (self.place.bounds, BUTTON * s);
             let x = at.0.clamp(b[0] + edge, (b[2] - edge - w).max(b[0] + edge));
             let y = at.1.clamp(b[1] + edge, (b[3] - edge - h).max(b[1] + edge));
             let (dx, dy) = self.still_to_go(now);
@@ -767,28 +943,117 @@ impl Mark {
 
     /// Still drawing, writing, moving or fading.
     fn busy(&self, now: Instant) -> bool {
-        now < self.appears_until() || !self.live(now) || self.room.is_some_and(|r| now < r.1 + MAKES_ROOM)
+        self.written_now(now) || now < self.finished_at() || !self.live(now) || self.room.is_some_and(|r| now < r.1 + MAKES_ROOM)
     }
 
-    /// While a text is being written, or more of it is to come: so many letters are there, and those that are only half there count in part.
-    fn writing(&self, now: Instant) -> Option<f32> {
-        let (head, tail) = kept(&self.was, &self.text);
-        let (soft, on) = (APPEARS * self.run.2, self.is_text() && tail == 0 && now >= self.run.0 && (self.more || now < self.appears_until()));
-        // letters that were there before count as well
-        on.then(|| head as f32 + self.written(now).min(self.pace().1 as f32 + soft))
+    /// The ball moves, or the words behind it.
+    fn written_now(&self, now: Instant) -> bool {
+        let end = match &self.passes {
+            Some(p) => p.at + secs(FLIES),
+            None if self.more => self.slips_at() + secs(SLIPS),
+            None => self.over() + secs(HIDES),
+        };
+        self.is_text() && now < end
     }
 
-    /// Where our pointer is to be while this is written: right behind the last letter, and below it, so that it hides none.
-    fn pen(&self, now: Instant, m: &dyn Measure) -> Option<P> {
-        let shown = self.writing(now).filter(|_| self.live(now) && !self.text.is_empty() && (self.more || now < self.finished_at()))?;
-        let (area, font, pad) = self.text_area(now, m)?;
-        let d = m.dot(&self.text, font, area[2] - area[0] - 2.0 * pad.0 + 1.0, shown)?;
-        Some((area[0] + pad.0 + d.0 + 0.3 * font, area[1] + pad.1 + d.1 + 0.3 * font))
+    /// How a text of its own stands at this moment.
+    fn stands(&self, now: Instant, m: &dyn Measure) -> Option<Stand> {
+        if !self.is_text() {
+            return None;
+        }
+        let (area, em, pad) = self.text_area(now, m)?;
+        let (at, wide) = ((area[0] + pad.0, area[1] + pad.1), self.wide());
+        let (text, shown, below) = self.there(now);
+        let letters = m.letters(&text, em, wide);
+        let n = (shown as usize).min(letters.len().saturating_sub(1));
+        let (row, to) = letters.get(n).copied().unwrap_or_default();
+        let from = if n > 0 && letters[n - 1].0 == row { letters[n - 1].1 } else { 0.0 };
+        let pen = at.0 + mix(from, to, (shown - n as f32).min(1.0));
+        let mid = |row: usize| at.1 + (row as f32 + 0.5) * ROWS * em;
+        // the ring opens, and what is behind the words goes along with the ball and gets a row more when that begins
+        let (fresh, begun) = (self.was.is_empty(), now >= self.typed_at);
+        let open = if fresh { far(EVEN, self.typed_at, OPENS, now) } else { 1.0 };
+        let first = letters.partition_point(|l| l.0 < row);
+        let reach = |l: &[(usize, f32)]| l.iter().fold(0.0, |w: f32, l| w.max(l.1));
+        let (before, own) = (reach(&letters[..first]), reach(&letters[first..letters.partition_point(|l| l.0 <= row)]));
+        let last = letters.last().map_or(0, |l| l.0);
+        let head = kept(&self.was, &self.text).0;
+        let down = if below {
+            last as f32
+        } else if row == 0 {
+            0.0
+        } else if now < self.runs[0].0 {
+            row as f32 - 1.0 + curve(EVEN, ((shown - first as f32) / 4.0).clamp(0.0, 1.0))
+        } else if first < head {
+            row as f32
+        } else {
+            row as f32 - 1.0 + far(EVEN, self.when(first - head), OPENS, now)
+        };
+        let (k, words) = (self.out(now), (pen + AHEAD * em * open, mid(row)));
+        // the ball needs more room at the side than the words do: also behind the last word there is if more may come, until the ball has left
+        let extra = (AHEAD + SPARE - SIDE) * em;
+        let spare = if row < last { 0.0 } else { extra * (1.0 - k) * if self.more { 1.0 } else { 1.0 - far(EVEN, self.whole, BACK, now) } };
+        let high = mix(2.0 * RING, HIGH, open) * em;
+        let (left, top) = (area[0], mid(0) - high / 2.0);
+        let right = if below { area[2] } else { (words.0 + SPARE * em - extra * k).min(at.0 + own.max(before) + SIDE * em + spare).max(if before > 0.0 { at.0 + before + SIDE * em } else { left + high }) };
+        let plate = [left, top, right, top + high + down * ROWS * em];
+        let round = (high / 2.0).min(mix(1.1, 0.85, down.min(1.0)) * em);
+        // beside the words, or below them where the screen ends
+        let (b, free) = (self.place.bounds, 1.05 * em);
+        let beside = if right + free + em <= b[2] {
+            (right + free, words.1)
+        } else if plate[3] + free + em <= b[3] {
+            (words.0.min(b[2] - em), plate[3] + free)
+        } else {
+            words
+        };
+        let (mut ball, mut out, mut size) = (lerp(words, beside, k), ((k - 0.55) / 0.45).clamp(0.0, 1.0), 1.0);
+        match &self.passes {
+            // out of the plate first, then over to where the next text begins
+            Some(p) if now > p.at => {
+                let (from, t) = (self.stands(p.at, m)?.pen, now.saturating_duration_since(p.at).as_secs_f32() / FLIES);
+                let aside = 0.27 * em * (std::f32::consts::PI * (t / 0.42).min(1.0)).sin();
+                ball = (mix(from.0, p.to.0, curve(OFF, t.min(1.0))) + aside, mix(from.1, p.to.1, curve(DOWN, t.min(1.0))));
+                let edge = (ball.1 - plate[3]).max(ball.0 - plate[2]).max(plate[0] - ball.0).max(plate[1] - ball.1);
+                out = out.max(((edge + 0.1 * em) / (0.75 * em)).clamp(0.0, 1.0));
+                size = if t < 1.0 { 1.0 } else { 0.0 };
+            }
+            Some(_) => {}
+            None if self.more => {}
+            // just long enough for the pointer to be there
+            None if self.left => size = if now < self.over() + secs(0.02) { 1.0 } else { 0.0 },
+            None => size = 1.0 - (now.saturating_duration_since(self.over()).as_secs_f32() / HIDES).min(1.0),
+        }
+        let (since, came) = self.ball;
+        let grown = far(EVEN, since, GROWS[came as usize], now);
+        let looks = (mix(mix(DOT, RING, grown), DOT, out) * em * size, BALL * em * grown * (1.0 - out), if came { 1.0 } else { (now.saturating_duration_since(since).as_secs_f32() / 0.07).min(1.0) });
+        let upto = (shown < letters.len() as f32).then(|| Upto { x: pen + 0.04 * em, row: [mid(row) - ROWS / 2.0 * em, mid(row) + ROWS / 2.0 * em], below });
+        let there = begun || !fresh;
+        Some(Stand {
+            text: if there { text } else { String::new() },
+            at,
+            em,
+            plate: there.then_some((plate, round)),
+            upto,
+            pen: ball,
+            ball: (size > 0.0 && now >= since && self.live(now)).then_some(looks),
+        })
     }
 
     /// What hides the screen below: a text or a filled shape.
     fn covers(&self, now: Instant, m: &dyn Measure) -> Option<Rf> {
         if self.plate.is_some() && self.outline().is_some() { self.outline() } else { self.text_area(now, m).map(|t| t.0) }
+    }
+
+    /// Where the ball that writes it is at this moment, which is no part of the mark, and the plate as far as it is open.
+    fn passing(&self, now: Instant, m: &dyn Measure, out: &mut Vec<Rf>) {
+        if self.written_now(now) && let Some(s) = self.stands(now, m) {
+            // in large steps, because others are told each time this changes
+            let (r, step) = ((RING + NECK) * s.em, 16.0);
+            let round = |a: Rf| [(a[0] / step).floor() * step, (a[1] / step).floor() * step, (a[2] / step).ceil() * step, (a[3] / step).ceil() * step];
+            out.extend(s.ball.map(|_| round([s.pen.0 - r, s.pen.1 - r, s.pen.0 + r, s.pen.1 + r])));
+            out.extend(s.plate.map(|p| round(p.0)));
+        }
     }
 
     /// Everything this mark touches: what it hides, and small boxes along its lines. What an empty circle goes around is not touched.
@@ -839,23 +1104,19 @@ impl Mark {
             out.push(Draw::Stroke { points: part, width: self.width(), color: self.color, alpha });
             break;
         }
+        if let Some(s) = self.stands(now, m) {
+            let dark = self.plate.unwrap_or(if brightness(self.color) > 110.0 { PLATE } else { WHITE });
+            let ball = s.ball.map(|(ring, white, there)| Ball { at: s.pen, ring, white, neck: NECK * s.em, dark, alpha: there * alpha });
+            let plate = s.plate.zip(self.plate).map(|((rect, round), color)| Plate { rect, round, color });
+            out.push(Draw::Words { text: s.text, at: s.at, font: s.em, wide: self.wide(), color: self.color, plate, alpha, upto: s.upto, ball });
+            return;
+        }
         let text = self.visible(now);
-        if let Some((area, font, pad)) = self.text_area(now, m).filter(|_| self.is_text() || !text.is_empty()) {
+        if let Some((area, font, pad)) = self.text_area(now, m).filter(|_| !text.is_empty()) {
             let filled = self.outline().is_some();
             // words on a line need something behind them, or the line would run through
-            let plate = if filled { None } else if self.is_text() { self.plate } else { Some(self.plate.unwrap_or(PLATE)) };
-            let color = match (self.is_text(), plate.or(self.plate)) {
-                (false, Some(p)) => letters_on(p),
-                _ => self.color,
-            };
-            if let Some(shown) = self.writing(now) {
-                let (soft, end) = (APPEARS * self.run.2, self.finished_at().max(self.whole));
-                let dot = if self.more { 1.0 } else { 1.0 - now.saturating_duration_since(end).as_secs_f32() / DOT_GOES };
-                // where nothing was before, it does not pop up
-                let alpha = if self.was.is_empty() { alpha * ease(self.typed_at, self.typed_at + Duration::from_secs_f32(APPEARS), now) } else { alpha };
-                out.push(Draw::Writing { area, text: self.text.clone(), font, pad, color, plate, alpha, shown, soft, dot: dot.clamp(0.0, 1.0) });
-                return;
-            }
+            let plate = if filled { None } else { Some(self.plate.unwrap_or(PLATE)) };
+            let color = plate.or(self.plate).map_or(self.color, letters_on);
             out.push(Draw::Text { area, text, font, pad, center: filled, color, plate, alpha });
         }
     }
@@ -923,6 +1184,19 @@ fn attach(m: &mut Mark, a: Option<&Mark>, b: Option<&Mark>) {
         }
     }
     m.shape = Shape::Arrow(s, e);
+}
+
+/// A text at one moment.
+struct Stand {
+    text: String,
+    at: P,
+    em: f32,
+    /// What is behind it, and how round its corners are.
+    plate: Option<(Rf, f32)>,
+    upto: Option<Upto>,
+    /// Where the ball is, or will be when it comes; how large its ring is and how large the ball, and how much of both is to be seen.
+    pen: P,
+    ball: Option<(f32, f32, f32)>,
 }
 
 /// A text the user's mouse is on.
@@ -1280,9 +1554,44 @@ impl Scene {
         self.marks.iter().filter_map(|m| m.slide.as_ref()).find(|s| s.out <= now && now < s.end).map(|s| s.pointer(now))
     }
 
-    /// Where it is to be while something is written: at what was begun last.
-    pub fn pen(&self, now: Instant, m: &dyn Measure) -> Option<P> {
-        self.marks.iter().rev().find_map(|k| k.pen(now, m))
+    /// A text that has just been begun is written by the ball of another one that is finished soon.
+    fn hand_on(&mut self, id: &str, now: Instant, m: &dyn Measure) {
+        let begins = |k: &Mark| k.id == id && k.live(now) && k.is_text() && k.ball == (now, false);
+        let Some(to) = self.marks.iter().find(|k| begins(k)).and_then(|k| k.stands(now, m)).map(|s| s.pen) else { return };
+        let ends = |k: &&mut Mark| k.id != id && k.has_ball(now) && !k.more && k.passes.is_none() && k.finished_at() < now + secs(SOON);
+        let Some(k) = self.marks.iter_mut().filter(ends).max_by_key(|k| k.finished_at()) else { return };
+        let at = k.finished_at().max(now);
+        k.passes = Some(Pass { next: id.into(), to, at });
+        if let Some(k) = self.marks.iter_mut().find(|k| begins(k)) {
+            k.ball = (at + secs(FLIES), true);
+            k.typed_at = k.ball.0 + secs(AGAIN);
+            k.begin();
+            k.schedule();
+        }
+    }
+
+    /// Our pointer is the ball that writes, unless it has something else to do. `lent`: at which text it is, and where.
+    fn lend(&mut self, lent: &mut Option<(String, P)>, tip: &Tip, now: Instant, m: &dyn Measure) {
+        let whole = |p: P| (p.0.round() as i32, p.1.round() as i32);
+        if let Some((id, last)) = lent.take() {
+            let at = |id: &str| self.marks.iter().find(|k| k.id == id);
+            let gone_on = at(&id).and_then(|k| k.passes.as_ref()).filter(|p| now >= p.at + secs(FLIES)).and_then(|p| at(&p.next));
+            match gone_on.or(at(&id)).filter(|k| k.has_ball(now)).and_then(|k| Some((k.id.clone(), k.stands(now, m)?.pen))) {
+                Some((id, p)) => *lent = tip.along(whole(p)).then_some((id, p)),
+                None => {
+                    tip.back(whole(last));
+                    self.marks.iter_mut().filter(|k| k.id == id).for_each(|k| k.left = true);
+                }
+            }
+        }
+        if lent.is_none()
+            && let Some(k) = self.marks.iter_mut().rev().find(|k| k.is_text() && k.live(now) && k.ball == (now, false))
+            && let Some(p) = k.stands(now, m).map(|s| s.pen)
+            && tip.lend(whole(p))
+        {
+            k.ball = (now + secs(COMES), true);
+            *lent = Some((k.id.clone(), p));
+        }
     }
 
     fn remember(&mut self, m: Mark, now: Instant) {
@@ -1360,10 +1669,18 @@ impl Scene {
         self.marks.iter().any(|m| m.busy(now))
     }
 
+    /// Letters are being written, and the ball should not move in jerks.
+    fn writes(&self, now: Instant) -> bool {
+        self.marks.iter().any(|m| m.written_now(now))
+    }
+
     /// What our marks touch, for leaving that out when looking for changes on the screen.
     pub fn areas(&self, now: Instant, m: &dyn Measure) -> Vec<Rf> {
         let mut out = vec![];
-        self.posed(now).iter().filter(|k| k.alpha(now) > 0.0).for_each(|k| k.areas(now, m, &mut out));
+        self.posed(now).iter().filter(|k| k.alpha(now) > 0.0).for_each(|k| {
+            k.areas(now, m, &mut out);
+            k.passing(now, m, &mut out);
+        });
         out
     }
 
@@ -1440,6 +1757,10 @@ pub trait Painter: Measure {
     fn button(&mut self, _draws: &[Draw], _area: Option<Rf>) {}
     /// Answer the window messages of this thread.
     fn pump(&mut self) {}
+    /// Wait until the screen shows its next picture. False: there is no screen.
+    fn next(&mut self) -> bool {
+        false
+    }
 }
 
 /// Measures with a simple rule and shows nothing.
@@ -1620,6 +1941,7 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
                     }
                 }
             }
+            sc.hand_on(&id, now, m);
             e
         }
         Cmd::Line { id, n, text } => sc.set_line(&id, n, &text, now),
@@ -1641,40 +1963,13 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
     }
 }
 
-/// Our pointer on its way along with the words.
-#[derive(Default)]
-struct Ride {
-    /// So far it was away from where it is to be, and since when it has been catching up.
-    off: Option<(P, Instant)>,
-    /// Where it was to be last.
-    to: Option<P>,
-}
-
-impl Ride {
-    /// It is to be here now; `from`: where it is seen. It never jumps, neither to the words nor to the next line.
-    fn at(&mut self, to: P, from: Option<P>, now: Instant) -> P {
-        let left = |r: &Self| r.off.map_or((0.0, 0.0), |(by, t)| lerp(by, (0.0, 0.0), ease(t, t + TO_THE_WORDS, now)));
-        match self.to {
-            // out of the ball it comes by itself
-            None => self.off = from.map(|f| ((f.0 - to.0, f.1 - to.1), now)),
-            Some(p) if (p.1 - to.1).abs() > 3.0 || p.0 - to.0 > 3.0 => {
-                let l = left(self);
-                self.off = Some(((p.0 + l.0 - to.0, p.1 + l.1 - to.1), now));
-            }
-            Some(_) => {}
-        }
-        self.to = Some(to);
-        add(to, left(self))
-    }
-}
-
 fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watch, on_areas: Box<dyn Fn(&[Rf]) + Send>, tip: Tip) {
     let mut sc = Scene::default();
     let mut last_areas: Vec<Rf> = vec![];
     let mut button: Option<(String, Rf, bool)> = None;
-    let (mut moving, mut rev, mut moves, mut alive, mut ride) = (false, 0, 0, 0, Ride::default());
+    let (mut moving, mut writes, mut rev, mut moves, mut alive, mut lent) = (false, false, 0, 0, 0, None);
     loop {
-        let wait = if moving { FRAME } else if sc.marks.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(40) };
+        let wait = if writes && p.next() { Duration::ZERO } else if moving { FRAME } else if sc.marks.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(40) };
         let mut next = match rx.recv_timeout(wait) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
@@ -1697,17 +1992,11 @@ fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watc
         p.pump();
         if let Some(t) = sc.tip(now) {
             tip.at(t.0.round() as i32, t.1.round() as i32);
-        } else if let Some(to) = sc.pen(now, p.as_ref()) {
-            let t = ride.at(to, tip.get().map(|p| (p.0 as f32, p.1 as f32)), now);
-            if !tip.beside(t.0.round() as i32, t.1.round() as i32) {
-                ride = Ride::default();
-            }
-        } else {
-            ride = Ride::default();
         }
+        sc.lend(&mut lent, &tip, now, p.as_ref());
         // once more after the last movement, so that the finished picture is shown
         let paint = !answers.is_empty() || sc.busy(now) || moving;
-        moving = sc.busy(now);
+        (moving, writes) = (sc.busy(now), sc.writes(now));
         if paint {
             let draws = sc.draws(now, p.as_ref());
             let areas = sc.areas(now, p.as_ref());
@@ -1943,29 +2232,130 @@ pub mod tests {
         assert_eq!(sc.marks.len(), 1);
     }
 
+    /// Every ball at this moment, and the plate of this text.
+    fn looks(sc: &mut Scene, n: usize, now: Instant) -> (Vec<Ball>, Option<Plate>) {
+        let words: Vec<_> = sc.draws(now, &Mono).into_iter().filter_map(|d| if let Draw::Words { ball, plate, .. } = d { Some((ball, plate)) } else { None }).collect();
+        (words.iter().filter_map(|w| w.0).collect(), words[n].1)
+    }
+
+    fn arrives(sc: &mut Scene, id: &str, at: P, text: &str, more: bool, now: Instant) {
+        apply(sc, Cmd::Put { id: id.into(), shape: Shape::Text(at), text: text.into(), more, look: Look::default(), stay: Stay::Keep, answer: true, with: None, place: SCREEN }, None, now, &Mono);
+    }
+
     #[test]
-    fn our_pointer_goes_along_with_the_words_and_never_jumps() {
+    fn a_ball_writes_the_words_and_slips_out_of_them() {
         let now = Instant::now();
         let mut sc = Scene::default();
-        put(&mut sc, "r", Shape::Text((100.0, 100.0)), "第一行有八个字\n第二行", now);
-        let (mut ride, mut last, mut seen) = (Ride::default(), (1500.0, 800.0), vec![]);
-        for ms in (0..400).step_by(16) {
-            let at = now + MS(ms);
-            let Some(to) = sc.pen(at, &Mono) else { break };
-            let p = ride.at(to, Some(last), at);
-            assert!(dist(last, p) < 260.0, "{ms} ms: from {last:?} to {p:?}");
-            last = p;
-            seen.push(p);
+        arrives(&mut sc, "r", (100.0, 100.0), "第一行有八个字\n第二行", false, now);
+        let area = sc.marks[0].text_area(now, &Mono).unwrap().0;
+        let (mut last, mut rows): (Option<(Ball, Option<Plate>)>, usize) = (None, 0);
+        for ms in (0..900).step_by(4) {
+            let (balls, plate) = looks(&mut sc, 0, now + MS(ms));
+            assert!(balls.len() <= 1);
+            let Some(&b) = balls.first() else { break };
+            assert!(plate.is_some() == (ms >= 240), "nothing but the ball before the first letter");
+            if let Some((l, p)) = last {
+                let row = b.at.1 - l.at.1 > 20.0;
+                rows += row as usize;
+                assert!(row || dist(b.at, l.at) < 8.0, "{ms} ms: from {l:?} to {b:?}");
+                assert!((b.ring - l.ring).abs() < 1.5 && (b.white - l.white).abs() < 1.5, "{ms} ms: {l:?} {b:?}");
+                if let (Some(p), Some(q)) = (p, plate) {
+                    assert!((0..4).all(|i| (p.rect[i] - q.rect[i]).abs() < 9.0) && q.rect[0] == area[0], "{ms} ms: {p:?} {q:?}");
+                }
+            }
+            last = Some((b, plate));
         }
-        // 10 letters take 0.18 s, and then it is let go
-        assert!((10..14).contains(&seen.len()) && sc.pen(now + MS(400), &Mono).is_none(), "{}", seen.len());
-        // it works at the same time: that comes first, and what is pressed is where it was last at work
+        let (b, p) = last.unwrap();
+        assert!(rows == 1 && b.white == 0.0 && b.at.0 > area[2] + 10.0, "at last it is a dot beside the words: {b:?}");
+        assert_eq!(p.unwrap().rect.map(f32::round), area.map(f32::round));
+        assert!(!sc.busy(now + MS(900)));
+        let [Draw::Words { upto: None, ball: None, text, .. }] = &sc.draws(now + MS(900), &Mono)[..] else { panic!() };
+        assert_eq!(text, "第一行有八个字\n第二行");
+    }
+
+    #[test]
+    fn the_ball_waits_beside_the_words_for_more_of_them() {
+        let now = Instant::now();
+        let mut sc = Scene::default();
+        arrives(&mut sc, "r", (100.0, 100.0), "先写", true, now);
+        let (inside, _) = looks(&mut sc, 0, now + MS(280));
+        let (out, plate) = looks(&mut sc, 0, now + MS(3000));
+        assert!(inside[0].white > 7.0 && out[0].white == 0.0 && out[0].at.0 > plate.unwrap().rect[2] + 10.0, "{inside:?} {out:?}");
+        assert!(!sc.busy(now + MS(3000)), "nothing moves while it waits");
+        let mut last = out[0];
+        for ms in (3000..3400).step_by(4) {
+            if ms == 3000 {
+                arrives(&mut sc, "r", (100.0, 100.0), "先写这一", true, now + MS(ms));
+            } else if ms == 3120 {
+                arrives(&mut sc, "r", (100.0, 100.0), "先写这一句再说", false, now + MS(ms));
+            }
+            let b = looks(&mut sc, 0, now + MS(ms)).0[0];
+            assert!(dist(b.at, last.at) < 9.0, "{ms} ms: {last:?} {b:?}");
+            last = b;
+        }
+        assert_eq!(read(&mut sc, "r", now + MS(3080)), "先写", "first it comes back");
+        assert_eq!(read(&mut sc, "r", now + MS(3300)), "先写这一句再说");
+        // in small pieces it goes as fast as in one
+        for n in 1..=30 {
+            arrives(&mut sc, "s", (100.0, 500.0), &"字".repeat(n * 3), true, now + MS(5000 + 40 * n as u64));
+        }
+        assert!(read(&mut sc, "s", now + MS(6200)).chars().count() > 65);
+        assert!(sc.areas(now + MS(3396), &Mono).iter().any(|a| holds(a, last.at)), "others know where it is");
+        assert!(!holds(&sc.seen(now + MS(3396), &Mono, 0).marks[0].area, last.at), "but it is no part of the text");
+        assert!(looks(&mut sc, 0, now + MS(3900)).0.is_empty());
+    }
+
+    #[test]
+    fn the_ball_goes_on_to_the_next_text() {
+        let now = Instant::now();
+        let mut sc = Scene::default();
+        arrives(&mut sc, "a", (100.0, 100.0), "第一段", false, now);
+        arrives(&mut sc, "b", (300.0, 400.0), "第二段", false, now + MS(100));
+        let mut last: Option<Ball> = None;
+        for ms in (0..1300).step_by(4) {
+            let t = now + MS(ms);
+            let balls = looks(&mut sc, 1, t).0;
+            assert!(balls.len() <= 1, "{ms} ms: {balls:?}");
+            assert_eq!(!read(&mut sc, "b", t).is_empty(), ms > 802, "{ms} ms");
+            if let (Some(l), Some(b)) = (last, balls.first()) {
+                assert!(dist(l.at, b.at) < 16.0, "{ms} ms: {l:?} {b:?}");
+            }
+            last = balls.first().copied().or(last);
+        }
+        assert!(last.unwrap().at.1 > 400.0 && !sc.busy(now + MS(1300)));
+        // while a long one is being written another one gets a ball of its own
+        arrives(&mut sc, "c", (100.0, 600.0), &"很长".repeat(30), false, now + MS(2000));
+        arrives(&mut sc, "d", (900.0, 600.0), "不等", false, now + MS(2050));
+        assert_eq!(looks(&mut sc, 0, now + MS(2310)).0.len(), 2);
+        assert_eq!(read(&mut sc, "d", now + MS(2330)), "不等");
+    }
+
+    #[test]
+    fn our_pointer_writes_unless_it_has_something_else_to_do() {
+        let now = Instant::now();
+        let (mut sc, mut lent) = (Scene::default(), None);
         let tip = Tip::new(crate::overlay::NoPointer, Duration::from_secs(1));
-        assert!(tip.beside(5, 6) && tip.get() == Some((5, 6)) && tip.last().is_none());
+        arrives(&mut sc, "a", (100.0, 100.0), "第一段", false, now);
+        sc.lend(&mut lent, &tip, now, &Mono);
+        assert!(lent.is_some() && sc.marks[0].ball == (now + MS(130), true) && tip.last().is_none());
+        assert!(looks(&mut sc, 0, now + MS(100)).0.is_empty(), "it is still on its way");
+        arrives(&mut sc, "b", (300.0, 400.0), "第二段", false, now + MS(100));
+        sc.lend(&mut lent, &tip, now + MS(300), &Mono);
+        assert!(lent.as_ref().unwrap().0 == "a" && (118..130).contains(&tip.get().unwrap().1));
+        sc.lend(&mut lent, &tip, now + MS(850), &Mono);
+        assert!(lent.as_ref().unwrap().0 == "b" && tip.get().unwrap().1 == 420);
+        sc.lend(&mut lent, &tip, now + MS(3000), &Mono);
+        assert!(lent.is_none() && tip.get().unwrap().0 > 360, "it stays where it was last");
+        // work comes first, and what is pressed is where it was last at work
+        arrives(&mut sc, "c", (100.0, 700.0), "第三段", false, now + MS(4000));
+        sc.lend(&mut lent, &tip, now + MS(4000), &Mono);
+        assert!(lent.is_some());
         tip.at(1, 2);
-        assert!(!tip.beside(7, 8) && tip.get() == Some((1, 2)));
+        sc.lend(&mut lent, &tip, now + MS(4100), &Mono);
+        assert!(lent.is_none() && tip.get() == Some((1, 2)) && looks(&mut sc, 2, now + MS(4300)).0.len() == 1, "the rest is written without it");
+        assert!(!tip.lend((7, 8)) && tip.get() == Some((1, 2)));
         std::thread::sleep(MS(450));
-        assert!(tip.beside(7, 8) && tip.get() == Some((7, 8)) && tip.last() == Some((1, 2)));
+        assert!(tip.lend((7, 8)) && tip.get() == Some((7, 8)) && tip.last() == Some((1, 2)));
     }
 
     #[test]
@@ -1998,7 +2388,7 @@ pub mod tests {
         for (ms, t) in [(10, "飞白 L"), (20, "飞白 Lite"), (30, "飞白 Lite 最便宜")] {
             put(&mut sc, "r", at.clone(), t, now + MS(ms));
         }
-        assert_eq!(read(&mut sc, "r", now + MS(75)), "飞白 L", "60 letters a second from the first word on");
+        assert_eq!(read(&mut sc, "r", now + MS(300)), "飞白 L", "76 letters a second, once the ball is there");
         assert_eq!(read(&mut sc, "r", now + MS(2000)), "飞白 Lite 最便宜");
         // very long text does not take forever
         put(&mut sc, "long", at, &"很".repeat(200), now);
@@ -2014,7 +2404,7 @@ pub mod tests {
         assert_eq!(sc.set_line("r", 2, "画质排第四", t), Effect::Changed);
         assert_eq!(read(&mut sc, "r", t), "最便宜的是飞白\n画质一般\n还在查别的");
         let mut seen = vec![];
-        for ms in (0..400).step_by(5) {
+        for ms in (0..640).step_by(5) {
             let v = read(&mut sc, "r", t + MS(ms));
             assert!(v.starts_with("最便宜的是飞白\n画质") && v.ends_with("\n还在查别的"), "the other lines never move: {v:?}");
             if seen.last() != Some(&v) {

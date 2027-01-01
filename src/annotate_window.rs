@@ -1,16 +1,18 @@
 //! Puts the marks of `annotate` on the screen: Direct2D and DirectWrite paint into a picture that a layered window shows.
 //! The window lets clicks through and never takes the focus, but unlike the second pointer it is captured,
 //! so the model sees what it drew.
-use crate::annotate::{Draw, Layer, Measure, P, Painter, Rf, Rgb, brightness};
+use crate::annotate::{Ball, Draw, Layer, Measure, P, Painter, Plate, ROWS, Rf, Rgb, brightness};
 use crate::overlay::Bar;
 use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -69,6 +71,24 @@ impl Drop for Dib {
     }
 }
 
+/// A text of its own, with the space between its rows, and where each letter stands.
+struct Set {
+    layout: IDWriteTextLayout,
+    letters: Rc<[(usize, f32)]>,
+}
+
+/// How far a point is from a rectangle with round corners, negative inside.
+fn beyond([x0, y0, x1, y1]: Rf, round: f32, p: P) -> f32 {
+    let (dx, dy) = ((p.0 - (x0 + x1) / 2.0).abs() - (x1 - x0) / 2.0 + round, (p.1 - (y0 + y1) / 2.0).abs() - (y1 - y0) / 2.0 + round);
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - round
+}
+
+/// The nearer one of two things, but where both are equally near they run together.
+fn together(a: f32, b: f32, neck: f32) -> f32 {
+    let h = (0.5 + (b - a) / (2.0 * neck)).clamp(0.0, 1.0);
+    b + (a - b) * h - neck * h * (1.0 - h)
+}
+
 /// Direct2D and DirectWrite, drawing into a picture.
 pub struct D2 {
     factory: ID2D1Factory,
@@ -76,6 +96,8 @@ pub struct D2 {
     target: ID2D1DCRenderTarget,
     stroke: ID2D1StrokeStyle,
     formats: RefCell<HashMap<u32, IDWriteTextFormat>>,
+    /// Texts of their own that were needed lately: the same ones come again with every picture.
+    sets: RefCell<HashMap<(String, u32, u32), Rc<Set>>>,
     dib: Option<Dib>,
 }
 
@@ -104,7 +126,7 @@ impl D2 {
                 dashOffset: 0.0,
             };
             let stroke = factory.CreateStrokeStyle(&round, None)?;
-            Ok(Self { factory, dw, target, stroke, formats: RefCell::new(HashMap::new()), dib: None })
+            Ok(Self { factory, dw, target, stroke, formats: RefCell::default(), sets: RefCell::default(), dib: None })
         }
     }
 
@@ -125,43 +147,67 @@ impl D2 {
         Ok(unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? })
     }
 
-    /// While they are being written: the dot behind the last letter, how far the words reach to the right so far, and how much of the height of
-    /// all lines is not needed yet. A line opens just before its first letter comes. `starts`: where each letter begins, in the units of the layout.
-    fn front(layout: &IDWriteTextLayout, starts: &[u32], font: f32, shown: f32, soft: f32) -> Result<(P, f32, f32)> {
-        let end = |i: usize| -> Result<P> {
-            let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-            unsafe { layout.HitTestTextPosition(starts[i], true, &mut x, &mut y, &mut m)? };
-            Ok((x, y + m.height / 2.0))
-        };
-        // right of the letter that appears now; it slides along with the words, but not from one line to the next
-        let front = (shown + 1.0).min(starts.len() as f32);
-        let (a, b) = (end(front as usize - 1)?, end((front as usize).min(starts.len() - 1))?);
-        let b = if b.1 == a.1 && b.0 > a.0 { b } else { a };
-        let x = a.0 + (b.0 - a.0) * front.fract();
-        let mut n = 0;
-        let _ = unsafe { layout.GetLineMetrics(None, &mut n) };
-        let mut lines = vec![DWRITE_LINE_METRICS::default(); n as usize];
-        unsafe { layout.GetLineMetrics(Some(&mut lines), &mut n)? };
-        let (mut right, mut shut, mut from) = (x, 0.0, 0);
-        for (i, l) in lines.iter().enumerate() {
-            let first = starts.partition_point(|s| *s < from);
-            from += l.length;
-            let next = starts.partition_point(|s| *s < from);
-            if i > 0 {
-                let t = ((shown + 0.7 * soft - first as f32) / (1.2 * soft)).clamp(0.0, 1.0);
-                shut += l.height * (1.0 - t * t * (3.0 - 2.0 * t));
-            }
-            let letters = next - l.newlineLength.min(1) as usize;
-            if (next as f32) < front && letters > first {
-                right = right.max(end(letters - 1)?.0);
-            }
+    fn set(&self, text: &str, font: f32, wide: f32) -> Result<Rc<Set>> {
+        let key = (text.to_string(), font.to_bits(), wide.to_bits());
+        if let Some(s) = self.sets.borrow().get(&key) {
+            return Ok(s.clone());
         }
-        Ok(((x + 0.51 * font, a.1), right, shut))
+        let rows = |l: &IDWriteTextLayout| -> Result<Vec<DWRITE_LINE_METRICS>> {
+            let mut n = 0;
+            let _ = unsafe { l.GetLineMetrics(None, &mut n) };
+            let mut all = vec![DWRITE_LINE_METRICS::default(); n as usize];
+            unsafe { l.GetLineMetrics(Some(&mut all), &mut n)? };
+            Ok(all)
+        };
+        let layout = self.layout(text, font, wide)?;
+        // letters from another font do not move their row
+        let (one, high) = (rows(&self.layout("字", font, 1e4)?)?[0], ROWS * font);
+        unsafe { layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, high, (high - one.height) / 2.0 + one.baseline)? };
+        let ends: Vec<u32> = rows(&layout)?.iter().scan(0, |at, l| {
+            *at += l.length;
+            Some(*at)
+        }).collect();
+        let mut letters = vec![];
+        let mut at = 0;
+        for c in text.chars() {
+            let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+            unsafe { layout.HitTestTextPosition(at, true, &mut x, &mut y, &mut m)? };
+            letters.push((ends.partition_point(|e| *e <= at), x.min(wide)));
+            at += c.len_utf16() as u32;
+        }
+        let set = Rc::new(Set { layout, letters: letters.into() });
+        let mut sets = self.sets.borrow_mut();
+        if sets.len() > 40 {
+            sets.clear();
+        }
+        sets.insert(key, set.clone());
+        Ok(set)
     }
 
-    /// Where each letter begins.
-    fn starts(text: &str) -> Vec<u32> {
-        text.chars().scan(0, |at, c| Some(std::mem::replace(at, *at + c.len_utf16() as u32))).collect()
+    /// The ring around the ball that writes. Near what is behind the words both run together, as drops do.
+    fn drop(&self, b: &Ball, plate: Option<&Plate>) -> Result<()> {
+        let r = b.ring + 2.5 * b.neck;
+        let (x0, y0, side) = ((b.at.0 - r).floor(), (b.at.1 - r).floor(), (2.0 * r).ceil() as usize + 1);
+        let mut px = vec![0u8; side * side * 4];
+        for (i, px) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let p = (x0 + (i % side) as f32 + 0.5, y0 + (i / side) as f32 + 0.5);
+            let ring = (p.0 - b.at.0).hypot(p.1 - b.at.1) - b.ring;
+            let cover = |away: f32| (0.5 - away).clamp(0.0, 1.0);
+            // only what the plate does not cover yet, or its edge would be thicker here
+            let a = b.alpha * plate.map_or(cover(ring), |s| {
+                let away = beyond(s.rect, s.round, p);
+                let there = cover(away);
+                if there < 1.0 { ((cover(together(away, ring, b.neck)) - there) / (1.0 - there)).max(0.0) } else { 0.0 }
+            });
+            *px = [b.dark.2 as f32, b.dark.1 as f32, b.dark.0 as f32, 255.0].map(|c| (c * a).round() as u8);
+        }
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+        unsafe {
+            let map = self.target.CreateBitmap(D2D_SIZE_U { width: side as u32, height: side as u32 }, Some(px.as_ptr().cast()), side as u32 * 4, &props)?;
+            let to = D2D_RECT_F { left: x0, top: y0, right: x0 + side as f32, bottom: y0 + side as f32 };
+            self.target.DrawBitmap(&map, Some(&to), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+        Ok(())
     }
 
     /// What is behind words.
@@ -172,6 +218,22 @@ impl D2 {
             let rect = D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 };
             self.target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, brush);
         }
+    }
+
+    /// `edge`: letters right on the screen get one, so that they can be read on anything.
+    #[allow(clippy::too_many_arguments)]
+    fn words(&self, brush: &ID2D1SolidColorBrush, layout: &IDWriteTextLayout, at: P, font: f32, color: Rgb, alpha: f32, edge: bool) {
+        let draw = |at: P| unsafe { self.target.DrawTextLayout(v(at), layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        if edge {
+            let dark = if brightness(color) > 110.0 { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) };
+            unsafe { brush.SetColor(&rgba(dark, 0.5 * alpha)) };
+            let d = (font / 14.0).max(1.0);
+            for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d), (-d, -d), (d, d), (-d, d), (d, -d)] {
+                draw((at.0 + dx, at.1 + dy));
+            }
+        }
+        unsafe { brush.SetColor(&rgba(color, alpha)) };
+        draw(at);
     }
 
     /// Paint `draws` over `area` (whole desktop pixels) into the picture; returns its size in pixels.
@@ -230,40 +292,34 @@ impl D2 {
                             layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                         }
                         let at = (x0 + pad.0, y0 + pad.1);
-                        if plate.is_none() && !center {
-                            // letters right on the screen get an edge, so that they can be read on anything
-                            let edge = if brightness(*color) > 110.0 { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) };
-                            brush.SetColor(&rgba(edge, 0.5 * alpha));
-                            let d = (font / 14.0).max(1.0);
-                            for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d), (-d, -d), (d, d), (-d, d), (d, -d)] {
-                                t.DrawTextLayout(v((at.0 + dx, at.1 + dy)), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                            }
-                        }
-                        brush.SetColor(&rgba(*color, *alpha));
-                        t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        self.words(&brush, &layout, at, *font, *color, *alpha, plate.is_none() && !center);
                     }
-                    Draw::Writing { area: [x0, y0, x1, y1], text, font, pad, color, plate, alpha, shown, soft, dot } => {
-                        let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0)?;
-                        let (at, starts) = ((x0 + pad.0, y0 + pad.1), Self::starts(text));
-                        let front = if starts.is_empty() { None } else { Some(Self::front(&layout, &starts, *font, *shown, *soft)?) };
-                        if let Some(p) = plate {
-                            // it grows with the words
-                            let (right, low) = front.map_or((*x1, *y1), |(_, right, shut)| ((at.0 + right + pad.0).min(*x1), y1 - shut));
-                            self.plate(&brush, [*x0, *y0, right, low], *pad, *p, *alpha);
+                    Draw::Words { text, at, font, wide, color, plate, alpha, upto, ball } => {
+                        if let Some(Plate { rect: [x0, y0, x1, y1], round, color }) = plate {
+                            brush.SetColor(&rgba(*color, *alpha));
+                            let rect = D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 };
+                            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: *round, radiusY: *round }, &brush);
                         }
-                        for (i, c) in text.chars().enumerate() {
-                            let there = ((shown - i as f32) / soft).clamp(0.0, 1.0);
-                            if there < 1.0 {
-                                let faint = t.CreateSolidColorBrush(&rgba(*color, there * alpha), None)?;
-                                layout.SetDrawingEffect(&faint, DWRITE_TEXT_RANGE { startPosition: starts[i], length: c.len_utf16() as u32 })?;
+                        if let Some(b) = ball {
+                            self.drop(b, plate.as_ref())?;
+                        }
+                        if !text.is_empty() {
+                            let set = self.set(text, *font, *wide)?;
+                            let [left, top, right, bottom] = area;
+                            // rows above the one that is written, that one as far as it is there, and those below
+                            let parts = match upto {
+                                None => vec![[left, top, right, bottom]],
+                                Some(u) => [Some([left, top, right, u.row[0]]), Some([left, u.row[0], u.x, u.row[1]]), u.below.then_some([left, u.row[1], right, bottom])].into_iter().flatten().collect(),
+                            };
+                            for [left, top, right, bottom] in parts {
+                                t.PushAxisAlignedClip(&D2D_RECT_F { left, top, right, bottom }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                self.words(&brush, &set.layout, *at, *font, *color, *alpha, plate.is_none());
+                                t.PopAxisAlignedClip();
                             }
                         }
-                        brush.SetColor(&rgba(*color, *alpha));
-                        t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        if let Some((d, ..)) = front.filter(|_| *dot > 0.0) {
-                            let r = 0.27 * font;
-                            brush.SetColor(&rgba(*color, dot * alpha));
-                            t.FillEllipse(&D2D1_ELLIPSE { point: v((at.0 + d.0, at.1 + d.1)), radiusX: r * dot, radiusY: r * dot }, &brush);
+                        if let Some(b) = ball.filter(|b| b.white > 0.0) {
+                            brush.SetColor(&rgba(*color, b.alpha));
+                            t.FillEllipse(&D2D1_ELLIPSE { point: v(b.at), radiusX: b.white, radiusY: b.white }, &brush);
                         }
                     }
                     Draw::Stroke { .. } => {}
@@ -295,12 +351,8 @@ impl Measure for D2 {
         }
     }
 
-    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
-        let starts = Self::starts(text);
-        if starts.is_empty() {
-            return None;
-        }
-        Self::front(&self.layout(text, font, max_w).ok()?, &starts, font, shown, 1.0).ok().map(|f| f.0)
+    fn letters(&self, text: &str, font: f32, max_w: f32) -> Rc<[(usize, f32)]> {
+        self.set(text, font, max_w).map_or_else(|_| Rc::default(), |s| s.letters.clone())
     }
 }
 
@@ -384,8 +436,8 @@ impl Measure for Canvas {
         self.d2.text(text, font, max_w)
     }
 
-    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
-        self.d2.dot(text, font, max_w, shown)
+    fn letters(&self, text: &str, font: f32, max_w: f32) -> Rc<[(usize, f32)]> {
+        self.d2.letters(text, font, max_w)
     }
 }
 
@@ -403,6 +455,10 @@ impl Painter for Canvas {
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&m) };
         }
+    }
+
+    fn next(&mut self) -> bool {
+        unsafe { DwmFlush() }.is_ok()
     }
 }
 
@@ -609,6 +665,38 @@ mod tests {
             assert!(second[2] < -500 && second[0] > -700 && second[1] == 106, "{second:?}");
             assert_eq!(p.put(None, Duration::ZERO), None);
             assert!(!IsWindowVisible(p.sheet.hwnd).as_bool());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// How many pictures a second there are of a text while it is written, and how long each takes; on a desktop of its own.
+    #[test]
+    #[ignore]
+    fn how_smoothly_it_writes() {
+        std::thread::spawn(|| {
+            unsafe {
+                let desk = CreateDesktopW(w!("sayhand-ink-pace"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
+                SetThreadDesktop(desk).unwrap();
+            }
+            for (name, circle) in [("a text", false), ("with a circle far away", true)] {
+                let (mut c, mut sc, now) = (Canvas::new().unwrap(), Scene::default(), Instant::now());
+                sc.put(Mark::new("t", Shape::Text((100.0, 100.0)), &"写给你看的一行字，".repeat(12), Look::default(), SCREEN, now), now);
+                if circle {
+                    sc.put(Mark::new("c", Shape::Circle([1500.0, 800.0, 1700.0, 900.0]), "", Look::default(), SCREEN, now), now);
+                }
+                let mut took = vec![];
+                while now.elapsed() < Duration::from_millis(1500) {
+                    assert!(c.next());
+                    let t = Instant::now();
+                    let draws = sc.draws(t, &c);
+                    let area = union(&sc.areas(t, &c));
+                    c.show(&draws, area).unwrap();
+                    took.push(t.elapsed().as_secs_f32() * 1000.0);
+                }
+                took.sort_by(f32::total_cmp);
+                println!("{name}: {:.0} pictures a second, half of them under {:.2} ms, nearly all under {:.2} ms", took.len() as f32 / 1.5, took[took.len() / 2], took[took.len() * 95 / 100]);
+            }
         })
         .join()
         .unwrap();

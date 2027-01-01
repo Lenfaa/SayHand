@@ -99,7 +99,7 @@ section!(App { language: Language = Language::Auto, proxy: String = String::new(
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
-section!(Mouse { size: u32 = 16, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
+section!(Mouse { size: u32 = 18, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
     provider: String = OPENAI.into(), session: bool = true, film: bool = true, stay_large: u32 = 2, afresh: bool = true, max_parallel: usize = 1, hedge_ms: u64 = 2500,
@@ -659,7 +659,9 @@ impl Config {
             instead(&mut self.mouse.fast_ms, fast, mouse.fast_ms);
             instead(&mut self.mouse.in_a_row_ms, in_a_row, mouse.in_a_row_ms);
         }
-        instead(&mut self.mouse.size, 20, mouse.size);
+        for size in [20, 16] {
+            instead(&mut self.mouse.size, size, mouse.size);
+        }
         instead(&mut self.mouse.rest_s, 4.0, mouse.rest_s);
         instead(&mut self.screen.quiet_ms, 150, screen.quiet_ms);
         // every answer takes longer with a longer conversation; with 9000 it forgets what it has read. The others get larger pictures
@@ -1313,8 +1315,8 @@ mod tests {
         let old = "[mouse]\nfast_ms = [180, 260, 520]\nin_a_row_ms = [110, 170, 320]\n[screen]\nquiet_ms = 150\n[provider.openai]\nkeep_tokens = 32000\n[model]\n";
         assert_eq!([with(old), with(&format!("{old}ultra = false")), with(&format!("{old}ultra = true"))].each_ref().map(is), [quick; 3]);
         let last = with("[mouse]\nsize = 20\nfast_ms = [80, 110, 200]\nin_a_row_ms = [60, 90, 160]");
-        assert_eq!((last.mouse.size, last.mouse.fast_ms, last.mouse.in_a_row_ms), (16, quick.0, quick.1));
-        assert_eq!(with("[mouse]\nsize = 24").mouse.size, 24);
+        assert_eq!((last.mouse.size, last.mouse.fast_ms, last.mouse.in_a_row_ms), (18, quick.0, quick.1));
+        assert_eq!([16, 24].map(|n| with(&format!("[mouse]\nsize = {n}")).mouse.size), [18, 24]);
         let own = with("[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
         assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
         // the others are as quick, and remember more

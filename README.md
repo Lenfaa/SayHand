@@ -24,7 +24,7 @@ SayHand 想一直保持轻量，不会加很多额外的功能；想要更多，
 
 ## 安装
 
-从 [Releases](https://github.com/Lenfaa/SayHand/releases/latest) 下载 `windows-x64.zip`，解压到单独的文件夹，运行 `sayhand.exe`。程序没有代码签名，被 SmartScreen 拦下时选“更多信息”“仍要运行”。升级时先退出，再解压覆盖原来的文件夹，设置和登录会保留。
+从 [Releases](https://github.com/Lenfaa/SayHand/releases/latest) 下载 `windows-x64.zip`，解压到单独的文件夹，运行 `sayhand.exe`。程序没有代码签名，被 SmartScreen 拦下时选“更多信息”“仍要运行”。升级时先退出旧版，再解压新版并运行，放在哪个文件夹都可以，设置和登录会保留。
 
 - **系统：** Windows 10 2004 或更高版本、Windows 11，x64。只在 Windows 11 上开发和测试过。没有 macOS、Linux 和 ARM64 版本。
 - **设置窗口**需要 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)，Windows 11 自带。
@@ -35,7 +35,7 @@ SayHand 想一直保持轻量，不会加很多额外的功能；想要更多，
 | `settings.toml`，在 exe 旁边 | 全部设置，保存后自动生效，逐项解释见[设置说明](defaults/设置说明.md) |
 | `prompts\`，在 exe 旁边 | 提示词，可以改，重启后生效 |
 | `logs\`，在 exe 旁边 | 日志，默认不含你说的话和输入的文字 |
-| `%USERPROFILE%\.sayhand` | 加密保存的 Key 和登录凭据、自定义指令、使用记录 |
+| `%USERPROFILE%\.sayhand` | 加密保存的 Key 和登录凭据、自定义指令、使用记录，以及留给下一个版本的一份设置 |
 
 ## 模型
 
@@ -141,6 +141,7 @@ SayHand 想一直保持轻量，不会加很多额外的功能；想要更多，
 - **按住按键说话：** 只发送按住期间的声音。
 - **持续聆听，用 GPT 听：** 会话期间持续发送麦克风的声音；设置 `watch = true` 时还有屏幕画面。
 - **持续聆听，用其他听写模型：** 本机认为是人声的声音，不论谁说的，都会发去转写，写出来的字连同截图发给操作模型。
+- **检查更新：** 打开后和之后每天一次，向 GitHub 查询最新的版本号，不附带你的信息，也不下载。设置 `[app] check_updates = false` 可以关闭。
 
 留在本机的：
 

@@ -5,6 +5,7 @@ use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FA
 use crate::fast::{self, Why, is_fast};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
+use crate::newest;
 use crate::prompts::{Home, read_text, write_text};
 use crate::services::{self, Service};
 use crate::trouble::Trouble;
@@ -245,6 +246,12 @@ fn begun(cfg: &Config, side: Side, who: Who, id: &str, before: Has) -> Lines {
     l
 }
 
+/// Whoever does the work if nobody was chosen yet. `entered`: only the accounts the user has given to this program. A key for OpenAI that some
+/// other program wants to have in the environment costs money, and is taken only if there is nobody else.
+fn at_first(cfg: &Config, entered: Has, has: Has) -> Lines {
+    entered.next(Side::Work).map_or(vec![], |who| begun(cfg, Side::Work, who, "", has))
+}
+
 /// Who takes over on one side, and which of the user's own services that is; None: nobody can.
 type Next = Option<(Who, String)>;
 
@@ -350,6 +357,16 @@ impl Accounts {
         cfg
     }
 
+    /// Nobody has chosen anything in this folder yet. Whoever is connected already does the work: the keys and the sign-in belong to the user and
+    /// not to the folder.
+    pub fn settle(&self) -> Result<()> {
+        let cfg = self.config();
+        let safe = Safe::usual();
+        let key = |api: &str| cfg.named(api).is_ok_and(|p| safe.as_ref().and_then(|s| s.get(&p.key_env)).is_some_and(|k| !k.is_empty()));
+        let entered = Has { plan: chatgpt::signed_in(), api: key(OPENAI), deepseek: key(DEEPSEEK), ..Has::default() };
+        self.write(at_first(&cfg, entered, Has::of(&cfg)))
+    }
+
     /// The account in use is there.
     pub fn ready(&self) -> bool {
         let cfg = self.config();
@@ -365,6 +382,10 @@ impl Accounts {
 
     pub fn lang(&self) -> Lang {
         self.config().lang()
+    }
+
+    pub fn checks_updates(&self) -> bool {
+        self.config().app.check_updates
     }
 
     /// As it stands in the settings.
@@ -425,6 +446,7 @@ impl Accounts {
             "service": {"work": own(Side::Work, hand == Who::Custom), "hear": own(Side::Hear, hears == Some(Who::Custom))},
             "acc": {"plan": chatgpt::mail().map(|m| json!({"mail": m})), "api": key(OPENAI), "deepseek": key(DEEPSEEK)},
             "lang": cfg.lang().name(),
+            "version": {"now": newest::OURS, "newer": newest::newer().unwrap_or_default()},
             "rows": rows,
             "talk": {"mode": if cfg.always() { "open" } else { "key" }, "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk), "mic": mic, "mics": mics},
             "prefs": {"lines": memory::items(&self.preferences()), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
@@ -769,6 +791,21 @@ mod tests {
     /// `at`: OpenAI's key, DeepSeek's, and a service that hears.
     fn keys(plan: bool, at: [bool; 3], hand: bool) -> Has {
         Has { deepseek: at[1], plan, api: at[0], hand, ears: at }
+    }
+
+    #[test]
+    fn in_a_new_folder_whoever_is_connected_already_does_the_work() {
+        let new = Config::delivered();
+        let of = |has: Has| { let c = after(at_first(&new, has, has)); (needs(&c.provider), ear(&c, has)) };
+        assert_eq!(of(keys(true, [false; 3], false)), (Who::Plan, None));
+        assert_eq!(of(keys(true, [false, true, false], false)), (Who::Plan, Some(Who::DeepSeek)));
+        assert_eq!(of(keys(false, [false, true, false], false)), (Who::DeepSeek, Some(Who::DeepSeek)));
+        // OPENAI_API_KEY is there for some other program
+        let (env, plan) = (keys(true, [true, false, false], false), keys(true, [false; 3], false));
+        let c = after(at_first(&new, plan, env));
+        assert_eq!((needs(&c.provider), ear(&c, env)), (Who::Plan, Some(Who::Api)));
+        let nobody = keys(false, [false; 3], false);
+        assert!([nobody, keys(false, [true, false, false], false)].iter().all(|has| at_first(&new, nobody, *has).is_empty()), "as it is delivered");
     }
 
     #[test]

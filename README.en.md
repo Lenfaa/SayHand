@@ -24,7 +24,7 @@ SayHand is meant to stay light, so it will not gain many extra features; if you 
 
 ## Installation
 
-Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/releases/latest), unpack it into a folder of its own and run `sayhand.exe`. The program is not code-signed; if SmartScreen stops it, choose "More info", then "Run anyway". To upgrade, quit it and unpack the new version over the old folder. Settings and sign-ins are kept.
+Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/releases/latest), unpack it into a folder of its own and run `sayhand.exe`. The program is not code-signed; if SmartScreen stops it, choose "More info", then "Run anyway". To upgrade, quit the old version, then unpack the new one into any folder and run it. Settings and sign-ins are kept.
 
 - **System:** Windows 10 version 2004 or later, or Windows 11, x64. Developed and tested on Windows 11 only. There is no macOS, Linux or ARM64 build.
 - **The settings window** needs [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which is part of Windows 11.
@@ -35,7 +35,7 @@ Download `windows-x64.zip` from [Releases](https://github.com/Lenfaa/SayHand/rel
 | `settings.toml`, beside the exe | All settings, applied when you save. Each entry is explained in the [settings guide](defaults/SETTINGS.md) |
 | `prompts\`, beside the exe | The prompts. You can edit them; changes apply after a restart |
 | `logs\`, beside the exe | Logs, by default without what you said or what was typed |
-| `%USERPROFILE%\.sayhand` | Encrypted keys and sign-ins, custom instructions, history |
+| `%USERPROFILE%\.sayhand` | Encrypted keys and sign-ins, custom instructions, history, and a copy of the settings for the next version |
 
 ## Models
 
@@ -139,6 +139,7 @@ This project has no server and collects no data. Data goes from your PC directly
 - **Holding a key to talk:** only the sound while you hold it.
 - **Just talk, with GPT listening:** the sound of the microphone for as long as the session is open; with `watch = true`, the screen as well.
 - **Just talk, with any other speech model:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription, and the words go to the action model together with a screenshot.
+- **Checking for updates:** after the start and then once a day, it asks GitHub for the number of the newest version. Nothing about you is included and nothing is downloaded. `[app] check_updates = false` turns it off.
 
 What stays on your PC:
 

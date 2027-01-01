@@ -18,7 +18,7 @@ What not to do:
 - Do not edit the files in `defaults\`. They only serve to compare with what the user has changed.
 - `ask_first` and `[budget]` are about safety and cost. Change them only when the user clearly asks for it.
 
-If something is broken: "Restore defaults" in the settings window. The files as they were go to `backup-<time>\`; the connected accounts and the chosen model stay.
+If something is broken: "Reset" in the settings window. The files as they were go to `backup-<time>\`; the connected accounts and the chosen model stay.
 
 ## What to change for what
 
@@ -51,6 +51,7 @@ Defaults are in brackets.
 
 - `language` (`"auto"`): the language of the interface and of what it writes to the user. `auto` follows Windows, `zh`, `en`.
 - `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Loopback, the external browser and WebRTC media are excluded.
+- `check_updates` (`true`): after the start and then once a day, ask GitHub for the number of the newest version. Nothing about the user is sent and the new version is not downloaded. `false` turns it off.
 
 ### [memory]
 

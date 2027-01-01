@@ -16,6 +16,7 @@ mod ball;
 mod bench;
 mod by_words;
 mod capture;
+mod carry;
 mod chatgpt;
 mod chord;
 mod config;
@@ -40,6 +41,7 @@ mod level_meter;
 mod listener;
 mod log;
 mod memory;
+mod newest;
 mod offers;
 mod overlay;
 mod phrases;
@@ -692,7 +694,7 @@ async fn command(mut args: Args) -> Result<()> {
         return Ok(());
     }
     if own.is_none() {
-        for f in home.prepare()? {
+        for f in carry::begin(&home)? {
             println!("{f}");
         }
     }

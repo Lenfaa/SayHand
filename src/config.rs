@@ -116,7 +116,7 @@ impl Lang {
     }
 }
 
-section!(App { language: Language = Language::Auto, proxy: String = String::new() });
+section!(App { language: Language = Language::Auto, proxy: String = String::new(), check_updates: bool = true });
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
@@ -163,8 +163,10 @@ pub enum Ear {
 }
 
 impl Ear {
+    const ALL: [Self; 3] = [Self::OpenAi, Self::DeepSeek, Self::Custom];
+
     pub fn named(name: &str) -> Option<Self> {
-        [Self::OpenAi, Self::DeepSeek, Self::Custom].into_iter().find(|e| e.name().eq_ignore_ascii_case(name.trim()))
+        Self::ALL.into_iter().find(|e| e.name().eq_ignore_ascii_case(name.trim()))
     }
 
     pub fn name(self) -> &'static str {
@@ -517,6 +519,16 @@ impl Config {
             bail!("{} 的地址换了，需要重新填写 API Key", s.name);
         }
         Key::load(name, &self.env_file)
+    }
+
+    /// Under which names there may be a key.
+    pub fn key_names(&self) -> Vec<String> {
+        let hands = [OPENAI, DEEPSEEK].map(String::from).into_iter().chain(self.providers.keys().cloned()).filter_map(|n| Some(self.named(&n).ok()?.key_env));
+        let ears = Ear::ALL.into_iter().filter_map(|e| Some(self.transcriber_of(e).ok()?.key_env));
+        let mut all: Vec<_> = hands.chain(ears).chain(self.services().into_iter().map(|s| s.key_env)).filter(|n| !n.trim().is_empty()).collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// The services the user has brought along.

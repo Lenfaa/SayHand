@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 pub const SETTINGS: &str = "settings.toml";
 /// What every setting does, in both languages, for the user's own AI. Written anew with every version: there is nothing in them to change.
 pub const GUIDES: [Text; 2] = [("设置说明.md", include_str!("../defaults/设置说明.md")), ("SETTINGS.md", include_str!("../defaults/SETTINGS.md"))];
-const PROMPTS: &str = "prompts";
-const ORIGINALS: &str = "defaults";
+pub const PROMPTS: &str = "prompts";
+pub const ORIGINALS: &str = "defaults";
 
 type Text = (&'static str, &'static str);
 
@@ -283,6 +283,11 @@ impl Home {
 
     pub fn settings(&self) -> PathBuf {
         self.0.join(SETTINGS)
+    }
+
+    /// The program has begun here before. Whoever has deleted only the settings since then wants them as they are delivered.
+    pub fn used(&self) -> bool {
+        self.settings().exists() || self.0.join(ORIGINALS).join(SETTINGS).exists()
     }
 
     /// Write files that are missing, and the unedited defaults beside them. After an update, files the user never edited become the new ones, and so

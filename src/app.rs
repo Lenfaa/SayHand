@@ -4,9 +4,11 @@
 use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
 use crate::ball::{Ball, Engine, Slot, Wish};
+use crate::carry;
 use crate::config::Config;
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
+use crate::newest;
 use crate::overlay::{Press, StopButton};
 use crate::prompts::{Home, read_text};
 use crate::trouble::{Cure, Trouble};
@@ -310,6 +312,10 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         ui::speak(cfg.lang());
         home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
         let prompts = home.prompts(&cfg)?;
+        // this works, so the next version may begin with it. If it cannot be kept, that is no reason not to work
+        if let Err(e) = carry::keep(&home) {
+            println!("设置没有备份：{e:#}");
+        }
         Ok((cfg, prompts))
     };
     let (cfg, prompts) = match made() {
@@ -432,7 +438,7 @@ pub fn start(guide: bool) -> Result<()> {
         return Ok(());
     }
     let home = Home::of_the_program()?;
-    home.prepare()?;
+    carry::begin(&home)?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
@@ -461,6 +467,8 @@ pub fn start(guide: bool) -> Result<()> {
     app.speak();
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
+    let asks = app.clone();
+    runtime.spawn(newest::watch(move || asks.accounts().checks_updates(), settings_window::refresh));
     let ears = Arc::downgrade(&app);
     ui::set_front(move |f| {
         if let Some(app) = ears.upgrade() {

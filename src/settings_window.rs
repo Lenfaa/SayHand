@@ -161,6 +161,7 @@ pub fn show(what: &str) {
         "pay-deepseek" => "https://platform.deepseek.com/top_up",
         "pay-api" => "https://platform.openai.com/settings/organization/billing/overview",
         "usage" => chatgpt::USAGE,
+        "release" => crate::newest::LATEST,
         "webview2" => "https://developer.microsoft.com/microsoft-edge/webview2/",
         _ => return,
     };

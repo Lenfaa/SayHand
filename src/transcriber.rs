@@ -192,7 +192,8 @@ impl Transcriber {
             Some(h) => h.address.strip_prefix("ws").map_or_else(|| h.address.clone(), |rest| format!("http{rest}")),
             None => at(&self.to.url, "models"),
         };
-        let _ = self.http.get(there).send().await;
+        let papers = crate::wire::Talk::begin().papers(&there);
+        let _ = self.http.get(there).headers(papers).send().await;
     }
 
     /// All that was said, in one text. An error means that nothing of it is known, however many pieces came through.

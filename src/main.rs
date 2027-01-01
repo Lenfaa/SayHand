@@ -239,8 +239,8 @@ async fn authorize(cfg: &config::Config) -> Result<Auth> {
 
 /// Why the user's own service cannot be used, in a way that `trouble` understands. `what`: which of the two it is.
 fn refused(what: &str, r: probe::Refusal) -> anyhow::Error {
-    let code = match r {
-        probe::Refusal::Key => "HTTP 401 ",
+    let code = match &r {
+        probe::Refusal::Key(_) => "HTTP 401 ",
         probe::Refusal::Money => "HTTP 402 ",
         probe::Refusal::Busy => "HTTP 503 ",
         _ => "",

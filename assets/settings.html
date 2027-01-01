@@ -155,8 +155,10 @@ input::-ms-reveal{display:none}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px;flex:none}
 .go.plain.sure{color:var(--bad)}
 .none{margin:12px 0 0 2px;font-size:13px;color:var(--sub)}
-.got{display:flex;gap:9px;align-items:flex-start;margin:16px 0 0;font-size:15px;line-height:1.55;animation:up .32s var(--out)}
+/* whatever a service says may be long: then it can be scrolled, and the buttons stay where they are */
+.got{display:flex;gap:9px;align-items:flex-start;margin:16px 0 8px;font-size:15px;line-height:1.55;flex:0 1 auto;min-height:47px;overflow-y:auto;overflow-wrap:anywhere;user-select:text;cursor:text;animation:up .32s var(--out)}
 .got span:first-child{flex:none;margin-top:3px}
+.got span:last-child{min-width:0}
 .got.no{color:var(--bad)}
 .why{margin:10px 0 0;font-size:15px;line-height:1.6;color:var(--sub);white-space:pre-line}
 .line1{margin:6px 0 0;text-align:center;font-size:14px;line-height:1.55;color:var(--sub);white-space:pre-line}

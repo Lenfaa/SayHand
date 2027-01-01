@@ -3,7 +3,7 @@
 use super::*;
 use crate::conversation::Line;
 use crate::memory::Memory;
-use crate::wire::tests::{Asked, Reply, service, stream as lines};
+use crate::wire::tests::{Asked, Reply, as_opencode, service, stream as lines};
 use crate::wire::{Format, Manner, Places, Service};
 use std::sync::Mutex;
 
@@ -518,4 +518,40 @@ async fn whoever_names_nothing_is_told_again_after_it_has_learned_it() {
         _ => None,
     }).collect();
     assert_eq!(seen, ["told", "told", "pressed", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
+}
+
+/// The same service, as if it were OpenCode.
+fn at_opencode(r: &mut Rig) {
+    let v = r.a.vision.clone();
+    let service = v.line.as_ref().unwrap().service().unwrap();
+    let (url, path) = service.address.split_once("/v1/").unwrap();
+    let (http, there) = as_opencode(url);
+    let same = Service::new(&format!("{there}/v1/{path}"), service.manner(), (service.places, service.large), service.thinks, 100);
+    let line = Line::telling_all(v.provider.clone(), v.auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(same)));
+    r.a.vision = Arc::new(Vision { http, line: Some(line), ..(*v).clone() });
+}
+
+/// From the first word to the note about it: every question says to which conversation it belongs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opencode_can_tell_the_conversations_apart() {
+    let mut r = held("own-opencode", None);
+    r.a.kept = Kept::new(Some(Memory::at(&r.dir.join("kept"), 7)));
+    let script = vec![on("保存图标", true, 500, 500), calls(&[("point", json!({"x": 600, "y": 500}))]), clicks(&[(100, 300), (200, 300), (300, 300), (400, 300), (500, 300)]), done(), calls(&[("change", json!({"remove": [], "add": []}))]), done()];
+    let asked = own(&mut r, Places::Thousandths, script, says("填好了三家的报价。")).await;
+    at_opencode(&mut r);
+    r.type_in("存一下，再把三家的报价填进表里");
+    r.until("the end", |r| r.a.task.finished.is_some()).await;
+    r.a.end_task("完成");
+    r.until("the note", |r| !r.a.kept.pending()).await;
+    let of = |all: &[Asked], main: bool| -> Vec<String> {
+        all.iter().filter(|a| a.body["tools"].as_array().is_some_and(|t| t.len() > 3) == main).map(|a| a.talk().to_string()).collect()
+    };
+    let all = asked.lock().unwrap().clone();
+    assert!(all.iter().all(|a| a.path.starts_with("/zen/go/v1/") && a.talk().len() == 32 && a.header("user-agent").is_some_and(|n| n.starts_with("sayhand/"))), "{:?}", all.iter().map(|a| &a.head).collect::<Vec<_>>());
+    let (work, aside) = (of(&all, true), of(&all, false));
+    assert!(work.len() == 3 && work.iter().all(|t| *t == work[0]), "one conversation: {work:?}\n{}", r.written());
+    // whether it takes a plan, the enlarged look, what the user has said and what was done
+    assert_eq!(aside.len(), 4, "{}", r.written());
+    let apart: std::collections::HashSet<_> = aside.iter().chain(&work).collect();
+    assert_eq!(apart.len(), 5, "each of them stands for itself: {aside:?} {work:?}");
 }

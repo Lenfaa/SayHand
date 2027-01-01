@@ -12,7 +12,7 @@ use crate::memory::{self, Change};
 use crate::conversation::{Answer, Line, ONCE, as_sent, post};
 use crate::prompts::{Case, Prompts};
 use crate::crops::{self, Limit, Strip, View, Whole};
-use crate::wire::{Answering, GRID, Places, Service, written};
+use crate::wire::{Answering, GRID, Places, Service, Talk, written};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use futures_util::StreamExt;
@@ -483,10 +483,10 @@ impl Vision {
         self.send_by(&self.provider, body).await
     }
 
-    /// The same for a service with a language of its own.
+    /// The same for a service with a language of its own. Nothing goes on from it, so it is a conversation by itself.
     async fn send_own(&self, s: &Service, body: &Value) -> Result<Pieces> {
         let auth = self.auth.header().await?;
-        Ok(Pieces::Own(Box::new(s.ask(&self.http, Some(&auth), |m| m.whole(body).to_string().into()).await?)))
+        Ok(Pieces::Own(Box::new(s.ask(&self.http, Some(&auth), &Talk::begin(), |m| m.whole(body).to_string().into()).await?)))
     }
 
     /// Ask a question and wait for the whole answer.

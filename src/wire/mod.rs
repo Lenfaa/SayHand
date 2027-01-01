@@ -25,8 +25,10 @@ use std::time::Duration;
 mod chat;
 mod messages;
 mod responses;
+mod talk;
 #[cfg(test)]
 pub mod tests;
+pub use talk::Talk;
 
 /// The beginning of the id of a call the model never made as one: it has written it down as text. What became of it is told as text, too.
 pub const WRITTEN: &str = "written_";
@@ -346,8 +348,8 @@ impl Manner {
         r.header("x-api-key", key)
     }
 
-    pub async fn post(&self, http: &reqwest::Client, address: &str, auth: Option<&HeaderValue>, body: Bytes) -> reqwest::Result<reqwest::Response> {
-        self.signed(http.post(address), auth).header(CONTENT_TYPE, "application/json").body(body).send().await
+    pub async fn post(&self, http: &reqwest::Client, address: &str, auth: Option<&HeaderValue>, talk: &Talk, body: Bytes) -> reqwest::Result<reqwest::Response> {
+        self.signed(http.post(address), auth).headers(talk.papers(address)).header(CONTENT_TYPE, "application/json").body(body).send().await
     }
 }
 
@@ -408,10 +410,10 @@ impl Service {
     }
 
     /// Ask. `question`: as it is written in this manner. Services change: what one turns down by name today is left out from then on.
-    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, question: impl Fn(&Manner) -> Bytes) -> Result<Answering> {
+    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, talk: &Talk, question: impl Fn(&Manner) -> Bytes) -> Result<Answering> {
         let mut m = self.manner();
         loop {
-            let r = m.post(http, &self.address, auth, question(&m)).await?;
+            let r = m.post(http, &self.address, auth, talk, question(&m)).await?;
             let status = r.status();
             if status.is_success() {
                 *self.manner.lock().unwrap() = m.clone();
@@ -429,7 +431,7 @@ impl Service {
     pub async fn warm(&self, http: &reqwest::Client) {
         if let Ok(mut url) = Url::parse(&self.address) {
             url.set_path("/");
-            let _ = http.get(url).send().await;
+            let _ = http.get(url).headers(Talk::begin().papers(&self.address)).send().await;
         }
     }
 }

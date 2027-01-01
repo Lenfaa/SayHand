@@ -7,7 +7,7 @@ const WAIT: Action = Action::Wait { on: WaitFor::Screen };
 /// The model has clicked and waits for what comes of it, and that is being asked about: the question is the older one of two.
 fn after_a_click(name: &str) -> (Rig, u64) {
     let mut r = rig(name);
-    (r.a.cfg.model.max_parallel, r.a.cfg.model.ultra) = (1, true);
+    r.a.cfg.model.max_parallel = 1;
     r.hear("点开那个菜单");
     let id = r.flight();
     r.answers(id, vec![CLICK, WAIT]);
@@ -130,7 +130,7 @@ async fn a_picture_stays_large_for_a_while() {
                 ("Screen now", vec![("done", json!({}))]),
             ]))
             .await;
-        (r.a.cfg.model.max_parallel, r.a.cfg.model.ultra, r.a.cfg.model.afresh, r.a.cfg.model.stay_large) = (1, true, false, stay);
+        (r.a.cfg.model.max_parallel, r.a.cfg.model.afresh, r.a.cfg.model.stay_large) = (1, false, stay);
         r.hear("一行一行地看过去");
         r.until("the end", |r| r.a.task.finished.is_some()).await;
         let mut all = vec![];

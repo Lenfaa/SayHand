@@ -46,7 +46,7 @@ impl Agent {
         let Some(a) = self.acting.as_ref().filter(|_| matches!(why, Reason::Speech | Reason::Silence | Reason::Between)) else { return false };
         // nobody says when a sentence begins or ends
         let ours = !self.whole() && self.task.for_us;
-        let free = self.marking.is_none() && self.confirm.is_none() && self.paused.is_none() && self.turning().is_none() && !self.guess_stands();
+        let free = self.marking.is_none() && self.confirm.is_none() && self.paused.is_none() && self.turning().is_none();
         let more = !a.closed && self.flights.contains_key(&a.flight) || a.queue.iter().any(|q| !matches!(q.action, Action::Pause { .. } | Action::Wait { .. }));
         // one question about the same words is enough
         let asked = self.flights.values().any(|f| f.between.is_some() && !f.hedged && f.known.heard == self.task.heard.len());
@@ -95,7 +95,7 @@ impl Agent {
                 a if aside(&a.name()) || a.is_mark() || matches!(a, Action::Pause { .. }) => None,
                 a => {
                     let a = a.clone().with_points(|p| f.basis.frame.to_desktop(p.0, p.1, size));
-                    Some(if b.next.iter().any(|n| guessing::alike(n, &a)) { Verdict::GoesOn("the same steps again") } else { Verdict::Else })
+                    Some(if b.next.iter().any(|n| alike(n, &a)) { Verdict::GoesOn("the same steps again") } else { Verdict::Else })
                 }
             },
             // it wanted to do something, and is to hear why that did not work

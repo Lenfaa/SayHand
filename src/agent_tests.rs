@@ -8,8 +8,6 @@ use crate::prompts::Case;
 use crate::action::ACT;
 use crate::displays::View;
 use serde_json::Value;
-#[path = "along_tests.rs"]
-mod along_tests;
 #[path = "beside_tests.rs"]
 mod beside_tests;
 #[path = "word_by_word_tests.rs"]
@@ -2365,7 +2363,6 @@ fn with_a_hand_on(r: &mut Rig, desktop: &str, closer: Option<crate::executor::Cl
         behind: 0,
         grip: Default::default(),
         search: false,
-        eager: None,
         short: false,
         closer,
         look: None,

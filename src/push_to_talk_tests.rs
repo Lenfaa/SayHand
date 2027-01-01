@@ -1,6 +1,5 @@
 //! The user holds a key to talk, or types: what is asked, what waits, and what a provider that remembers nothing gets to read.
 use super::*;
-use crate::agent::guessing::{GuessEv, Guesser, in_a_number};
 use crate::auth::Auth;
 use crate::config::{Api, Provider, Transcribe};
 use crate::transcriber::{Transcriber, tests as service};
@@ -973,7 +972,7 @@ fn deepseek(r: &mut Rig, url: String) {
     let provider = Provider { url: url.clone(), ..cfg.provider.clone() };
     let line = crate::conversation::Line::telling_all(provider.clone(), Auth::Key(Key::fake("test")), r.a.log.clone(), crate::vision::client().unwrap());
     let old = r.a.vision.clone();
-    let case = Case { small: false, parts: true, twice: true, whole: true, ..old.case };
+    let case = Case { small: false, parts: true, twice: true, whole: true, short_wait: true, wipe_step: true, ..old.case };
     r.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider: provider.clone(), quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::DeepSeek)), case, line: Some(line) });
     r.a.cfg = cfg;
     r.a.cfg.provider = provider;
@@ -1252,110 +1251,3 @@ async fn with_a_key_nothing_changes_when_tasks_decide_who_listens() {
 mod own_service_tests;
 #[path = "opens_once_tests.rs"]
 mod opens_once_tests;
-
-/// With somebody who guesses while the user talks. Returns the guesses that are awaited after "切换到" and "切换到 demo".
-fn guessed(r: &mut Rig) -> (u64, u64, u64) {
-    r.a.cfg.model.ultra = true;
-    r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-    r.a.guesser = Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log);
-    let talk = r.press();
-    let mut asked = |words: &str| {
-        r.so_far(talk, words);
-        r.a.guesser.as_ref().unwrap().newest().expect("it is asked")
-    };
-    let (first, second) = (asked("切换到"), asked("切换到 demo"));
-    assert!(second > first);
-    r.a.on_guess(first, GuessEv::Line("now: click 100 50".into()));
-    assert_eq!(r.presses().len(), 1, "four more letters that take nothing back");
-    (talk, first, second)
-}
-
-#[tokio::test]
-async fn whoever_has_heard_more_adds_steps_to_a_guess() {
-    let mut r = held("guess-more", None);
-    let (talk, _, second) = guessed(&mut r);
-    r.a.on_guess(second, GuessEv::Line("now: click 101 50; click \"demo-app\"".into()));
-    r.so_far(talk, "切换到 demo app这个");
-    r.hands_done(true);
-    assert_eq!(r.presses(), ["click_text(\"demo-app\")"], "without a question in between");
-    // the same again is nothing new, and something else is not mixed in
-    let third = r.a.guesser.as_ref().unwrap().newest().unwrap();
-    r.a.on_guess(third, GuessEv::Line("now: click 101 50; click \"demo-app\"".into()));
-    r.a.on_guess(third, GuessEv::Line("now: click 700 50; click \"demo-app\"; key enter".into()));
-    r.so_far(talk, "切换到 demo app这个项目吧");
-    r.hands_done(true);
-    assert!(r.presses().is_empty());
-}
-
-#[tokio::test]
-async fn a_guess_goes_on_after_its_first_step_too() {
-    let mut r = held("guess-late", None);
-    let (talk, _, second) = guessed(&mut r);
-    r.hands_done(true);
-    assert_eq!(r.presses().len(), 0);
-    r.a.on_guess(second, GuessEv::Line("now: click 101 50; click \"demo-app\"".into()));
-    r.so_far(talk, "切换到 demo app这个");
-    assert_eq!(r.presses(), ["click_text(\"demo-app\")"]);
-}
-
-#[test]
-fn a_number_may_go_on() {
-    let is = in_a_number;
-    for (a, b) in [("乘以四", "十六"), ("下午三点", "半"), ("改成2", "0美元"), ("三", "点"), ("一百", "二十八")] {
-        assert_eq!(is(a, b), (false, true), "{a} {b}");
-    }
-    for a in ["乘以四", "下午三点", "改成 20", "一百。"] {
-        assert_eq!(is(a, ""), (true, false), "{a}");
-    }
-    for (a, b) in [("点一", "下左边"), ("四十六", "，然后"), ("打开计算器", "二"), ("用量", ""), ("改成二十", "美元"), ("", "二十")] {
-        assert_eq!(is(a, b), (false, false), "{a} {b}");
-    }
-}
-
-#[tokio::test]
-async fn half_a_number_is_not_worked_with() {
-    let step = || GuessEv::Line("now: click 100 50; type 128*4".into());
-    let start = |name: &str| {
-        let mut r = held(name, None);
-        r.a.cfg.model.ultra = true;
-        r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-        r.a.guesser = Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log);
-        let talk = r.press();
-        r.so_far(talk, "算一百二十八乘以四");
-        let id = r.a.guesser.as_ref().unwrap().newest().unwrap();
-        (r, talk, id)
-    };
-    // what is guessed is on its way while the number goes on, or was there before
-    let (mut r, talk, id) = start("guess-number");
-    r.so_far(talk, "算一百二十八乘以四十六");
-    r.a.on_guess(id, step());
-    assert!(r.presses().is_empty(), "two more letters, but of the same number");
-    let (mut r, talk, id) = start("guess-number-before");
-    r.a.on_guess(id, step());
-    r.so_far(talk, "算一百二十八乘以四十六");
-    assert!(r.presses().is_empty());
-    // the number is over
-    let (mut r, talk, id) = start("guess-number-over");
-    r.a.on_guess(id, step());
-    r.so_far(talk, "算一百二十八乘以四，写下来");
-    assert_eq!(r.presses().len(), 1);
-}
-
-#[test]
-fn without_guessing_the_rest_stays() {
-    let mut r = held("guess-off", None);
-    r.a.cfg.model.ultra = true;
-    r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-    r.a.cfg.model.guess = false;
-    assert!(Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log).is_none() && r.a.cfg.ultra());
-}
-
-#[tokio::test]
-async fn a_change_of_mind_ends_a_guess() {
-    let mut r = held("guess-turned", None);
-    let (talk, _, second) = guessed(&mut r);
-    r.a.on_guess(second, GuessEv::Line("now: click 101 50; click \"demo-app\"".into()));
-    r.so_far(talk, "切换到 demo不对，先别动");
-    r.hands_done(true);
-    assert!(r.presses().is_empty());
-}

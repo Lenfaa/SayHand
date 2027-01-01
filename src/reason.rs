@@ -51,8 +51,6 @@ pub(super) enum Reason {
     Lost,
     /// A look at texts that were meant to stay, some time after everything is done: does the user still need them?
     Tidy,
-    /// Nobody was asked: the model knew it already while the user was speaking, see `guessing`.
-    Guess,
 }
 
 impl Reason {
@@ -82,7 +80,6 @@ impl Reason {
             Self::Clicked => "user clicked",
             Self::Lost => "target lost",
             Self::Tidy => "tidy up",
-            Self::Guess => "guess",
         }
     }
 

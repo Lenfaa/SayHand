@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use toml::{Table, Value};
 
 macro_rules! section {
@@ -100,14 +99,19 @@ section!(App { language: Language = Language::Auto, proxy: String = String::new(
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
-section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
+section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [80.0, 110.0, 200.0], in_a_row_ms: Way = [60.0, 90.0, 160.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
-    provider: String = OPENAI.into(), session: bool = true, film: bool = true, ultra: bool = false, guess: bool = true, stay_large: u32 = 2, afresh: bool = true, max_parallel: usize = 1, hedge_ms: u64 = 2500,
+    provider: String = OPENAI.into(), session: bool = true, film: bool = true, stay_large: u32 = 2, afresh: bool = true, max_parallel: usize = 1, hedge_ms: u64 = 2500,
     /// Only in files of an earlier version. It means nothing any more: a mark in front of the rules that led to another machine.
     #[allow(dead_code)]
     way: String = String::new(),
-    /// The same: it also guessed in the middle of a task, whenever nobody was at work.
+    /// The same: whether everything was done for the shortest time. It always is.
+    #[allow(dead_code)]
+    ultra: bool = true,
+    /// The same: it guessed what is wanted while the user was still talking, and also in the middle of a task.
+    #[allow(dead_code)]
+    guess: bool = false,
     #[allow(dead_code)]
     guess_on: bool = false,
 });
@@ -179,7 +183,7 @@ impl Api {
     /// How it has to be treated. Whoever adds a service fills in one more of these.
     pub const fn traits(self) -> Traits {
         match self {
-            Self::OpenAi => Traits { remembers: true, stores: true, aims: true, exact: true, one_call: true, looks_early: true, ultra: true, near_is_small: false, tells_of_one: true },
+            Self::OpenAi => Traits { remembers: true, stores: true, aims: true, exact: true, near_is_small: false, tells_of_one: true },
             Self::DeepSeek => Traits { near_is_small: true, ..UNKNOWN },
             Self::Custom => UNKNOWN,
         }
@@ -197,13 +201,6 @@ pub struct Traits {
     pub aims: bool,
     /// Writes no steps but those there are, in the form that was described. Any other may be told that a step could not be read.
     pub exact: bool,
-    /// Makes one function call an answer, whatever it is told: 300 of 312 times it did nothing but wipe its marks, and was asked once more for the
-    /// rest. So wiping is one of the steps of `act` there. The others wipe with a function of its own and go on in the same answer.
-    pub one_call: bool,
-    /// Gets to see early what a step opens or loads, see `Config::looks_early`.
-    pub looks_early: bool,
-    /// Is quick enough to be asked for the shortest time, see `guessing`.
-    pub ultra: bool,
     /// What it presses in a row close together is taken for small, whatever it says about that.
     pub near_is_small: bool,
     /// Tells of one model alone. Any other has only the list of all of them.
@@ -212,7 +209,7 @@ pub struct Traits {
 
 /// Nothing is taken for granted.
 const UNKNOWN: Traits =
-    Traits { remembers: false, stores: false, aims: false, exact: false, one_call: false, looks_early: false, ultra: false, near_is_small: false, tells_of_one: false };
+    Traits { remembers: false, stores: false, aims: false, exact: false, near_is_small: false, tells_of_one: false };
 
 /// What pays for the requests to the model.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -320,7 +317,7 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), tier: s("fast"), small_height: 600, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, keep_tokens: 32_000,
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), tier: s("fast"), small_height: 600, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, keep_tokens: 20_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             Api::DeepSeek => Self {
@@ -407,7 +404,7 @@ impl Budget {
         if self.daily_usd > 0.0 || self.total_usd > 0.0 { self.clone() } else { Self { daily_usd: 3.0, total_usd: 0.0 } }
     }
 }
-section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
+section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 100, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
 section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
 
@@ -649,43 +646,22 @@ impl Config {
         })
     }
 
-    /// Everything is done for the shortest time, see `guessing`.
-    pub fn ultra(&self) -> bool {
-        self.model.ultra && self.provider.api.traits().ultra
-    }
-
-    /// After a picture in full size the model has asked for, so many more are sent like that without being asked for.
-    pub fn stays_large(&self) -> u32 {
-        if self.ultra() { self.model.stay_large } else { 0 }
-    }
-
-    /// With `ultra` whatever has been left as the program is delivered becomes quicker; what the user has chosen stays.
+    /// A file of an earlier version has every value in it as it was delivered then. What the user has never touched becomes quicker with the
+    /// program; what they have chosen stays.
     fn hurry(&mut self) {
-        if !self.ultra() {
-            return;
-        }
         fn instead<T: PartialEq>(now: &mut T, delivered: T, quick: T) {
             if *now == delivered {
                 *now = quick;
             }
         }
         let (mouse, screen) = (Mouse::default(), Screen::default());
-        instead(&mut self.mouse.fast_ms, mouse.fast_ms, [80.0, 110.0, 200.0]);
-        instead(&mut self.mouse.in_a_row_ms, mouse.in_a_row_ms, [60.0, 90.0, 160.0]);
-        instead(&mut self.screen.quiet_ms, screen.quiet_ms, 100);
-        // every answer takes longer with a longer conversation; with 9000 it forgets what it has read
-        instead(&mut self.provider.keep_tokens, 32000, 20000);
-    }
-
-    /// What a step opens or loads is looked at early. DeepSeek waits in a way of its own.
-    pub fn looks_early(&self) -> bool {
-        self.provider.api.traits().looks_early
-    }
-
-    /// So long it may take after a step that opens or loads something until the first change is to be seen. What comes later than that is noticed
-    /// all the same, and asked about anew. None: as long as the model has been told.
-    pub fn first_look(&self) -> Option<Duration> {
-        (!self.looks_early()).then(|| Duration::from_millis(self.screen.first_change_ms))
+        instead(&mut self.mouse.fast_ms, [180.0, 260.0, 520.0], mouse.fast_ms);
+        instead(&mut self.mouse.in_a_row_ms, [110.0, 170.0, 320.0], mouse.in_a_row_ms);
+        instead(&mut self.screen.quiet_ms, 150, screen.quiet_ms);
+        // every answer takes longer with a longer conversation; with 9000 it forgets what it has read. The others get larger pictures
+        if self.provider.api == Api::OpenAi {
+            instead(&mut self.provider.keep_tokens, 32000, Provider::default().keep_tokens);
+        }
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed. Otherwise the microphone is always open.
@@ -1032,7 +1008,7 @@ mod tests {
     /// How often, how many at a time and how early is the same for everybody. What differs between them is what they are, or makes them hit.
     #[test]
     fn everybody_is_asked_in_the_same_way() {
-        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.model.afresh, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms);
+        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.model.afresh, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
         let all = [
             "",
             "[model]\nprovider = \"deepseek\"",
@@ -1040,9 +1016,8 @@ mod tests {
             "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"",
         ]
         .map(|t| read(t).unwrap());
-        assert!(all.iter().all(|c| values(c) == (true, 1, true, 2000, 700, 150) && c.provider.effort == "none"));
+        assert!(all.iter().all(|c| values(c) == (true, 1, true, 2000, 700, 100, [80.0, 110.0, 200.0]) && c.provider.effort == "none"));
         assert_eq!(all.each_ref().map(|c| c.provider.remembers()), [true, false, false, true]);
-        assert_eq!(all.each_ref().map(|c| c.first_look().map(|d| d.as_millis())), [None, Some(350), Some(350), None], "whoever is told how long to wait has a longer patience of its own");
         assert_eq!((all[0].provider.tier.as_str(), all[3].provider.name.as_str()), (FAST, "cheap"));
         // the command line may name another
         let cheap = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"";
@@ -1324,19 +1299,18 @@ mod tests {
     }
 
     #[test]
-    fn ultra_hurries_where_the_user_has_chosen_nothing() {
+    fn what_was_delivered_with_an_earlier_version_becomes_quicker() {
         let with = |text: &str| Config::parse(text, None).and_then(|c| c.settle(None)).unwrap();
         let is = |c: &Config| (c.mouse.fast_ms, c.mouse.in_a_row_ms, c.screen.quiet_ms, c.provider.keep_tokens);
-        let (calm, quick) = (([180.0, 260.0, 520.0], [110.0, 170.0, 320.0], 150, 32000), ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0], 100, 20000));
-        assert_eq!((is(&with("")), is(&Config::delivered())), (calm, calm));
-        assert_eq!(is(&with("[model]\nultra = true")), quick);
-        // the file that comes with the program has every value in it
-        assert_eq!(is(&with(&include_str!("../defaults/settings.toml").replace("ultra = false", "ultra = true"))), quick);
-        let own = with("[model]\nultra = true\n[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
+        let quick = ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0], 100, 20000);
+        assert_eq!((is(&with("")), is(&Config::delivered())), (quick, quick));
+        // that file had every value in it, and a line that means nothing any more
+        let old = "[mouse]\nfast_ms = [180, 260, 520]\nin_a_row_ms = [110, 170, 320]\n[screen]\nquiet_ms = 150\n[provider.openai]\nkeep_tokens = 32000\n[model]\n";
+        assert_eq!([with(old), with(&format!("{old}ultra = false")), with(&format!("{old}ultra = true"))].each_ref().map(is), [quick; 3]);
+        let own = with("[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
         assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
-        // others are not touched
-        let other = "[model]\nprovider = \"deepseek\"\n";
-        assert_eq!(is(&with(&format!("{other}ultra = true"))), is(&with(other)));
+        // the others are as quick, and remember more
+        assert_eq!(is(&with(&format!("{old}provider = \"deepseek\""))), (quick.0, quick.1, quick.2, 48000));
     }
 
     #[test]

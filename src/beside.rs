@@ -6,7 +6,7 @@ use super::*;
 impl Agent {
     /// With OpenAI the second one goes on from the same answer as the first, on a lane of its own. Whoever does not remember anything needs none.
     pub(super) fn keeps_both(&self) -> bool {
-        self.cfg.model.afresh && !self.one_lane() && (self.cfg.ultra() || !self.cfg.provider.remembers())
+        self.cfg.model.afresh && !self.one_lane()
     }
 
     /// Something has come of our own step since the picture was taken that is being thought about.
@@ -38,7 +38,7 @@ impl Agent {
         let Some(last) = last.next() else { return false };
         match e {
             ModelEv::Aim { x, y } => last.point().is_some_and(|p| close_by(p, frame.to_desktop(*x, *y, size))),
-            ModelEv::Call { action, .. } if guessing::alike(&action.clone().with_points(|p| frame.to_desktop(p.0, p.1, size)), last) => {
+            ModelEv::Call { action, .. } if alike(&action.clone().with_points(|p| frame.to_desktop(p.0, p.1, size)), last) => {
                 // what it wants after that relies on it
                 (f.got, f.used) = (true, true);
                 self.log.ev("ignored", json!({"id": id, "action": action.name(), "again": true}));

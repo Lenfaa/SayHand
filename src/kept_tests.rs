@@ -104,7 +104,6 @@ async fn preferences_are_told_once_and_again_when_they_change() {
     }
     // none is something to be told, too
     assert_eq!(r.a.preferences_news("多说几句"), "");
-    assert_eq!(r.a.preferences_for_a_guess(), "他自己定的习惯，一直算数：\n- 多说几句\n");
     m.set_preferences("").unwrap();
     r.a.look_up_what_is_kept();
     assert!(r.a.preferences_news("多说几句").contains("no longer count") && r.a.preferences_text().is_empty() && r.a.preferences_news("").is_empty());

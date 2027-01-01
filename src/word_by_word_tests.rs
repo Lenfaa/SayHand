@@ -1,7 +1,6 @@
 //! An open microphone, where the words come while they are being said: what goes over the line, when a sentence is taken for all of
 //! it, and what is done with the words.
 use super::*;
-use crate::agent::guessing::{GuessEv, Guesser};
 use crate::config::Api;
 use crate::transcriber::{Transcriber, tests as service};
 use crate::voice::tests::noise;
@@ -549,128 +548,6 @@ async fn a_fraction_of_a_second_after_the_voice_the_model_is_asked() {
     assert_eq!((heard.as_str(), looking(&r)), ("打开浏览器", 1), "at {at} ms");
     assert!((2200..2700).contains(&at), "{at}");
     assert!(r.a.written, "and later on it is certain");
-}
-
-#[tokio::test]
-async fn it_is_guessed_from_the_letters_but_not_among_others() {
-    let ready = |name: &str| {
-        let mut r = open(name);
-        (r.a.cfg.model.max_parallel, r.a.cfg.model.ultra) = (1, true);
-        r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-        r.a.guesser = Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log);
-        r
-    };
-    let newest = |r: &Rig| r.a.guesser.as_ref().unwrap().newest();
-    let mut r = ready("letters-now");
-    r.letters(&["帮我", "打开记事本"]);
-    let id = newest(&r).expect("nobody has to say first that it is for us");
-    r.a.on_guess(id, GuessEv::Line("now: open 记事本".into()));
-    r.letters(&["然后写"]);
-    assert_eq!(r.presses(), ["open_app(\"记事本\")"], "while he is still speaking");
-    let mut r = ready("letters-end");
-    let ended = r.letters(&["打开记事本"]);
-    let id = newest(&r).unwrap();
-    r.a.on_guess(id, GuessEv::Line("end: open 记事本".into()));
-    assert!(r.presses().is_empty());
-    r.pause(ended);
-    assert_eq!(r.presses(), ["open_app(\"记事本\")"], "the pause is known, and nobody waits once more");
-    let mut r = ready("letters-none");
-    for s in ["他昨天就到了", "我妈说的", "真的假的"] {
-        r.sentence(s);
-        let id = r.flight();
-        r.answers(id, vec![nothing_to_do()]);
-    }
-    assert!(r.a.among_others());
-    let before = newest(&r);
-    r.a.task.last_heard -= Duration::from_secs(2);
-    r.letters(&["你把记事本", "打开看看"]);
-    assert_eq!(newest(&r), before);
-}
-
-/// Whoever guesses knows only a little of what was said before, and that has to be the last of it.
-#[tokio::test]
-async fn do_nothing_for_now_counts_for_whoever_guesses_as_well() {
-    let ready = |name: &str| {
-        let mut r = open(name);
-        (r.a.cfg.model.max_parallel, r.a.cfg.model.ultra) = (1, true);
-        r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-        r.a.guesser = Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log);
-        r
-    };
-    let newest = |r: &Rig| r.a.guesser.as_ref().unwrap().newest();
-    let mut r = ready("still-heard");
-    for s in ["前面说的那些跟这个没有关系".repeat(16), "下面我念几句话，你什么都别做".into()] {
-        r.sentence(&s);
-        let id = r.flight();
-        r.answers(id, vec![nothing_to_do()]);
-    }
-    r.a.task.last_heard -= Duration::from_secs(2);
-    r.letters(&["打开记事本"]);
-    let kept = r.kept();
-    let asked = kept.lines().rfind(|l| l.contains("\"ev\":\"guess\"")).expect("it is asked");
-    assert!(asked.contains("你什么都别做") && asked.contains("他说到现在的话：打开记事本"), "{asked}");
-    // it is agreed on, and whoever knows everything has just found nothing to do: then a guess does nothing
-    let mut r = ready("still-agreed");
-    r.sentence("下面我念几句话，你什么都别做");
-    let id = r.flight();
-    r.answers(id, vec![Action::Task { name: Some("听写测试".into()), lasting: true }, nothing_to_do()]);
-    r.sentence("把周三的会改到周五");
-    let id = r.flight();
-    r.answers(id, vec![nothing_to_do()]);
-    assert!(r.a.task.lasting && r.a.keeps_still && r.a.flights.is_empty());
-    let before = newest(&r);
-    r.a.task.last_heard -= Duration::from_secs(2);
-    r.letters(&["打开", "记事本"]);
-    assert_eq!(newest(&r), before);
-    // a step that is done for it shows that something is wanted again
-    let ended = r.letters(&["吧"]);
-    r.pause(ended);
-    let id = r.flight();
-    r.answers(id, vec![Action::Click { x: 100, y: 100 }]);
-    assert!(!r.a.keeps_still);
-}
-
-#[tokio::test]
-async fn nobody_guesses_on_after_three_answers_without_a_step() {
-    let ready = |name: &str| {
-        let mut r = open(name);
-        (r.a.cfg.model.max_parallel, r.a.cfg.model.ultra) = (1, true);
-        r.a.cfg.provider.url = "http://127.0.0.1:9/".into();
-        r.a.guesser = Guesser::new(&r.a.cfg, &r.a.vision, &r.a.log);
-        r
-    };
-    let newest = |r: &Rig| r.a.guesser.as_ref().unwrap().newest().unwrap();
-    let says = |r: &mut Rig, line: &str| {
-        let id = newest(r);
-        r.a.on_guess(id, GuessEv::Line(line.into()));
-        r.a.on_guess(id, GuessEv::Over { ms: 300, usd: 0.0 });
-        id
-    };
-    let mut r = ready("vain-row");
-    let mut last = 0;
-    // the first two are too short to say anything about the sentence
-    for (bit, line) in [("我想", "none"), ("知道", "none"), ("一下", "none"), ("今天", "end: answer"), ("的", "none")] {
-        r.letters(&[bit]);
-        let id = says(&mut r, line);
-        assert!(id > last, "{bit}");
-        last = id;
-    }
-    let ended = r.letters(&["天气", "怎么样"]);
-    assert_eq!(newest(&r), last, "not in this sentence any more");
-    r.pause(ended);
-    r.letters(&["打开记事本"]);
-    assert!(newest(&r) > last, "but in the next one");
-    // one that names a step in between, or one that is not answered at all, is no reason to give up
-    let mut r = ready("vain-between");
-    for (bit, line) in [("你现在帮我把", "none"), ("那个", "none"), ("打开", "name: click"), ("就是", "none"), ("叫做", "none")] {
-        r.letters(&[bit]);
-        says(&mut r, line);
-    }
-    r.letters(&["买菜"]);
-    let id = newest(&r);
-    r.a.on_guess(id, GuessEv::Failed("offline".into()));
-    r.letters(&["清单的"]);
-    assert!(newest(&r) > id);
 }
 
 #[tokio::test]

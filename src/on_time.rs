@@ -81,7 +81,6 @@ impl Agent {
         self.show(now);
         self.hears_the_news();
         self.work_in();
-        self.guess_ahead();
         self.keeps_to_the_display();
         self.plays_a_touch();
         // whoever is speaking has not paused, although the words are not here yet
@@ -287,7 +286,7 @@ impl Agent {
         let looks = self.task.silence_looks;
         // it was known that these were all the words when they were asked about
         let asked = self.flights.values().any(|f| !f.used && f.known.heard == self.task.heard.len());
-        if !self.all_there() && !asked && !self.speaks_on() && looks < SILENCE_LOOKS && quiet >= self.pause_after_words() {
+        if !self.all_there() && !asked && looks < SILENCE_LOOKS && quiet >= self.pause_after_words() {
             self.task.silence_looks += 1;
             // among people who talk to each other nothing has been decided about these words yet, and this look is what they were left for
             if self.among_others() && self.task.for_us {
@@ -351,10 +350,6 @@ impl Agent {
             // a line that was lost or is too old is made anew before it is needed
             if let Some(l) = self.line().filter(|l| l.number().is_none()) {
                 l.open();
-            }
-            // without a key nobody says beforehand that somebody is about to speak
-            if let Some(g) = self.guesser.as_ref().filter(|_| !self.whole()) {
-                g.open();
             }
             if let Some(why) = self.vision.auth.plan().and_then(|p| p.stopped()) {
                 // never on to an API key by itself: that would cost money the user has not agreed to

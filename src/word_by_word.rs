@@ -8,7 +8,7 @@
 //!
 //! Whom it was meant for nobody says beforehand. The model at work sees the words, what was said before, and the screen, and does nothing if it
 //! was not for us. When it has found nothing to do several times in a row, people are talking to each other: until it does something again
-//! nobody guesses ahead, and it is asked only after a longer pause.
+//! it is asked only after a longer pause.
 use super::*;
 use crate::transcriber::Transcriber;
 use crate::voice::{self, Cut, Gate};
@@ -419,17 +419,15 @@ impl Agent {
     /// Nobody has spoken since `ended`, and these are most likely all the words.
     pub(super) fn on_pause(&mut self, ended: Instant) {
         self.task.last_heard = self.task.last_heard.max(ended);
-        self.guess_next_sentence();
         let t = &self.task;
         if t.heard.trim().is_empty() || t.unseen.is_none() {
-            return self.guess_settles();
+            return;
         }
         let others = self.among_others();
         self.log.ev("pause", json!({"after_last_word": ended.elapsed().as_millis() as u64, "among_others": others}));
         // whoever is not talking to us says a lot. The look after a longer pause is enough for that
         if !others {
             self.said_to_us(true);
-            self.guess_settles();
         }
     }
 }

@@ -6,6 +6,17 @@ const NO_YES: Duration = Duration::from_millis(900);
 /// The question before a risky step, on the screen.
 const QUESTION: &str = "confirm";
 
+/// What the question for a yes was decided on.
+#[derive(Clone)]
+pub(super) struct Asked {
+    pub t0: Instant,
+    pub task: u64,
+    pub heard: usize,
+    pub steps: usize,
+    pub basis: Basis,
+    pub size: (u32, u32),
+}
+
 impl Agent {
     pub(super) fn marks_there(&self) -> Vec<String> {
         self.ink.watch.seen().marks.into_iter().map(|m| m.id).filter(|id| id != QUESTION).collect()
@@ -19,7 +30,7 @@ impl Agent {
         }
     }
 
-    pub(super) fn start_confirm(&mut self, id: u64, call: String, what: String, asked: Option<(guessing::Asked, Vec<String>)>) {
+    pub(super) fn start_confirm(&mut self, id: u64, call: String, what: String, asked: Option<(Asked, Vec<String>)>) {
         self.interrupt();
         self.counter += 1;
         let step = self.counter as usize;
@@ -66,9 +77,26 @@ impl Agent {
         if let Some((mut a, _)) = ready {
             // the question itself was one more mark that came and went
             (a.heard, a.steps, a.basis.marks) = (self.task.heard.len(), self.task.steps.len(), self.ink.watch.rev());
-            self.as_an_answer(Reason::Agreed, &a, then);
+            self.as_an_answer(&a, then);
         } else if yes {
             self.ask(Reason::Agreed);
+        }
+    }
+
+    /// What was written down for a yes is done now, as if the model had just answered with it.
+    fn as_an_answer(&mut self, a: &Asked, steps: Vec<Action>) {
+        let id = self.next_id();
+        let t = &self.task;
+        let known = Known { task: t.id, heard: a.heard, steps: a.steps, frame: a.basis.frame.clone(), sharp: true, page: 0, back: vec![], open: t.open, whole: t.whole, awaits: false, rested: self.task.resting, clearing: false, base: None, preferences: self.preferences(), asked: a.t0 };
+        let mut f = Flight::new(Reason::Agreed, a.basis.clone(), known, None);
+        f.t0 = a.t0;
+        self.task.knew.insert(id, a.heard);
+        self.flights.insert(id, f);
+        for s in steps {
+            self.on_model(id, a.size, ModelEv::Call { action: s, call: String::new(), target: None });
+        }
+        if self.flights.remove(&id).is_some() {
+            self.flight_over(id, Reason::Agreed, None, None);
         }
     }
 

@@ -357,10 +357,7 @@ pub struct Executor {
     pub grip: Grip,
     /// Typing into the search of the start menu, which begins to search while it is still opening.
     pub search: bool,
-    /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here: the first
-    /// change is waited for so long and no longer.
-    pub eager: Option<Duration>,
-    /// Look early at what a step opens or loads.
+    /// Look early at what a step opens or loads: whatever comes later is asked about anew.
     pub short: bool,
     /// Every press is preceded by a look at the place. None: that is not wanted.
     pub closer: Option<Closer>,
@@ -979,7 +976,7 @@ impl Executor {
                 let (before, from) = (self.store.latest(), if self.follows { self.last_press } else { Instant::now() });
                 let s = Settle::after_a_step(self.settle.quiet, self.short);
                 let most = if let WaitFor::Again(ms) = on { Duration::from_millis(*ms) } else { s.max };
-                self.rest(gen_, from, Settle { first: self.eager.unwrap_or(s.first).min(most), max: s.max.min(most), ..s })?;
+                self.rest(gen_, from, Settle { first: s.first.min(most), max: s.max.min(most), ..s })?;
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
@@ -1519,7 +1516,6 @@ mod tests {
             behind: 0,
             grip: Grip::default(),
             search: false,
-            eager: None,
             short,
             closer,
             look: None,
@@ -2694,7 +2690,7 @@ mod tests {
         r.tx.send(Job::Aim { gen_: 1, x: 620, y: 10, basis: r.basis.clone() }).unwrap();
         let t = Instant::now();
         r.go(Action::Move { x: 620, y: 10 });
-        assert!((330..700).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+        assert!((150..500).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
     }
 
     #[test]

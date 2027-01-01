@@ -182,9 +182,6 @@ impl Agent {
     /// There is nobody to connect to, so the session is there at once.
     pub(super) fn open_whole(&mut self, s: &mut Session) {
         s.up = true;
-        if let Some(g) = &self.guesser {
-            g.open();
-        }
         self.fresh = self.opts.sim.is_none().then(Instant::now);
         if let Hearing::Held(Some(transcriber)) = &self.hearing {
             match transcriber.along(&self.ledger) {
@@ -316,7 +313,6 @@ impl Agent {
         let (id, since) = (self.talk_begins(false, held, None), Instant::now());
         let sound = sound(id);
         self.last_voice = since;
-        self.guess_begins();
         self.log.ev("talk", json!({"id": id}));
         let (tx, ledger, log, again) = (self.tx.clone(), self.ledger.clone(), self.log.clone(), self.unwritten.take());
         let key = keys::pretty(&self.cfg.hotkeys.talk);
@@ -389,7 +385,6 @@ impl Agent {
         self.take_in(&new, first, Some((ended, more)));
         self.task.unseen.get_or_insert(now);
         self.task.silence_looks = 0;
-        self.guess_on(&new);
         // word by word that would be a question for every word; there it goes by the pauses and by the time
         if !matches!(&self.hearing, Hearing::Held(Some(t)) if t.along(&self.ledger).is_none()) {
             return;
@@ -571,9 +566,7 @@ impl Agent {
         if !first && !letters(new) && (self.confirm.is_none() || stands) {
             return self.all_said(new);
         }
-        if !self.guess_stands() {
-            self.stand_still();
-        }
+        self.stand_still();
         self.take_in(new, first, None);
         if answers {
             if phrases::is_confirm(words) {
@@ -584,7 +577,6 @@ impl Agent {
             self.answer(false, "not confirmed: the user was saying something else when the question came up");
         }
         self.go_on_again();
-        self.guess_on(new);
         self.ask(Reason::Speech);
     }
 
@@ -602,9 +594,6 @@ impl Agent {
         }
         if self.confirm.is_some() || self.task.answered() && self.flights.is_empty() {
             // it has said something to all of it, and waits for an answer
-            return;
-        }
-        if self.guess_ends() {
             return;
         }
         let t = &self.task;

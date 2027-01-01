@@ -46,8 +46,6 @@ mod word_by_word;
 use open_mic::Talked;
 #[path = "overtaken.rs"]
 mod overtaken;
-#[path = "guessing.rs"]
-mod guessing;
 #[path = "in_between.rs"]
 mod in_between;
 #[path = "beside.rs"]
@@ -216,8 +214,6 @@ pub enum Ev {
     /// Whether somebody is speaking while the key is held, or what they said is not written down yet.
     Speaks(u64, bool),
     Typed(crate::console_input::Typed),
-    /// Something has come of a guess at what the user is about to want.
-    Guess(u64, guessing::GuessEv),
     /// The program goes on without this agent: with other settings, or not at all.
     Leave,
 }
@@ -921,6 +917,21 @@ fn close_by(p: (i32, i32), q: (i32, i32)) -> bool {
     (p.0 - q.0).abs() <= 16 && (p.1 - q.1).abs() <= 16
 }
 
+/// Both do the same at the same place.
+fn alike(a: &Action, b: &Action) -> bool {
+    let at = |s: &Action| match *s {
+        Action::Click { x, y } => Some((0, (x, y))),
+        Action::DoubleClick { x, y } => Some((1, (x, y))),
+        Action::RightClick { x, y } => Some((2, (x, y))),
+        _ => None,
+    };
+    match (at(a), at(b)) {
+        (Some((i, p)), Some((j, q))) => i == j && close_by(p, q),
+        (None, None) => a == b,
+        _ => false,
+    }
+}
+
 /// How long to wait before the `n`th try.
 fn later(n: u32) -> Duration {
     Duration::from_secs(1 << n.min(6)).min(RETRY_MOST)
@@ -996,7 +1007,7 @@ struct Confirm {
     /// The answer it comes from.
     flight: u64,
     /// What that was decided on and which marks were on the picture; None if something had come up that it did not know about.
-    asked: Option<(guessing::Asked, Vec<String>)>,
+    asked: Option<(consent::Asked, Vec<String>)>,
     /// What it has written down for a yes. It arrives after the question.
     then: Vec<Action>,
 }
@@ -1166,8 +1177,6 @@ pub struct Agent {
     warmed: Instant,
     /// What is kept about the user.
     kept: Kept,
-    /// Guesses while the user is still talking, if that is switched on.
-    guesser: Option<guessing::Guesser>,
 }
 
 pub struct Parts {
@@ -1210,7 +1219,6 @@ impl Agent {
         let drags: fn() -> bool = if opts.sim.is_some() || cfg!(test) { || false } else { || crate::input::real_buttons_held(&[]) };
         let (practice, off) = (!opts.execute && opts.sim.is_none(), !opts.autostart);
         let news = tx.clone();
-        let guesser = guessing::Guesser::new(&cfg, &vision, &log);
         let tracker = Tracker::start(store.clone(), ink.watch.clone(), move |n| news.send(Ev::Track(n)).is_ok());
         Self {
             practice,
@@ -1237,7 +1245,6 @@ impl Agent {
             put_off: None,
             fresh: None,
             flights: BTreeMap::new(),
-            guesser,
             head: None,
             tails: BTreeMap::new(),
             gone: BTreeMap::new(),
@@ -1423,7 +1430,6 @@ impl Agent {
             Ev::SoFar(id, s) => self.on_so_far(id, s),
             Ev::Speaks(id, more) => self.on_speaks(id, more),
             Ev::Typed(t) => self.on_typed(t),
-            Ev::Guess(id, e) => self.on_guess(id, e),
             Ev::Leave => {}
         }
         self.show_bar();
@@ -1668,7 +1674,6 @@ impl Agent {
             }
             AudioEv::Level(l) => {
                 self.monitor.level(l);
-                self.guess_hears(l);
                 let s = &mut self.mic_stats;
                 (s.0, s.2) = (s.0 + 1, s.2.max(l));
             }
@@ -1838,7 +1843,6 @@ impl Agent {
             }
         }
         self.log.ev("heard", json!({"text": self.log.private(text), "end_ms": end_ms}));
-        self.guess_along(text);
     }
 
     /// Of who has spoken nothing is known but the words, so they count as said to us. Whether there is anything to do is for the model at work to
@@ -1851,11 +1855,6 @@ impl Agent {
         self.take_up_again();
         if !self.go_on() || self.settled() {
             return; // nothing new was said since then
-        }
-        let idle = self.acting.is_none();
-        self.guess_for_us();
-        if idle && self.acting.is_some() {
-            return; // that was guessed already
         }
         let len = self.task.heard.len();
         if !whole || self.flights.values().any(|f| !f.used && f.known.heard == len) {
@@ -2059,7 +2058,7 @@ impl Agent {
         let under_way = self.acting.as_ref().and_then(|a| a.running).and_then(|id| self.task.steps.iter().position(|s| s.id == id));
         let since = self.head.as_ref().filter(|h| h.known.task == self.task.id).map_or(0, |h| h.known.heard);
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: under_way.unwrap_or(self.task.steps.len()), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: seen, open: self.task.open, whole: self.task.whole, awaits, rested, clearing: told || clearing, base: self.head.as_ref().map(|h| h.base), preferences: self.preferences(), asked: self.looked };
-        self.log.ev("ask", json!({"id": id, "why": why.name(), "heard": self.task.heard.chars().count(), "new": self.task.since(since).chars().count(), "after_last_word": self.task.last_heard.elapsed().as_millis() as u64, "images": images, "height": size.1, "stays_large": !small && (1..=self.cfg.stays_large()).contains(&self.sharp), "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": took})), "screen": frame.display + 1,
+        self.log.ev("ask", json!({"id": id, "why": why.name(), "heard": self.task.heard.chars().count(), "new": self.task.since(since).chars().count(), "after_last_word": self.task.last_heard.elapsed().as_millis() as u64, "images": images, "height": size.1, "stays_large": !small && (1..=self.cfg.model.stay_large).contains(&self.sharp), "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": took})), "screen": frame.display + 1,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display, self.keys_elsewhere());
         self.task.steps.iter_mut().chain(self.past.iter_mut().flat_map(|p| p.task.steps.iter_mut())).for_each(|s| s.put_on(&frame, size));

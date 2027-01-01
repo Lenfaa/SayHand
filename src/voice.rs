@@ -171,8 +171,9 @@ impl Gate {
             t.long = 0;
         }
         let over = over && (spoken || !self.held);
-        let first = if self.along { TRY_ALONG } else { TRY };
-        if spoken && !t.tried && (quiet >= first || mute >= TRY_NOISY || over) {
+        // whoever writes along cannot take a try back, so where it is not quiet only a pause is one: a word would be cut in two, and its middle heard twice
+        let (first, noisy) = if self.along { (TRY_ALONG, PAUSE_NOISY) } else { (TRY, TRY_NOISY) };
+        if spoken && !t.tried && (quiet >= first || mute >= noisy || over) {
             t.tried = true;
             out.push(Cut::Try(self.sound.clone(), if quiet >= first { quiet } else { mute }));
         }
@@ -320,6 +321,16 @@ pub mod tests {
             assert_eq!(names(&all), "");
         }
         assert_eq!(names(&{ let mut g = Gate::default(); let mut a = cuts(&mut g, &[noise(1.0, 20), speech(0.6)].concat()); a.extend(g.end()); a }), "b", "an open microphone was closed: nobody waits for the rest");
+    }
+
+    #[test]
+    fn whoever_writes_along_does_not_cut_a_word_where_it_only_hisses() {
+        let sound = [noise(1.0, 20), speech(1.0), noise(0.4, 3000), speech(1.0), noise(1.0, 20)].concat();
+        assert_eq!(names(&cuts(&mut Gate::default(), &sound)), "btots", "it comes again with what follows");
+        assert_eq!(names(&cuts(&mut Gate::along(), &sound)), "bts", "what was closed cannot be opened again");
+        // where it stays loud after the last word nobody waits for ever
+        let all = cuts(&mut Gate::along(), &[noise(1.0, 20), speech(1.0), noise(1.0, 3000)].concat());
+        assert!(names(&all) == "bts" && all.iter().any(|c| matches!(c, Cut::Try(_, ago) if *ago <= PAUSE_NOISY)), "{}", names(&all));
     }
 
     #[test]

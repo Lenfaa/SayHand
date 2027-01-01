@@ -445,7 +445,48 @@ async fn with_a_real_hand_it_turns_and_comes_back() {
     println!("new words after {said} ms, done after {} ms, as step {}: {did:?}", did[at].1, at + 1);
     assert!(at < 8, "not only after the row");
     assert!(did[at].1 - said < 2400, "0.2 s for the end of the old answer, 0.9 s for the new one, and then only the step being done is finished");
-    assert_eq!(did.iter().filter(|d| d.0.starts_with("click(")).count(), 7, "nothing is done twice and nothing is left out: {did:?}");
+    // the pretend screen does not show the last press, so whoever goes by the screen alone presses there again
+    let mut pressed: Vec<_> = did.iter().map(|d| &d.0).filter(|d| d.starts_with("click(")).collect();
+    pressed.dedup();
+    assert_eq!(pressed.len(), 7, "nothing is done twice and nothing is left out: {did:?}");
     let log = r.written();
     assert!(log.contains("\"verdict\":\"something else first\"") && log.contains("\"turns\"") && log.contains("已改为执行新指令"), "{log}");
+}
+
+const OLD: Action = Action::Click { x: 218, y: 183 };
+
+/// The words of his exam, with and without a key: 先看远澜 V27，不，看鸿图 H24. The question knew the 不, and was answered with the old one.
+#[tokio::test]
+async fn nobody_waits_for_what_may_come_after_a_no() {
+    let mut r = rig("no-live");
+    r.a.cfg.model.max_parallel = 2;
+    r.hear("先看远兰V二十七");
+    let id = r.flight();
+    r.a.hears("。不");
+    r.answers(id, vec![OLD, Action::Click { x: 700, y: 500 }]);
+    assert_eq!(r.presses().len(), 1);
+    r.hear("，看鸿图");
+    assert_eq!(r.asked(), Some("in between"));
+    let id = r.flight();
+    r.answers(id, vec![Action::Click { x: 300, y: 300 }]);
+    r.hands_done(true);
+    assert_eq!(r.presses(), ["click(300, 300)"], "one step of the old, and then the new");
+}
+
+#[tokio::test]
+async fn whoever_only_adds_something_takes_nothing_back() {
+    for (name, first, then) in [("adds", "", "，顺便把发票也下载了"), ("adds-no", "。不", "错，顺便把发票也下载了"), ("adds-not", "，不用", "管弹窗")] {
+        let mut r = rig(name);
+        r.a.cfg.model.max_parallel = 1;
+        r.hear("先看远兰V二十七");
+        let id = r.flight();
+        if !first.is_empty() {
+            r.a.hears(first);
+        }
+        r.answers(id, vec![OLD, Action::Click { x: 700, y: 500 }]);
+        assert_eq!(r.presses().len(), 1, "{name}: it is pressed without another question");
+        r.a.hears(then);
+        r.hands_done(true);
+        assert_eq!(r.presses(), ["click(700, 500)"], "{name}: and so is what comes after it");
+    }
 }

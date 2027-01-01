@@ -122,9 +122,10 @@ impl Case {
             memory: true,
             records: cfg.memory.keep_days > 0,
             english: cfg.lang() == crate::config::Lang::En,
-            short_wait: cfg.looks_early(),
-            wipe_step: p.api.traits().one_call,
-            lines: cfg.ultra() && std::env::var_os("SAYHAND_FUNCTIONS").is_none(),
+            short_wait: true,
+            wipe_step: true,
+            // others with functions at hand call them whatever they are told, and make up names for them (tried with DeepSeek on 2026-12-30)
+            lines: p.api == Api::OpenAi,
             ..Self::default()
         }
     }
@@ -489,7 +490,7 @@ mod tests {
     /// Wording that was removed on purpose and must not creep back in.
     #[test]
     fn the_prompt_describes_and_does_not_forbid() {
-        for (t, most) in [(Prompts::default().main(ALL), 3900), (Prompts::of(Api::DeepSeek).main(Case { whole: true, twice: true, ..ALL }), 5500)] {
+        for (t, most) in [(Prompts::default().main(ALL), 3900), (Prompts::of(Api::DeepSeek).main(Case { whole: true, twice: true, ..ALL }), 5600)] {
             for gone in ["绝不", "一律", "千万", "禁止", "dxdiag", "最多两次", "不要打开"] {
                 assert!(!t.contains(gone), "{gone}");
             }

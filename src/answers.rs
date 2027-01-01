@@ -299,7 +299,7 @@ impl Agent {
                     f.won = true;
                     // as long as nothing has been said or marked that it did not know about
                     let known = self.task.heard.get(f.known.heard..).is_some_and(|n| !n.contains(char::is_alphanumeric)) && f.basis.marks == self.ink.watch.rev();
-                    let asked = Some(guessing::Asked { t0: f.t0, task: self.task.id, heard: words, steps: 0, basis: f.basis.clone(), size }).filter(|_| known);
+                    let asked = Some(consent::Asked { t0: f.t0, task: self.task.id, heard: words, steps: 0, basis: f.basis.clone(), size }).filter(|_| known);
                     self.led_to(id, words, looks);
                     self.settled_beside(id);
                     // its end is not waited for, and who is asked something has been talking to us
@@ -702,7 +702,7 @@ impl Agent {
         match part {
             Some(p) if self.vision.case.parts => self.closer = Some((flight, p)),
             // the answer that has seen a sharp one is still to be counted
-            _ => self.sharp = 1 + self.cfg.stays_large(),
+            _ => self.sharp = 1 + self.cfg.model.stay_large,
         }
         (self.task.engaged, self.task.touched) = (true, Instant::now());
     }

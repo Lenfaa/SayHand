@@ -75,7 +75,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 - `effort` (`"none"`): how long it thinks before each step. GPT: `none`, `low`, `medium`, `high`. DeepSeek: `none`, `low`, `high`, `max`. Higher is slower.
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode. If OpenAI refuses it for this account or project, the work goes on without it.
 - `small_height` (600, 0 for DeepSeek and your own API): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes; otherwise 300 to 1080. Smaller is cheaper, and small print is misread more often.
-- `keep_tokens` (32000 for GPT, 48000 for DeepSeek, 24000 for your own API): drop old screenshots when the conversation gets longer than this. DeepSeek and your own API are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
+- `keep_tokens` (20000 for GPT, 48000 for DeepSeek, 24000 for your own API): drop old screenshots when the conversation gets longer than this. DeepSeek and your own API are sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
 
 DeepSeek and your own services:
@@ -137,8 +137,8 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 ### [mouse]
 
 - `speed` (`"fast"`): how fast the pointer moves, `fast` or `slow`.
-- `fast_ms` (`[180, 260, 520]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
-- `in_a_row_ms` (`[110, 170, 320]`): the same, from the second step of an answer on.
+- `fast_ms` (`[80, 110, 200]`): how long the pointer takes on its way with `fast`. Three numbers in milliseconds: for any way, more for each 1000 pixels, and at most; each 0 to 5000, and the third not below the first. Higher is slower; very low looks like a jump that the eye cannot follow. It never clicks before it is there, so this does not change how exact it is.
+- `in_a_row_ms` (`[60, 90, 160]`): the same, from the second step of an answer on.
 - `slow_ms` (`[380, 800, 1300]`): the same with `slow`.
 - `size` (20): size of the pointer, 12 to 64.
 - `rest_s` (4.0): the pointer stays where it is during a task. It returns to the ball this many seconds after the task ends, 0 to 3600. With "Just talk" on, it uses `[session] stand_by_s` instead.
@@ -155,7 +155,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 - `stop_button` (true): show the task and a stop button at the top of the screen. SayHand always shows them when it was opened with a double-click.
 - `jpeg_quality` (85): quality of the screenshots, 1 to 100.
 - `fps` (30): how often the screen is captured on this PC, 1 to 60 times a second.
-- `quiet_ms` (150), `first_change_ms` (350), `max_settle_ms` (1500): waiting for the screen after a step: how long it has to be still, how long to wait for the first change, and at most, all in ms. Too low: it looks before anything is there. Too high: every step is slow. With DeepSeek and your own API and `speed = "normal"` it waits at least 800 for the first change.
+- `quiet_ms` (100), `first_change_ms` (350), `max_settle_ms` (1500): waiting for the screen after a step: how long it has to be still, how long to wait for the first change, and at most, all in ms. Too low: it looks before anything is there. Too high: every step is slow. With DeepSeek and your own API and `speed = "normal"` it waits at least 800 for the first change.
 
 ### [session]
 

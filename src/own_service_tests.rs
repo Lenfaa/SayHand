@@ -64,7 +64,7 @@ async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, asid
     let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100);
     let (provider, auth, http) = (cfg.provider.clone(), Auth::Key(Key::fake("test")), crate::vision::client().unwrap());
     let line = Line::telling_all(provider.clone(), auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(found)));
-    let case = Case { small: false, parts: true, twice: false, whole: true, ..r.a.vision.case };
+    let case = Case { small: false, parts: true, twice: false, whole: true, short_wait: true, wipe_step: true, ..r.a.vision.case };
     r.a.vision = Arc::new(Vision { http, auth, provider, quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::Custom)), case, line: Some(line) });
     r.a.cfg = cfg;
     asked
@@ -576,3 +576,4 @@ async fn opencode_can_tell_the_conversations_apart() {
     let apart: std::collections::HashSet<_> = aside.iter().chain(&work).collect();
     assert_eq!(apart.len(), 4, "each of them stands for itself: {aside:?} {work:?}");
 }
+

@@ -2,7 +2,7 @@
 use crate::action::{ACT, Action, Pen, WATCH, WaitFor, aside, beside, draws, ends_the_answer, fields};
 use crate::audio::{self, AudioEv, Source};
 use crate::capture;
-use crate::config::{Config, Pace};
+use crate::config::Config;
 use crate::vision::{Ask, Target as Pressed, Vision, Link, ModelEv, Place as From};
 use crate::frame::{FULL, Frame, FrameStore, Over, Rect, Settle};
 use crate::displays::{self, View};
@@ -69,7 +69,7 @@ mod reason;
 use reason::Reason;
 use in_between::{Between, FOLLOWS};
 
-/// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
+/// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause()`,
 /// the second so much later.
 const SILENCE_LOOKS: usize = 2;
 const SECOND_LOOK: Duration = Duration::from_millis(800);
@@ -1348,8 +1348,8 @@ impl Agent {
 
     /// Whose service hears the user.
     fn ears(&self) -> crate::config::Api {
-        match &self.hearing {
-            Hearing::Open(Ears::Writer(t)) | Hearing::Held(Some(t)) => t.api(),
+        match self.hearing.ears() {
+            Some(Ears::Writer(t)) => t.api(),
             _ => crate::config::Api::OpenAi,
         }
     }
@@ -1946,7 +1946,7 @@ impl Agent {
         }
         let still = self.paused.is_some() && self.pause().is_some_and(|p| self.touch.elapsed() >= p);
         // whoever is speaking may be saying that it is over
-        let speaks = crate::type_box::is_open() || self.listening() || quiet < Duration::from_millis(self.cfg.live.pause_ms);
+        let speaks = crate::type_box::is_open() || self.listening() || quiet < self.cfg.live.pause();
         if !still || speaks || self.acting.is_some() || self.confirm.is_some() || self.session.as_ref().is_none_or(|s| !s.up) {
             return;
         }
@@ -1986,7 +1986,7 @@ impl Agent {
 
     /// So long nothing more has to be heard before somebody looks whether that was all.
     fn pause_after_words(&self) -> Duration {
-        Duration::from_millis(self.cfg.live.pause_ms) + SECOND_LOOK * self.task.silence_looks as u32
+        self.cfg.live.pause() + SECOND_LOOK * self.task.silence_looks as u32
     }
 
     fn ask(&mut self, why: Reason) {
@@ -2357,7 +2357,7 @@ impl Agent {
         let t = &self.task;
         let calm = self.acting.is_none() && self.flights.is_empty() && self.look.is_none() && self.held.is_none() && self.put_off.is_none() && self.switching.is_none();
         let turn = t.resting || t.step || t.lasting || t.waiting.is_some() || t.again.is_some() || self.confirm.is_some() || self.paused.is_some();
-        let talks = self.listening() || self.speaking() || t.last_heard.elapsed() < Duration::from_millis(self.cfg.live.pause_ms);
+        let talks = self.listening() || self.speaking() || t.last_heard.elapsed() < self.cfg.live.pause();
         let there = self.reopen.is_none() && self.session.as_ref().is_some_and(|s| s.up);
         t.engaged && t.finished.is_none() && self.begun() && calm && !turn && !talks && there
     }

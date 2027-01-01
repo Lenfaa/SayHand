@@ -1,5 +1,6 @@
 //! What the settings window shows and changes: whose hand works and whose ear listens, the accounts behind them, and how the user is heard.
 //! Everything else is in the settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
+use crate::advanced;
 use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line, without};
 use crate::fast::{self, Why, is_fast};
 use crate::key::{Key, Safe};
@@ -196,9 +197,10 @@ fn stays(cfg: &Config, has: Has) -> Lines {
 }
 
 /// Lines of the settings file: section, key and value as it is written there.
-type Lines = Vec<(String, &'static str, String)>;
+pub type Lines = Vec<(String, &'static str, String)>;
 
-fn text(s: &str) -> String {
+/// As a text stands there.
+pub fn text(s: &str) -> String {
     Value::from(s).to_string()
 }
 
@@ -287,8 +289,6 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
         (SPEED_DEEPSEEK, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::DeepSeek)), "speed", value),
         (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
-        (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
-        (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
@@ -296,7 +296,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         (EAR, "letters") => line("live", "model", ""),
         ("mode", "key" | "open") => vec![("hear".into(), "always", (value == "open").to_string())],
         ("key", _) if keys::to_hold(value).is_some() => line("hotkeys", "talk", value),
-        _ => return None,
+        _ => return advanced::chosen(id, value, cfg),
     })
 }
 
@@ -322,9 +322,6 @@ fn try_fast_again(cfg: &Config) {
 /// How fast the others are. For them that is no tier of their own but how often they are asked.
 const SPEED_DEEPSEEK: &str = "speed-deepseek";
 const SPEED_CUSTOM: &str = "speed-custom";
-/// The switches of the others for a look at every place before it is pressed. GPT has none.
-const PRECISE_DEEPSEEK: &str = "precise-deepseek";
-const PRECISE_CUSTOM: &str = "precise-custom";
 /// Who of OpenAI hears the user when no key is held: the model that also tells whom it was for, or the one that only writes down.
 const EAR: &str = "ear";
 
@@ -344,6 +341,13 @@ impl Accounts {
     /// The settings as they are. If they cannot be read, the window still opens: it is where they can be reset.
     fn config(&self) -> Config {
         Config::load(&self.0.settings(), None, None).unwrap_or_else(|_| Config::delivered()).beside(&self.0.0)
+    }
+
+    /// The same, as whoever is at work gets them.
+    pub fn in_use(&self) -> Config {
+        let mut cfg = self.config();
+        fit(&mut cfg);
+        cfg
     }
 
     /// The account in use is there.
@@ -399,12 +403,9 @@ impl Accounts {
         let paces = |id: &str, value: &str| gives(id, "speed", value, [["normal", "normal"], ["fast", "quick"]]);
         let mut speed = paces("speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" });
         speed["why"] = why.unwrap_or("").into();
-        let precise = |id: &str, api: Api| gives(id, "precise", if cfg.precise(used_as(&cfg, api), api) { "on" } else { "off" }, [["off", "off"], ["on", "on"]]);
         let rows = [
             speed,
             gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]),
-            precise(PRECISE_DEEPSEEK, Api::DeepSeek),
-            precise(PRECISE_CUSTOM, Api::Custom),
             gives(EAR, EAR, if cfg.live.model.trim().is_empty() { "letters" } else { "live" }, [["live", "live"], ["letters", "letters"]]),
             paces(SPEED_DEEPSEEK, cfg.pace(used_as(&cfg, Api::DeepSeek), Api::DeepSeek).name()),
             paces(SPEED_CUSTOM, cfg.pace(used_as(&cfg, Api::Custom), Api::Custom).name()),
@@ -428,6 +429,11 @@ impl Accounts {
             "talk": {"mode": if cfg.always() { "open" } else { "key" }, "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk), "mic": mic, "mics": mics},
             "prefs": {"lines": memory::items(&self.preferences()), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })
+    }
+
+    /// What the window with the advanced settings shows besides.
+    pub fn advanced(&self) -> Value {
+        advanced::state(&self.config(), self.ready())
     }
 
     /// What is known about the user. How long records are kept makes no difference here.
@@ -712,7 +718,7 @@ mod tests {
         assert_eq!(speed(&a), ("normal".into(), String::new()), "nobody asks for it");
         a.write(vec![("provider.openai".into(), "auth", text("api_key")), ("provider.openai".into(), "tier", text(FAST)), ("provider.openai".into(), "model", text("gpt-6.1-terra"))]).unwrap();
         // the others have no such tier. How often they are asked is chosen for each of them
-        let paces = |a: &Accounts| { let s = a.state(&[]); [5, 6].map(|i| format!("{} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap())) };
+        let paces = |a: &Accounts| { let s = a.state(&[]); [3, 4].map(|i| format!("{} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap())) };
         assert_eq!(paces(&a), ["speed-deepseek fast", "speed-custom normal"]);
         a.set("speed-deepseek", "normal").unwrap();
         a.set("speed-custom", "fast").unwrap();
@@ -720,18 +726,10 @@ mod tests {
         assert!(a.config().provider.tier == FAST && a.config().afresh() && a.set("speed-custom", "x").is_err(), "GPT stays as it is");
         a.set("speed-deepseek", "fast").unwrap();
         a.set("speed-custom", "normal").unwrap();
-        // a look before every press: off until somebody wants it, each for itself, and GPT has none
-        let precise = |a: &Accounts| {
-            let s = a.state(&[]);
-            [2, 3].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
-        };
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise off"]);
-        a.set("precise-deepseek", "on").unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise on", "precise-custom precise off"]);
-        a.set("precise-custom", "on").unwrap();
-        a.set("precise-deepseek", "off").unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise on"]);
-        assert!(!a.config().provider.precise && a.set("precise-custom", "maybe").is_err() && a.set("precise", "on").is_err());
+        // what stands in the other window is kept in the same way
+        let shown = |a: &Accounts, id: &str| a.advanced()[id]["value"].clone();
+        a.set("size", "24").unwrap();
+        assert!(shown(&a, "size") == json!(24.0) && a.set("size", "500").is_err() && a.set("precise", "on").is_err(), "GPT looks at no place twice");
         // whoever hears all the time can be changed as well, and with a key held it makes no difference
         let row = |a: &Accounts| a.state(&[])["rows"].as_array().unwrap().iter().find(|r| r["id"] == "ear").unwrap()["value"].clone();
         assert_eq!(row(&a), "live");
@@ -747,17 +745,19 @@ mod tests {
         a.write([listed(&own), put_on(Side::Work, Some(Who::Custom), "mine")].concat()).unwrap();
         let s = a.state(&mics);
         assert_eq!((&s["work"], &s["talk"]["mode"], &s["talk"]["mic"]), (&json!("custom"), &json!("open"), &json!(mics[0])));
-        assert!(a.config().provider.precise && precise(&a)[1] == "precise-custom precise on");
-        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
-        assert_eq!((&s["services"], &s["service"]), (&shown, &json!({"work": "mine", "hear": ""})));
+        assert_eq!(shown(&a, "precise"), "off");
+        a.set("precise", "on").unwrap();
+        assert!(a.config().provider.precise && shown(&a, "precise") == "on");
+        let services = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
+        assert_eq!((&s["services"], &s["service"]), (&services, &json!({"work": "mine", "hear": ""})));
         assert!(a.ready(), "whether it wants a key is its own business");
-        // as it was delivered, but for who is used and the language
+        // as it was delivered, in both windows, but for who is used and the language
         a.set("lang", "en").unwrap();
         a.set("pointer", "slow").unwrap();
         a.reset().unwrap();
-        assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise off"]);
+        assert_eq!([shown(&a, "size"), shown(&a, "precise")], [json!(18.0), json!("off")]);
         let s = a.state(&mics);
-        assert_eq!((&s["work"], &s["services"], &s["lang"], &s["talk"]["mode"], &s["talk"]["mic"], &s["rows"][1]["value"]), (&json!("custom"), &shown, &json!("en"), &json!("key"), &json!(""), &json!("fast")));
+        assert_eq!((&s["work"], &s["services"], &s["lang"], &s["talk"]["mode"], &s["talk"]["mic"], &s["rows"][1]["value"]), (&json!("custom"), &services, &json!("en"), &json!("key"), &json!(""), &json!("fast")));
         assert!(a.set("nothing", "x").is_err());
         // an address that cannot be one never gets into the file
         for (side, url, model) in [(Side::Hear, "", "m"), (Side::Hear, "example.com/v1", "m"), (Side::Hear, "https://", "m"), (Side::Hear, "https://a.example", " "), (Side::Work, "wss://a.example", "m")] {

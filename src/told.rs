@@ -53,7 +53,7 @@ impl Agent {
     pub(super) fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<crops::Strip> {
         let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
         let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
-        let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
+        let since = if did { f.seen } else { Instant::now().checked_sub(Duration::from_secs(self.cfg.model.look_back_s)).unwrap_or(f.seen) };
         let whole = Whole { screen: (frame.w, frame.h), sent, scale: self.view.scale(frame.display) as f64, limit: self.vision.limit() };
         let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
         whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did)

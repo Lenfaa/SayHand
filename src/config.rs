@@ -1,3 +1,4 @@
+use crate::advanced;
 use crate::fast::Fast;
 use crate::key::Key;
 use crate::prompts::read_text;
@@ -8,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use toml::{Table, Value};
 
 macro_rules! section {
@@ -121,7 +123,7 @@ section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 18, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
-    provider: String = OPENAI.into(), session: bool = true, film: bool = true, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
+    provider: String = OPENAI.into(), session: bool = true, film: bool = true, look_back_s: u64 = 20, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
     /// Not there: as fast or as calm as the provider is, see `Config::afresh`.
     afresh: Option<bool> = None,
     /// Only in files of an earlier version. It means nothing any more: a mark in front of the rules that led to another machine.
@@ -204,8 +206,8 @@ impl Api {
     /// How it has to be treated. Whoever adds a service fills in one more of these.
     pub const fn traits(self) -> Traits {
         match self {
-            Self::OpenAi => Traits { remembers: true, stores: true, aims: true, exact: true, near_is_small: false, tells_of_one: true },
-            Self::DeepSeek => Traits { near_is_small: true, ..UNKNOWN },
+            Self::OpenAi => Traits { remembers: true, stores: true, aims: true, exact: true, near_is_small: false, tells_of_one: true, depths: &["none", "low", "medium", "high"] },
+            Self::DeepSeek => Traits { near_is_small: true, depths: &["none", "low", "high", "max"], ..UNKNOWN },
             Self::Custom => UNKNOWN,
         }
     }
@@ -226,11 +228,13 @@ pub struct Traits {
     pub near_is_small: bool,
     /// Tells of one model alone. Any other has only the list of all of them.
     pub tells_of_one: bool,
+    /// The words for how long it is to think, from the shortest on. Not every service of the user's own takes them all, see `advanced`.
+    pub depths: &'static [&'static str],
 }
 
 /// Nothing is taken for granted.
 const UNKNOWN: Traits =
-    Traits { remembers: false, stores: false, aims: false, exact: false, near_is_small: false, tells_of_one: false };
+    Traits { remembers: false, stores: false, aims: false, exact: false, near_is_small: false, tells_of_one: false, depths: &["none", "low", "medium", "high"] };
 
 /// What pays for the requests to the model.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -389,7 +393,19 @@ impl Default for Provider {
     }
 }
 
-section!(LiveLines { model: String = GPT_LIVE.into(), ask_every_ms: u64 = 2000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
+section!(LiveLines { model: String = GPT_LIVE.into(), respond_ms: u64 = 300, ask_every_ms: u64 = 2000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
+
+impl LiveLines {
+    /// With an open microphone: so long after the last sound of a voice whoever is at work is asked what to do about it, if the words are there.
+    pub fn respond(&self) -> Duration {
+        Duration::from_millis(self.respond_ms)
+    }
+
+    /// So long nobody has spoken before it is looked once more, and before it goes on with something by itself. Never sooner than `respond`.
+    pub fn pause(&self) -> Duration {
+        Duration::from_millis(self.pause_ms).max(self.respond())
+    }
+}
 
 /// How GPT Live is reached, which writes along.
 #[derive(Clone, Debug)]
@@ -559,6 +575,11 @@ impl Config {
         c.or_else(|e| bail!("{}\n{}", path.display(), e.trim_end()))
     }
 
+    #[cfg(test)]
+    pub fn of_text(text: &str) -> Result<Self, String> {
+        Self::parse(text, None)?.settle(None)
+    }
+
     fn parse(text: &str, provider: Option<&str>) -> Result<Self, String> {
         let mut c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         if let Some(p) = provider {
@@ -573,7 +594,6 @@ impl Config {
         self.gather();
         self.provider = self.named(&self.model.provider)?;
         self.provider.auth = auth.unwrap_or(self.provider.auth);
-        self.hurry();
         let p = &self.provider;
         let ear = match self.hear.by.as_deref().map(str::trim) {
             Some(by) if by.eq_ignore_ascii_case(NOBODY) => None,
@@ -616,19 +636,21 @@ impl Config {
         self.hear.always.unwrap_or(!self.provider.live.is_empty())
     }
 
-    /// Whether every press is to be checked with one of these, or else as it is delivered, whether it can be used yet or not.
-    pub fn precise(&self, name: &str, api: Api) -> bool {
-        self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).and_then(|(_, l)| l.precise).unwrap_or(Provider::of(api).precise)
-    }
-
-    /// The same for how it is asked.
+    /// How this one is asked, or else as it is delivered, whether it can be used yet or not.
     pub fn pace(&self, name: &str, api: Api) -> Pace {
         self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).and_then(|(_, l)| l.speed).unwrap_or(Provider::of(api).pace)
     }
 
+    // What `Pace` changes stands here, and nowhere else.
+
     /// What comes up after a step while the model is still thinking is asked about at once, beside the older question.
     pub fn afresh(&self) -> bool {
         self.model.afresh.unwrap_or(self.provider.pace == Pace::Fast)
+    }
+
+    /// A reply that is only words is looked at once more, like every other mark on the screen.
+    pub fn checks_replies(&self) -> bool {
+        self.provider.pace == Pace::Fast
     }
 
     /// What is written down about this provider, completed by what the program is delivered with.
@@ -682,30 +704,6 @@ impl Config {
             loose: base.loose,
             fast: base.fast,
         })
-    }
-
-    /// A file of an earlier version has every value in it as it was delivered then. What the user has never touched changes with the
-    /// program; what they have chosen stays.
-    fn hurry(&mut self) {
-        fn instead<T: PartialEq>(now: &mut T, delivered: T, quick: T) {
-            if *now == delivered {
-                *now = quick;
-            }
-        }
-        let (mouse, screen) = (Mouse::default(), Screen::default());
-        for (fast, in_a_row) in [([180.0, 260.0, 520.0], [110.0, 170.0, 320.0]), ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0])] {
-            instead(&mut self.mouse.fast_ms, fast, mouse.fast_ms);
-            instead(&mut self.mouse.in_a_row_ms, in_a_row, mouse.in_a_row_ms);
-        }
-        for size in [20, 16] {
-            instead(&mut self.mouse.size, size, mouse.size);
-        }
-        instead(&mut self.mouse.rest_s, 4.0, mouse.rest_s);
-        instead(&mut self.screen.quiet_ms, 150, screen.quiet_ms);
-        // every answer takes longer with a longer conversation; with 9000 it forgets what it has read. The others get larger pictures
-        if self.provider.api == Api::OpenAi {
-            instead(&mut self.provider.keep_tokens, 32000, Provider::default().keep_tokens);
-        }
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed. Otherwise the microphone is always open.
@@ -810,9 +808,7 @@ impl Config {
         if !(1..=5).contains(&b.second_look_times) {
             return Err(format!("{section} second_look_times 取值范围为 1–5，当前为 {}", b.second_look_times));
         }
-        if !(12..=64).contains(&self.mouse.size) {
-            return Err(format!("[mouse] size 取值范围为 12–64，当前为 {}", self.mouse.size));
-        }
+        advanced::check(self)?;
         if !(0.0..=3600.0).contains(&self.mouse.rest_s) {
             return Err(format!("[mouse] rest_s 取值范围为 0–3600，当前为 {}", self.mouse.rest_s));
         }
@@ -821,14 +817,8 @@ impl Config {
                 return Err(format!("[mouse] {name} 是三个毫秒数，取值范围为 0–5000，第三个不能小于第一个，当前为 {way:?}"));
             }
         }
-        if !(1..=200).contains(&self.keyboard.letter_ms) {
-            return Err(format!("[keyboard] letter_ms 取值范围为 1–200，当前为 {}", self.keyboard.letter_ms));
-        }
         if !(20..=120).contains(&self.mouse.stroke_ms) {
             return Err(format!("[mouse] stroke_ms 取值范围为 20–120，当前为 {}", self.mouse.stroke_ms));
-        }
-        if !(0.0..=3600.0).contains(&self.session.go_on_s) {
-            return Err(format!("[session] go_on_s 取值范围为 0–3600，当前为 {}", self.session.go_on_s));
         }
         if self.session.stand_by_s > 3600 {
             return Err(format!("[session] stand_by_s 取值范围为 0–3600，当前为 {}", self.session.stand_by_s));
@@ -841,9 +831,6 @@ impl Config {
         }
         if b.small_height != 0 && !(300..=1080).contains(&b.small_height) {
             return Err(format!("{section} small_height 应为 0 或 300–1080，当前为 {}", b.small_height));
-        }
-        if self.live.ask_every_ms != 0 && !(500..=60_000).contains(&self.live.ask_every_ms) {
-            return Err(format!("[live] ask_every_ms 应为 0 或 500–60000，当前为 {}", self.live.ask_every_ms));
         }
         if !(200..=10_000).contains(&self.live.pause_ms) {
             return Err(format!("[live] pause_ms 取值范围为 200–10000，当前为 {}", self.live.pause_ms));
@@ -1028,7 +1015,7 @@ mod tests {
     use super::*;
 
     fn read(text: &str) -> Result<Config, String> {
-        Config::parse(text, None)?.settle(None)
+        Config::of_text(text)
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.
@@ -1038,7 +1025,7 @@ mod tests {
         for provider in [OPENAI, DEEPSEEK] {
             let file = Config::parse(text, Some(provider)).unwrap().settle(None).unwrap();
             let bare = read(&format!("[model]\nprovider = \"{provider}\"")).unwrap();
-            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", (&c.app, &c.memory), (c.ear, c.always(), &c.live.model), c.provider, c.duplex(), (c.live.ask_every_ms, c.live.pause_ms, c.live.open_task, c.live.task_talk_s, c.live.task_quiet_s), c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
+            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", (&c.app, &c.memory), (c.ear, c.always(), &c.live.model), c.provider, c.duplex(), (c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.live.open_task, c.live.task_talk_s, c.live.task_quiet_s), c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
             assert_eq!(all(&file), all(&bare));
             let (mut a, b) = (file.transcriber().unwrap().unwrap(), bare.transcriber().unwrap().unwrap());
             if provider == OPENAI {
@@ -1052,7 +1039,7 @@ mod tests {
     /// How often, how many at a time and how early is the same for everybody. What differs between them is what they are, or makes them hit.
     #[test]
     fn everybody_is_asked_in_the_same_way() {
-        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
+        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
         let all = [
             "",
             "[model]\nprovider = \"deepseek\"",
@@ -1060,7 +1047,7 @@ mod tests {
             "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"",
         ]
         .map(|t| read(t).unwrap());
-        assert!(all.iter().all(|c| values(c) == (true, 1, 2000, 700, 100, [55.0, 75.0, 140.0]) && c.provider.effort == "none"));
+        assert!(all.iter().all(|c| values(c) == (true, 1, 300, 2000, 700, 100, [55.0, 75.0, 140.0]) && c.provider.effort == "none"));
         assert_eq!(all.each_ref().map(|c| c.provider.remembers()), [true, false, false, true]);
         assert_eq!((all[0].provider.tier.as_str(), all[3].provider.name.as_str()), (FAST, "cheap"));
         // only whether something may be asked beside an older question depends on the speed, and a line of its own in the file wins
@@ -1348,23 +1335,19 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Everything is quicker now than it was with v0.3.0. Whoever never touched these values gets the new ones with the update, once. What they
+    /// have chosen stays, before the update and after it, also if it is what was delivered at some time.
     #[test]
-    fn what_was_delivered_with_an_earlier_version_becomes_quicker() {
-        let with = |text: &str| Config::parse(text, None).and_then(|c| c.settle(None)).unwrap();
-        let is = |c: &Config| (c.mouse.fast_ms, c.mouse.in_a_row_ms, c.screen.quiet_ms, c.provider.keep_tokens);
-        let quick = ([55.0, 75.0, 140.0], [40.0, 60.0, 110.0], 100, 20000);
-        assert_eq!((is(&with("")), is(&Config::delivered())), (quick, quick));
-        assert_eq!([with("[mouse]\nrest_s = 4.0"), with("[mouse]\nrest_s = 3"), Config::delivered()].map(|c| c.mouse.rest_s), [0.5, 3.0, 0.5]);
-        // that file had every value in it, and a line that means nothing any more
-        let old = "[mouse]\nfast_ms = [180, 260, 520]\nin_a_row_ms = [110, 170, 320]\n[screen]\nquiet_ms = 150\n[provider.openai]\nkeep_tokens = 32000\n[model]\n";
-        assert_eq!([with(old), with(&format!("{old}ultra = false")), with(&format!("{old}ultra = true"))].each_ref().map(is), [quick; 3]);
-        let last = with("[mouse]\nsize = 20\nfast_ms = [80, 110, 200]\nin_a_row_ms = [60, 90, 160]");
-        assert_eq!((last.mouse.size, last.mouse.fast_ms, last.mouse.in_a_row_ms), (18, quick.0, quick.1));
-        assert_eq!([16, 24].map(|n| with(&format!("[mouse]\nsize = {n}")).mouse.size), [18, 24]);
-        let own = with("[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
-        assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
-        // the others are as quick, and remember more
-        assert_eq!(is(&with(&format!("{old}provider = \"deepseek\""))), (quick.0, quick.1, quick.2, 48000));
+    fn an_update_makes_it_quicker_and_keeps_what_was_chosen() {
+        let (old, new) = (include_str!("../testdata/settings-v0.3.0.toml"), include_str!("../defaults/settings.toml"));
+        let is = |text: &str| { let c = read(text).unwrap(); (c.mouse.size, c.mouse.rest_s, c.mouse.fast_ms, c.mouse.in_a_row_ms, c.screen.quiet_ms, c.provider.keep_tokens) };
+        let quick = (18, 0.5, [55.0, 75.0, 140.0], [40.0, 60.0, 110.0], 100, 20000);
+        assert!(old.contains("size = 20 ") && old.contains("quiet_ms = 150 "), "or this shows nothing");
+        assert_eq!((is(&renew(old, old, new)), is(new), is("")), (quick, quick, quick));
+        let own = |text: &str| with_line(&with_line(text, "mouse", "size", "24").unwrap(), "screen", "quiet_ms", "200").unwrap();
+        assert_eq!(is(&renew(&own(old), old, new)), (24, quick.1, quick.2, quick.3, 200, quick.5));
+        let later = with_line(&with_line(new, "mouse", "size", "20").unwrap(), "screen", "quiet_ms", "150").unwrap();
+        assert_eq!(is(&renew(&later, new, new)), (20, quick.1, quick.2, quick.3, 150, quick.5), "chosen after the update");
     }
 
     #[test]

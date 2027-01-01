@@ -696,9 +696,9 @@ impl FrameStore {
         after.diff(before, r, mask.as_ref()) > 0.02
     }
 
-    /// From now on it is remembered what every place looks like.
-    pub fn film(&self) {
-        self.replay.lock().unwrap().get_or_insert_default();
+    /// From now on it is remembered what every place has looked like, for so long.
+    pub fn film(&self, reach: Duration) {
+        self.replay.lock().unwrap().get_or_insert_with(|| Replay::new(reach));
     }
 
     /// How a part of the screen has looked since then: the newest picture, and the looks, oldest first. None: nobody films.
@@ -1097,7 +1097,7 @@ pub mod tests {
     #[test]
     fn messages_that_follow_each_other_are_no_video() {
         let (s, t0) = (FrameStore::default(), Instant::now());
-        s.film();
+        s.film(Duration::from_secs(20));
         let draw = |ms: u64| {
             let mut f = flat(1280, 960, 200);
             paint(&mut f, Rect { x0: 0, y0: 0, x1: 300, y1: 200 }, (ms / 40 * 60 % 250) as u8);

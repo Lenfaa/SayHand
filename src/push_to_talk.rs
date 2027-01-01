@@ -6,6 +6,7 @@ use super::*;
 use crate::listener::Listener;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
+use crate::voice::Gate;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::oneshot;
 
@@ -24,6 +25,16 @@ pub enum Ears {
     Writer(Arc<Transcriber>),
     /// GPT Live gets all of the sound, and writes along.
     Live(Arc<Listener>),
+}
+
+impl Hearing {
+    /// Whoever it is, whenever the microphone is open.
+    pub fn ears(&self) -> Option<Ears> {
+        match self {
+            Self::Open(ears) => Some(ears.clone()),
+            Self::Held(by) => by.clone().map(Ears::Writer),
+        }
+    }
 }
 
 /// The end of the last word may still be on its way when the key is let go.
@@ -217,13 +228,13 @@ impl Agent {
             }
         }
         let ((held, let_go), tx, so_far) = (oneshot::channel(), self.tx.clone(), self.tx.clone());
-        let (source, ledger, log, by) = (self.opts.source.clone(), self.ledger.clone(), self.log.clone(), transcriber.clone());
+        let (source, ledger, log, by, respond) = (self.opts.source.clone(), self.ledger.clone(), self.log.clone(), transcriber.clone(), self.cfg.live.respond());
         self.write_down(transcriber, Some(held), move |id| async move {
             let ((to, sound), over) = (mpsc::unbounded_channel(), Arc::new(AtomicBool::new(false)));
             let coming = { let to = so_far.clone(); move |more| drop(to.send(Ev::Speaks(id, more))) };
             let so_far = move |s: SoFar| if !s.words.is_empty() { drop(so_far.send(Ev::SoFar(id, s))) };
             let words = async {
-                let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
+                let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, Gate::held(respond), over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
                 // word by word, so whoever goes on speaking is heard anyway
                 let said = line.write(sound, move |words| so_far(SoFar { words, ended: Instant::now(), more: false })).await;
                 by.went_along(said.is_ok());

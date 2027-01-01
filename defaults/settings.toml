@@ -11,7 +11,8 @@ keep_days = 7                      # delete what you did with it after this many
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
-film = true                        # the model may ask what came and went on the screen, after a step or during the last 20 s; kept in memory only, up to 96 MB
+film = true                        # the model may ask what came and went on the screen, after a step or during the last seconds; kept in memory only
+look_back_s = 20                   # so many seconds, 10-60. 20 s take up to 96 MB of memory, 60 s up to 256 MB
 max_parallel = 1                   # how many requests may run at once while the user is speaking
 stay_large = 2                     # after the model has asked for a screenshot in full size, the next ones are sent like that as well, this many. 0: only the one
 # afresh = true                    # when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts. Never with a ChatGPT plan. Without this line: yes, but not with speed = "normal"
@@ -69,8 +70,9 @@ always = false                     # false: the microphone is open only while yo
 [live]                             # used with [hear] always = true
 model = "gpt-live-1.2"             # with openai: writes down what the open microphone hears; it gets all of the sound, USD 0.05 per minute. "": [transcribe.openai] does it, and nothing is sent while nobody speaks
 # how early it acts, see [live] in SETTINGS.md
+respond_ms = 300                   # this long after the last sound of your voice it is looked what to do, if your words are there by then, 200-10000
 ask_every_ms = 2000                # at least this often it is looked whether something can be done while new words come in; 0: never, otherwise 500-60000
-pause_ms = 700                     # and after this long without a new word, 200-10000; once more 800 ms later
+pause_ms = 700                     # without a new word for this long it is looked once more, and again 800 ms later, 200-10000
 open_task = true                   # while a task is going on, everything that is said goes to the model at work; false: each time it has to be meant for the assistant
 task_talk_s = 120                  # that ends once people have talked for this long without the model doing anything about it; 0: never
 task_quiet_s = 600                 # and after this long without a word, for a task with a name; one without a name ends after task_clear_s; 0: never

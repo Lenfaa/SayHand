@@ -309,7 +309,7 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         accounts::fit(&mut cfg);
         ui::speak(cfg.lang());
         home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
-        let prompts = home.prompts(&cfg.provider.name, cfg.provider.api)?;
+        let prompts = home.prompts(&cfg)?;
         Ok((cfg, prompts))
     };
     let (cfg, prompts) = match made() {

@@ -1,6 +1,6 @@
 //! Everything the models are told, and the files it comes from. All of it can be edited: the files are read at startup, missing ones are
 //! written again, and an unreadable one is reported with its line.
-use crate::config::Api;
+use crate::config::{Api, Config};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,9 @@ const ENGLISH: &str = "english";
 const WIPE_ALONG: &str = "erase_along";
 const LINES: &str = "lines";
 const ASK_ONCE: &str = "ask_once";
+
+/// Stands for a number in the prompts.
+const LOOK_BACK: &str = "{look_back_s}";
 
 /// Lines of the TOML files that nobody reads any more. Whoever has edited a file of an earlier version still has them.
 const GONE: [&str; 15] = [
@@ -106,7 +109,7 @@ pub struct Case {
 
 impl Case {
     /// As the settings say. What only the running program knows is added there.
-    pub fn of(cfg: &crate::config::Config) -> Self {
+    pub fn of(cfg: &Config) -> Self {
         let p = &cfg.provider;
         Self {
             small: p.small_height > 0,
@@ -223,6 +226,14 @@ impl Prompts {
     /// As delivered for providers of this make.
     pub fn of(api: Api) -> Self {
         Self::read(api.name(), api, |_, _| Ok(None)).expect("the originals are right")
+    }
+
+    /// With the number of seconds the model can look back, wherever they are spoken of.
+    fn looking_back(mut self, seconds: u64) -> Self {
+        for text in std::iter::once(&mut self.main).chain(self.tools.0.values_mut()) {
+            *text = text.replace(LOOK_BACK, &seconds.to_string());
+        }
+        self
     }
 
     /// `text`: what the user has in a file of a folder, if there is one.
@@ -357,8 +368,13 @@ impl Home {
         Ok(aside)
     }
 
-    /// What this provider is told. Files that are missing are taken as they were delivered.
-    pub fn prompts(&self, provider: &str, api: Api) -> Result<Prompts> {
+    /// What the provider in use is told.
+    pub fn prompts(&self, cfg: &Config) -> Result<Prompts> {
+        Ok(self.prompts_of(&cfg.provider.name, cfg.provider.api)?.looking_back(cfg.model.look_back_s))
+    }
+
+    /// Files that are missing are taken as they were delivered.
+    fn prompts_of(&self, provider: &str, api: Api) -> Result<Prompts> {
         let dir = self.0.join(PROMPTS);
         let r = Prompts::read(provider, api, |folder, name| {
             let path = dir.join(folder).join(name);
@@ -490,7 +506,7 @@ mod tests {
     /// Wording that was removed on purpose and must not creep back in.
     #[test]
     fn the_prompt_describes_and_does_not_forbid() {
-        for (t, most) in [(Prompts::default().main(ALL), 3900), (Prompts::of(Api::DeepSeek).main(Case { whole: true, twice: true, ..ALL }), 5600)] {
+        for (t, most) in [(Prompts::default().main(ALL), 3900), (Prompts::of(Api::DeepSeek).main(Case { whole: true, twice: true, ..ALL }), 5700)] {
             for gone in ["绝不", "一律", "千万", "禁止", "dxdiag", "最多两次", "不要打开"] {
                 assert!(!t.contains(gone), "{gone}");
             }
@@ -502,7 +518,7 @@ mod tests {
     fn files_are_put_there_and_what_the_user_wrote_is_kept() {
         let h = folder("home");
         assert_eq!(h.prepare().unwrap().len(), 7);
-        let read = |b: &str| h.prompts(b, Api::named(b).unwrap()).unwrap();
+        let read = |b: &str| h.prompts_of(b, Api::named(b).unwrap()).unwrap();
         assert_eq!((read("openai"), read("deepseek")), (Prompts::default(), Prompts::of(Api::DeepSeek)), "as they are delivered, line ends and all");
         let main = h.0.join(PROMPTS).join("deepseek").join("system.md");
         std::fs::write(&main, "// 说明\n你是小助手。\r\n{{small_image}}\n看不清就放大。\n{{/small_image}}\n").unwrap();
@@ -516,7 +532,7 @@ mod tests {
         assert_eq!(h.prepare().unwrap(), ["已创建 prompts/deepseek/system.md"]);
         // a custom provider
         assert_eq!(h.prepare_for("cheap", Api::OpenAi).unwrap().len(), 3);
-        assert!(h.prepare_for("cheap", Api::OpenAi).unwrap().is_empty() && h.prompts("cheap", Api::OpenAi).unwrap() == Prompts::default());
+        assert!(h.prepare_for("cheap", Api::OpenAi).unwrap().is_empty() && h.prompts_of("cheap", Api::OpenAi).unwrap() == Prompts::default());
         // and all of them at once, with the old ones put aside
         std::fs::write(&main, "edited").unwrap();
         let aside = h.restore().unwrap();
@@ -572,7 +588,7 @@ mod tests {
         let wrong = |name: &str, text: &str| {
             let path = h.0.join(PROMPTS).join(name);
             std::fs::write(&path, text).unwrap();
-            let e = format!("{:#}", h.prompts("deepseek", Api::DeepSeek).unwrap_err());
+            let e = format!("{:#}", h.prompts_of("deepseek", Api::DeepSeek).unwrap_err());
             std::fs::remove_file(&path).unwrap();
             assert!(e.contains(name), "{e}");
             e
@@ -586,13 +602,13 @@ mod tests {
         assert!(wrong("deepseek/notes.toml", "waiting = 5").contains("string"));
         // but a line that an earlier version had is no mistake
         write_text(&h.0.join(PROMPTS).join("deepseek").join("notes.toml"), "watched = \"a\"\nmeant = \"a\"\nthink = \"a\"\nwaiting = \"b\"").unwrap();
-        assert_eq!(h.prompts("deepseek", Api::DeepSeek).unwrap().note("waiting", &[]), "b");
+        assert_eq!(h.prompts_of("deepseek", Api::DeepSeek).unwrap().note("waiting", &[]), "b");
         write_text(&h.0.join(PROMPTS).join("deepseek").join("tools.toml"), "picture = \"a\"\nclick = \"b\"").unwrap();
         write_text(&h.0.join(PROMPTS).join("deepseek").join("system.md"), "a\n{{quarters}}\nfour\n{{/quarters}}\nb").unwrap();
-        let old = h.prompts("deepseek", Api::DeepSeek).unwrap();
+        let old = h.prompts_of("deepseek", Api::DeepSeek).unwrap();
         assert_eq!((old.tool("click"), old.main(ALL)), ("b", "a\nb".into()));
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
-        assert!(format!("{:#}", h.prompts("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
+        assert!(format!("{:#}", h.prompts_of("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();
     }
 }

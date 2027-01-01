@@ -24,8 +24,8 @@ If something is broken: "Restore defaults" in the settings window. The files as 
 
 | Wanted | Change |
 |---|---|
-| Start earlier | lower `[live] ask_every_ms` and `pause_ms` |
-| Wait until I have finished | `[live] ask_every_ms = 0`, `pause_ms = 1200` |
+| Start earlier | lower `[live] respond_ms` and `ask_every_ms` |
+| Wait until I have finished | `[live] ask_every_ms = 0`, `respond_ms = 1200` |
 | Cheaper (GPT) | `[provider.openai] tier = "default"`, which is "Normal" in the settings window: half the price per token, may be slower |
 | More careful, even if slower | `effort` of the model in use to `low` or higher |
 | A limit per day | `[budget] daily_usd` |
@@ -64,7 +64,8 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
-- `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
+- `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only.
+- `look_back_s` (20): how many seconds back it can look, 10 to 60. 20 seconds take up to 96 MB of memory, 60 up to 256 MB.
 - `max_parallel` (1): how many requests may run at once while the user is speaking.
 - `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. If that one stays silent as well, the next ones come later and later, until you say something new.
 
@@ -120,8 +121,9 @@ Choose any name and write `[provider.<name>]` with `api = "openai"` or `"deepsee
 When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 - `model` (`"gpt-live-1.2"`): what writes down your words with "Just talk" and GPT, the choice between GPT-Live and Transcribe on the speech model page of the settings window. Both only write down what they hear; everything after that is the same. GPT-Live gets all of the sound, also while nobody speaks, and is charged by the time it is connected, USD 0.05 per minute. `""` is Transcribe, see `[transcribe.openai]`: sound is sent and charged only while somebody speaks, and the words are there sooner.
+- `respond_ms` (300): so long after the user has stopped speaking, it asks the model what to do, 200 to 10000. The words have to be there by then: that takes about 0.3 s with Transcribe, 1 s with GPT-Live, and 1 s with services that only write at the pauses.
 - `ask_every_ms` (2000): while the user is speaking, check at least this often whether something can be done. 0: not by the clock; otherwise 500 to 60000.
-- `pause_ms` (700): check after a pause of this length, 200 to 10000.
+- `pause_ms` (700): check once more after so long without a new word, 200 to 10000. While a key is held and OpenAI writes down the words, this is the first check.
 - `open_task` (true): while a task is going on, whatever is said counts as part of it. false: every sentence counts by itself.
 - `task_talk_s` (120): that ends after so many seconds of talk that has nothing to do with the task. 0: never.
 - `task_quiet_s` (600): after so many seconds of silence a task with a name is over. 0: never.

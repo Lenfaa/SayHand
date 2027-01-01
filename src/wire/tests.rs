@@ -216,6 +216,19 @@ fn what_is_not_taken_is_left_out() {
 }
 
 #[test]
+fn whoever_turns_down_how_long_to_think_is_told_to_think_little() {
+    let chat = Manner { depth: Depth::Effort, least: "none".into(), ..Manner::new(Format::Chat) };
+    let of = |m: &Manner| m.head(&json!({"model": "m", "reasoning": {"effort": "high"}, "input": []}))["reasoning_effort"].clone();
+    let calm = chat.after("reasoning_effort must be one of none, low").unwrap();
+    assert_eq!((of(&chat), of(&calm)), (json!("high"), json!("none")));
+    // if that is no help either, nothing is said about it
+    assert_eq!(of(&calm.after("unknown field reasoning_effort").unwrap()), Value::Null);
+    // anything else has nothing to do with it, and it is not remembered for the next time
+    assert!(!chat.after("tool_choice is not supported").unwrap().turned_down);
+    assert!(!serde_json::from_value::<Manner>(json!(calm)).unwrap().turned_down);
+}
+
+#[test]
 fn an_answer_in_chat_completions() {
     let events = [
         chat(json!({"role": "assistant", "content": null, "reasoning_content": "Let"})),

@@ -3,6 +3,7 @@
 //! as said to us: of who has spoken nothing is known but the words, and the model at work sees for itself whether there is anything to do. If
 //! there was nothing several times in a row, people are talking to each other, and it is asked less often.
 use super::*;
+use crate::latency;
 use crate::transcriber::{self, Transcriber};
 use crate::voice::{self, Cut, Gate};
 use std::sync::Mutex;
@@ -140,9 +141,9 @@ pub struct SoFar {
 
 /// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come,
 /// and `coming` whether somebody speaks. None: part of it could not be written down.
-pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
+pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, gate: Gate, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
     let all = Mutex::new((vec![], true));
-    listen(by, sound, Gate::held(), ledger, log, |e| match e {
+    listen(by, sound, gate, ledger, log, |e| match e {
         ListenEv::Words { text, ended, more, .. } => {
             let words = {
                 let mut all = all.lock().unwrap();
@@ -162,6 +163,30 @@ pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<V
     went.then(|| transcriber::join(&all))
 }
 
+impl Ears {
+    /// Write down everything that is said, until the microphone is closed. True: the words come while they are being said, and not only at the
+    /// pauses. `respond`: so long after a voice what was said counts as all of it.
+    pub fn listen(self, sound: mpsc::UnboundedReceiver<Vec<i16>>, respond: Duration, ledger: Ledger, log: Log, on: impl Fn(ListenEv) + Send + Sync + 'static) -> bool {
+        let by = match self {
+            Self::Live(l) => {
+                tokio::spawn(l.listen(sound, respond, ledger, log, on));
+                return true;
+            }
+            Self::Writer(by) => by,
+        };
+        if let Some(w) = by.word_by_word(&ledger) {
+            tokio::spawn(word_by_word::listen(by, w, sound, respond, ledger, log, on));
+            return true;
+        }
+        tokio::spawn({
+            let by = by.clone();
+            async move { by.warm().await }
+        });
+        tokio::spawn(listen(by, sound, Gate::open(respond), ledger, log, on));
+        false
+    }
+}
+
 impl Agent {
     /// The microphone is open all the time.
     pub(super) fn open_mic(&self) -> bool {
@@ -173,22 +198,9 @@ impl Agent {
         let ears = ears.clone();
         self.fresh = self.opts.sim.is_none().then(Instant::now);
         (self.coming, self.warmed) = (false, Instant::now());
-        let (ledger, log, tx) = (self.ledger.clone(), self.log.clone(), self.tx.clone());
-        let on = move |e| drop(tx.send(Ev::Listen(id, e)));
-        (self.letters, self.written, self.talk) = (true, true, Talked::new());
-        let by = match ears {
-            Ears::Live(l) => return drop(tokio::spawn(l.listen(sound, ledger, log, on))),
-            Ears::Writer(by) => by,
-        };
-        if let Some(w) = by.word_by_word(&ledger) {
-            return drop(tokio::spawn(word_by_word::listen(by, w, sound, ledger, log, on)));
-        }
-        self.letters = false;
-        tokio::spawn({
-            let by = by.clone();
-            async move { by.warm().await }
-        });
-        tokio::spawn(listen(by, sound, Gate::default(), ledger, log, on));
+        let tx = self.tx.clone();
+        (self.written, self.talk) = (true, Talked::new());
+        self.letters = ears.listen(sound, self.cfg.live.respond(), self.ledger.clone(), self.log.clone(), move |e| drop(tx.send(Ev::Listen(id, e))));
     }
 
     /// Somebody speaks, or what they said is on its way; or that is over.
@@ -219,6 +231,9 @@ impl Agent {
     /// This was said a moment ago: writing it down takes longer than saying it. `more`: more is on its way.
     pub(super) fn on_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool) {
         self.coming = more;
+        if latency::was_aside(began) {
+            return;
+        }
         // whoever has stopped everything did not mean what they had said before that; what they say from then on counts
         if began + DEAF < self.deaf_until {
             return;

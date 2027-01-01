@@ -122,8 +122,12 @@ impl Ear {
 
     /// At the pace at which it is spoken.
     async fn hears(&self, sound: Vec<i16>) -> Told {
+        self.hears_after(Duration::from_millis(300), sound).await
+    }
+
+    async fn hears_after(&self, respond: Duration, sound: Vec<i16>) -> Told {
         let ((tx, rx), out, t0) = (mpsc::unbounded_channel(), std::sync::Mutex::new(vec![]), Instant::now());
-        let listens = word_by_word::listen(self.by.clone(), self.writer(), rx, self.ledger.clone(), self.log.clone(), |e| {
+        let listens = word_by_word::listen(self.by.clone(), self.writer(), rx, respond, self.ledger.clone(), self.log.clone(), |e| {
             let what = match e {
                 ListenEv::Words { text, .. } => text,
                 ListenEv::Coming(more) => if more { "…".into() } else { return },
@@ -173,6 +177,18 @@ async fn words_come_while_they_are_said_and_silence_is_never_sent() {
     assert!(long.len() == 2 && (1.2..1.7).contains(&long[0]) && (0.8..1.3).contains(&long[1]), "only what was said, and a little around it: {long:?}");
     let costs = std::fs::read_to_string(e.dir.join("costs.jsonl")).unwrap();
     assert_eq!(costs.matches("m-live").count(), 2, "{costs}");
+}
+
+#[tokio::test]
+async fn whoever_wants_to_be_waited_for_is() {
+    // two sentences with 0.8 s between them
+    let says = || vec![sentence(&[], &[(20, "打开")], (200, "打开")), sentence(&[], &[(20, "浏览器")], (200, "浏览器"))];
+    for (ms, pauses, from) in [(300, 2, 3650), (1500, 1, 4850)] {
+        let (url, _sent) = pretend(vec![says()], 9).await;
+        let told = ear(&format!("waits-{ms}"), &url).hears_after(Duration::from_millis(ms), [quiet(1.0), service::speech(1.0), quiet(0.8), service::speech(0.6), quiet(2.4)].concat()).await;
+        let at: Vec<u64> = told.iter().filter(|t| t.1 == "|").map(|t| t.0).collect();
+        assert!(at.len() == pauses && (from..from + 400).contains(at.last().unwrap()), "{ms} ms: {told:?}");
+    }
 }
 
 /// A word begins more softly than anything that is noticed, also after a short pause: what was silent in it goes along with what follows.

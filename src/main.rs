@@ -3,6 +3,7 @@
 
 mod accounts;
 mod action;
+mod advanced;
 mod afterwards;
 mod agent;
 mod annotate;
@@ -34,6 +35,7 @@ mod key;
 mod keys;
 mod ledger;
 mod laps;
+mod latency;
 mod level_meter;
 mod listener;
 mod log;
@@ -490,7 +492,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let whole = matches!(hearing, Hearing::Held(_));
     let store = Arc::new(frame::FrameStore::default());
     if cfg.model.film {
-        store.film();
+        store.film(Duration::from_secs(cfg.model.look_back_s));
     }
     let sim = sim_file.map(|f| sim::Sim::load(Path::new(&f), state.as_deref(), store.clone(), log.clone())).transpose()?;
     // the console this runs in is in front right now; it is never a reason to look at its display
@@ -716,7 +718,7 @@ async fn command(mut args: Args) -> Result<()> {
             println!("{f}");
         }
     }
-    let prompts = home.prompts(&cfg.provider.name, cfg.provider.api)?;
+    let prompts = home.prompts(&cfg)?;
     if args.rest.is_empty() {
         bail!("缺少命令，用 --help 查看用法");
     }

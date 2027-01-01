@@ -3,8 +3,9 @@
 //! there, so a line that stays open in silence costs nothing.
 //!
 //! The letters are there 0.2 s after the voice, but the word that they were all comes only half a second later. Nobody waits for that: once
-//! nothing has been added for `SETTLED` they are taken for all of it, and whoever is at work is asked. If a last word comes after all, it is
-//! asked again. Only a yes to something that cannot be taken back waits for that word.
+//! nothing has been added for `SETTLED`, and the user has paused for as long as they want to be waited for, they are taken for all of it, and
+//! whoever is at work is asked. If a last word comes after all, it is asked again. Only a yes to something that cannot be taken back waits for
+//! that word.
 //!
 //! Whom it was meant for nobody says beforehand. The model at work sees the words, what was said before, and the screen, and does nothing if it
 //! was not for us. When it has found nothing to do several times in a row, people are talking to each other: until it does something again
@@ -57,24 +58,26 @@ struct Turn {
     /// When the first and the last letters came.
     first: Option<Instant>,
     last: Option<Instant>,
-    closed: bool,
+    /// When it was said that this was all of it.
+    closed: Option<Instant>,
     /// Over so many lines it has been told.
     lines: u32,
 }
 
 impl Turn {
     fn new(sound: Vec<i16>, began: Instant, now: Instant) -> Self {
-        Self { sound, told: 0, committed: false, item: None, words: String::new(), given: String::new(), began, ended: now, cut: None, first: None, last: None, closed: false, lines: 0 }
+        Self { sound, told: 0, committed: false, item: None, words: String::new(), given: String::new(), began, ended: now, cut: None, first: None, last: None, closed: None, lines: 0 }
     }
 
-    /// From when on these are taken for all the words; None: not before something else happens.
-    fn settles(&self) -> Option<Instant> {
+    /// From when on these are taken for all the words; None: not before something else happens. `respond`: the user is waited for so long.
+    fn settles(&self, respond: Duration) -> Option<Instant> {
         let cut = self.cut?;
-        Some(match self.last {
-            _ if self.closed => cut,
+        let written = match self.last {
+            _ if self.closed.is_some() => cut,
             Some(l) => l.max(cut) + SETTLED,
             None => cut + NO_WORDS,
-        })
+        };
+        Some(written.max(self.ended + respond))
     }
 
     fn anew(&mut self) {
@@ -109,10 +112,11 @@ async fn at(when: Option<Instant>) {
     }
 }
 
-/// Until the microphone is closed. If no line can be had at all, what is said is written down at the pauses instead.
-pub(super) async fn listen(by: Arc<Transcriber>, writer: Writer, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
+/// Until the microphone is closed. If no line can be had at all, what is said is written down at the pauses instead. `respond`: so long after a
+/// voice what was said counts as all of it.
+pub(super) async fn listen(by: Arc<Transcriber>, writer: Writer, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, respond: Duration, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
     on(ListenEv::Up { ms: 0 });
-    let left = Ear { by: &by, writer, log: &log, on: &on, turns: VecDeque::new(), line: None, coming: None, works: false, warned: false, failed: 0, lost: None, spoke: None, told: (false, true) }.listen(&mut sound).await;
+    let left = Ear { by: &by, writer, respond, log: &log, on: &on, turns: VecDeque::new(), line: None, coming: None, works: false, warned: false, failed: 0, lost: None, spoke: None, told: (false, true) }.listen(&mut sound).await;
     let Some(left) = left else { return };
     log.ev("ears_by_pauses", json!({}));
     for t in left {
@@ -121,12 +125,13 @@ pub(super) async fn listen(by: Arc<Transcriber>, writer: Writer, mut sound: mpsc
         }
     }
     on(ListenEv::Letters(false));
-    open_mic::listen(by, sound, Gate::default(), ledger, log, on).await;
+    open_mic::listen(by, sound, Gate::open(respond), ledger, log, on).await;
 }
 
 struct Ear<'a, F> {
     by: &'a Transcriber,
     writer: Writer,
+    respond: Duration,
     log: &'a Log,
     on: &'a F,
     turns: VecDeque<Turn>,
@@ -153,7 +158,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
         let mut since: VecDeque<Vec<i16>> = VecDeque::new();
         let (mut ping, mut alive) = (tokio::time::interval(PING_EVERY), Instant::now());
         loop {
-            let wanted = self.line.is_none() && self.coming.is_none() && (self.turns.iter().any(|t| !t.closed) || self.failed == 0 && self.spoke.is_none_or(|t| t.elapsed() < RECENT));
+            let wanted = self.line.is_none() && self.coming.is_none() && (self.turns.iter().any(|t| t.closed.is_none()) || self.failed == 0 && self.spoke.is_none_or(|t| t.elapsed() < RECENT));
             let try_at = wanted.then(|| self.lost.map_or_else(Instant::now, |t| t + if self.failed == 0 { Duration::ZERO } else { AGAIN * (1 << self.failed.min(AGAIN_MOST)) }));
             let due = self.due();
             tokio::select! {
@@ -219,7 +224,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
                     match r {
                         Ok(ws) => {
                             self.line = Some(ws);
-                            self.turns.iter_mut().for_each(Turn::anew);
+                            self.turns.iter_mut().filter(|t| t.closed.is_none()).for_each(Turn::anew);
                             self.log.ev("ear_line", json!({"ms": ms}));
                         }
                         Err(e) => {
@@ -248,8 +253,8 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
     fn due(&self) -> Option<Instant> {
         let now = Instant::now();
         let through = self.told.0 && self.turns.iter().all(|t| t.cut.is_some());
-        let settles = self.turns.iter().filter_map(Turn::settles).max().filter(|_| through).map(|t| t.max(now));
-        let closed = self.turns.iter().filter(|t| self.line.is_some() && !t.closed).filter_map(|t| t.cut).map(|t| t + CLOSED).min();
+        let settles = self.turns.iter().filter_map(|t| t.settles(self.respond)).max().filter(|_| through).map(|t| t.max(now));
+        let closed = self.turns.iter().filter(|t| self.line.is_some() && t.closed.is_none()).filter_map(|t| t.cut).map(|t| t + CLOSED).min();
         [settles, closed].into_iter().flatten().min()
     }
 
@@ -282,7 +287,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
             Told::SoFar(_) => {}
             Told::All(text) => {
                 if let Some(t) = turn.map(|i| &mut self.turns[i]) {
-                    t.closed = true;
+                    t.closed = Some(now);
                     t.words = text;
                 }
             }
@@ -306,7 +311,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
         let Some(t) = turn.map(|i| &mut self.turns[i]) else { return };
         // only ever is something added
         let new = push_to_talk::rest(&t.words, &t.given).unwrap_or_default().to_string();
-        if t.closed && push_to_talk::rest(&t.words, &t.given).is_none() {
+        if t.closed.is_some() && push_to_talk::rest(&t.words, &t.given).is_none() {
             self.log.ev("written_otherwise", json!({"was": self.log.private(&t.given), "is": self.log.private(&t.words)}));
         }
         if !new.contains(char::is_alphanumeric) {
@@ -336,7 +341,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
         self.log.ev("ear_line", json!({"gone": self.writer.key.redact(why)}));
         let now = Instant::now();
         // what has been written down is not passed on a second time, but it still has to be closed
-        let (over, turns): (VecDeque<Turn>, _) = std::mem::take(&mut self.turns).into_iter().partition(|t| t.lines >= LINES);
+        let (over, turns): (VecDeque<Turn>, _) = std::mem::take(&mut self.turns).into_iter().partition(|t| t.closed.is_none() && t.lines >= LINES);
         self.turns = turns;
         for t in over {
             if t.given.is_empty() {
@@ -368,7 +373,7 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
         let ms = |to: Option<Instant>, from: Instant| to.map(|t| t.saturating_duration_since(from).as_millis() as u64);
         let seconds = t.sound.len() as f64 / audio::RATE as f64;
         self.writer.charge(seconds);
-        self.log.ev("written_along", json!({"seconds": seconds, "first_ms": ms(t.first, t.began), "after": ms(t.last, t.ended), "closed_ms": ms(Some(now), t.ended), "closed": t.closed, "text": self.log.private(&t.words)}));
+        self.log.ev("written_along", json!({"seconds": seconds, "first_ms": ms(t.first, t.began), "after": ms(t.last, t.ended), "closed_ms": ms(t.closed.or(Some(now)), t.ended), "closed": t.closed.is_some(), "text": self.log.private(&t.words)}));
     }
 
     fn more(&mut self, more: bool) {
@@ -385,12 +390,13 @@ impl<F: Fn(ListenEv)> Ear<'_, F> {
     /// Whether more is coming, and what is through.
     fn pass_on(&mut self) {
         let now = Instant::now();
-        let more = self.turns.iter().any(|t| t.settles().is_none_or(|s| s > now));
+        let more = self.turns.iter().any(|t| t.settles(self.respond).is_none_or(|s| s > now));
         self.more(more);
-        if self.line.is_some() && self.turns.iter().any(|t| !t.closed && t.committed && t.cut.is_some_and(|c| now - c > CLOSED)) {
+        if self.line.is_some() && self.turns.iter().any(|t| t.closed.is_none() && t.committed && t.cut.is_some_and(|c| now - c > CLOSED)) {
             self.gone("最后几个字没有等到");
         }
-        while let Some(t) = self.turns.pop_front_if(|t| t.closed) {
+        // one that is written down stays until the user has been waited for, or nobody would be told of the pause
+        while let Some(t) = self.turns.pop_front_if(|t| t.closed.is_some() && t.settles(self.respond).is_some_and(|s| s <= now)) {
             self.through(&t, now);
         }
         if self.turns.is_empty() && !self.told.0 && !std::mem::replace(&mut self.told.1, true) {

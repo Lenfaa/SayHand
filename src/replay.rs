@@ -7,9 +7,9 @@ use crate::frame::{Frame, TILE, differs};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// How far back it goes, and how much memory it may take.
-pub const MEMORY: Duration = Duration::from_secs(20);
+/// How much memory it may take for twenty seconds, and however far back it goes.
 const BYTES: usize = 96 << 20;
+const BYTES_MOST: usize = 256 << 20;
 /// What comes and goes within this time counts as one moment.
 const EVERY: Duration = Duration::from_millis(100);
 /// A look that is gone again after this time is part of a movement. Of a square that keeps moving one look is kept in every `RARELY`, or a
@@ -35,8 +35,9 @@ struct Moment {
     squares: Vec<(usize, Box<[u8]>)>,
 }
 
-#[derive(Default)]
 pub struct Replay {
+    /// How far back it goes.
+    reach: Duration,
     moments: VecDeque<Moment>,
     bytes: usize,
     /// Nothing is known any more of the time before this.
@@ -64,6 +65,10 @@ fn square(k: usize, (w, h): (u32, u32)) -> [usize; 4] {
 }
 
 impl Replay {
+    pub fn new(reach: Duration) -> Self {
+        Self { reach, moments: VecDeque::new(), bytes: 0, cut: None, last: HashMap::new() }
+    }
+
     /// `old` has just been replaced by another picture of the same place, taken at `now`, that differs in these squares.
     pub fn note(&mut self, old: &Frame, changed: impl Iterator<Item = usize>, now: Instant) {
         let joins = self.moments.back().is_some_and(|m| now - m.until < EVERY);
@@ -85,7 +90,8 @@ impl Replay {
         if !m.squares.is_empty() {
             self.moments.push_back(m);
         }
-        while self.moments.len() > 1 && (self.bytes > BYTES || self.moments.front().is_some_and(|m| now - m.until > MEMORY)) {
+        let most = (BYTES / 20 * self.reach.as_secs() as usize).min(BYTES_MOST);
+        while self.moments.len() > 1 && (self.bytes > most || self.moments.front().is_some_and(|m| now - m.until > self.reach)) {
             let old = self.moments.pop_front().expect("there are several");
             self.bytes -= old.squares.iter().map(|s| s.1.len()).sum::<usize>();
             self.cut = Some(old.until);
@@ -94,7 +100,7 @@ impl Replay {
 
     /// Another place is on the screen now; nothing from before can be compared with it.
     pub fn clear(&mut self, now: Instant) {
-        *self = Self { cut: Some(now), ..Self::default() };
+        *self = Self { cut: Some(now), ..Self::new(self.reach) };
     }
 
     /// From when on it is known how the screen looked, if one wants to know it since then.
@@ -294,6 +300,8 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    const REACH: Duration = Duration::from_secs(20);
+
     /// Pictures that came at these times, each with this brightness in a box inside of `AREA`.
     fn filmed(all: &[(u64, u8)]) -> (Replay, Frame, Instant) {
         let t0 = Instant::now();
@@ -302,7 +310,7 @@ mod tests {
             paint(&mut f, Rect { x0: 120, y0: 110, x1: 180, y1: 150 }, v);
             f
         };
-        let (mut r, mut last) = (Replay::default(), draw(all[0].1));
+        let (mut r, mut last) = (Replay::new(REACH), draw(all[0].1));
         for &(at, v) in &all[1..] {
             let f = draw(v);
             // squares 1 to 3 of the rows 1 and 2, of 7 in a row
@@ -364,7 +372,7 @@ mod tests {
             boxes.iter().for_each(|b| paint(&mut f, b.0, b.1));
             f
         };
-        let (mut r, mut last) = (Replay::default(), draw(all[0].1));
+        let (mut r, mut last) = (Replay::new(REACH), draw(all[0].1));
         for (at, boxes) in &all[1..] {
             let f = draw(boxes);
             let moved: Vec<usize> = (0..20 * 15).filter(|&k| {
@@ -427,9 +435,20 @@ mod tests {
     }
 
     #[test]
+    fn it_goes_back_as_far_as_the_user_wants() {
+        for reach in [10, 20, 60] {
+            let (mut r, old, t0) = (Replay::new(Duration::from_secs(reach)), flat(400, 300, 10), Instant::now());
+            for s in 0..=90 {
+                r.note(&old, [8].into_iter(), t0 + ms(s * 1000));
+            }
+            assert_eq!(r.reaches(t0), t0 + ms((89 - reach) * 1000), "{reach} s");
+        }
+    }
+
+    #[test]
     fn squares_at_the_edge_are_smaller() {
         let t0 = Instant::now();
-        let (mut r, old) = (Replay::default(), flat(400, 300, 10));
+        let (mut r, old) = (Replay::new(REACH), flat(400, 300, 10));
         r.note(&old, 0..35, t0 + ms(500));
         assert_eq!(r.bytes, 400 * 300 * 4);
         let l = r.looks(&flat(400, 300, 250), [0, 0, 400, 300], t0, t0 + ms(1000));

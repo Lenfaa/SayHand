@@ -55,14 +55,14 @@ main.back>:not(header){--from:-18px}
 .row>:first-child{flex:none}
 .row .fill{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .note{flex:1;min-width:0;text-align:right;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* a small i beside a name. What it tells lies over the page and stays inside the window, whichever row it is */
+/* a small i beside a name. What it tells lies over the page and stays inside the window, wherever it is */
 .row>.what{position:static;flex:1;display:flex;align-items:center;gap:4px;overflow:visible}
-.about{width:32px;height:32px;display:grid;place-items:center;border-radius:50%;color:var(--sub);transition:color .15s,background .15s}
-.about:hover{color:var(--ink);background:var(--over)}
-.about:focus-visible{outline-offset:-2px;border-radius:50%}
-.tip{position:absolute;z-index:3;left:0;right:0;top:calc(100% - 4px);width:fit-content;padding:11px 15px;border-radius:14px;background:#fff;box-shadow:0 0 0 .5px rgba(24,28,38,.18),0 14px 36px rgba(24,28,38,.18);font-size:14px;line-height:1.6;white-space:pre-line;pointer-events:none;visibility:hidden;opacity:0;transform:translateY(-4px);transition:opacity .15s,transform .2s var(--out),visibility .15s}
+.mini{width:26px;height:26px;flex:none;display:grid;place-items:center;border-radius:50%;color:#b0b4be;transition:color .15s,background .15s}
+.mini:hover{color:var(--ink);background:var(--over)}
+.mini:focus-visible{outline-offset:-2px;border-radius:50%}
+.tip{color:var(--ink);position:absolute;z-index:3;left:0;right:0;top:calc(100% - 4px);width:fit-content;padding:11px 15px;border-radius:14px;background:#fff;box-shadow:0 0 0 .5px rgba(24,28,38,.18),0 14px 36px rgba(24,28,38,.18);font-size:14px;line-height:1.6;white-space:pre-line;pointer-events:none;visibility:hidden;opacity:0;transform:translateY(-4px);transition:opacity .15s,transform .2s var(--out),visibility .15s}
 .tip.up{top:auto;bottom:calc(100% - 4px);transform:translateY(4px)}
-.about:hover+.tip,.about:focus-visible+.tip{visibility:visible;opacity:1;transform:none}
+.mini:hover+.tip,.mini:focus-visible+.tip{visibility:visible;opacity:1;transform:none}
 /* every row that can be pressed is one piece, from one end to the other */
 button.row::before,.who>button:first-child::before{content:"";position:absolute;inset:3px -14px;border-radius:12px;transition:background .15s}
 button.row:not(:disabled):hover::before,.who:hover>button:first-child:not(:disabled)::before{background:var(--over)}
@@ -206,6 +206,39 @@ button.row:active kbd,.keys.new kbd{transform:translateY(1.5px);box-shadow:inset
 .dots{display:flex;gap:7px;justify-content:center;margin:18px 0 -8px;flex:none}
 .dots i{width:6px;height:6px;border-radius:3px;background:#d3d5da;transition:width .35s var(--out),background .35s}
 .dots i.on{width:18px;background:var(--ink)}
+/* the window with the advanced settings: what belongs to the model at work on the left, what counts for all of them on the right */
+main.advanced{display:grid;grid-template-columns:336px 1fr;column-gap:52px;align-content:start;padding:8px 40px 24px}
+main.advanced>header{display:none}
+.head{position:relative;display:flex;align-items:center;gap:4px;height:32px;font-size:13px;color:var(--sub)}
+.box{margin:0 -15px 20px;padding:5px 15px;border-radius:16px;background:var(--soft)}
+.box .seg{--c:46px;background:var(--over)}
+/* somebody has written one more level into the file */
+.box .seg:has(button:nth-of-type(5)){--c:37px}
+.box .seg:has(button:nth-of-type(5)) button{padding:0;font-size:13px}
+.advanced .group{margin-top:0}
+.advanced .row{gap:10px}
+.advanced .group+.group{margin-top:14px}
+.what.unfit{color:#a0a4af}
+.slide{position:relative;width:184px;height:28px;flex:none}
+.slide input{appearance:none;width:100%;height:100%;margin:0;background:none}
+.slide input::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--ink) calc(10px + (100% - 20px)*var(--at)),var(--track) 0)}
+.slide input::-webkit-slider-thumb{appearance:none;width:20px;height:20px;margin-top:-8px;border-radius:50%;background:#fff;box-shadow:0 0 0 .5px rgba(20,24,34,.16),0 1px 5px rgba(20,24,34,.28);transition:transform .12s}
+.slide input:active::-webkit-slider-thumb{transform:scale(1.12)}
+/* where it was when it was delivered */
+.slide i{position:absolute;top:25px;left:calc(8px + (100% - 20px)*var(--usual));width:4px;height:4px;border-radius:50%;background:#a0a4af}
+.num{width:58px;flex:none;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
+.pointer{flex:none;margin:-10px 0}
+.pointer svg{display:block;height:100%}
+.pill{min-width:60px;height:34px;padding:0 14px;flex:none;border-radius:10px;background:var(--track);font-size:14px;text-align:center;transition:background .15s,transform .12s}
+.pill:hover{background:var(--down)}
+.pill:active{transform:scale(.95)}
+.step{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--sub)}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--down);border-top-color:var(--ink);animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.times{display:grid;gap:1px;font-size:13px;line-height:1.5;color:var(--sub)}
+.times span{display:flex;justify-content:space-between;gap:10px}
+.times b{font-weight:500;font-size:14px;line-height:1.4;color:var(--ink);font-variant-numeric:tabular-nums}
+.tiny.no{color:var(--bad);white-space:normal}
 /* what it should know about the user, one row each */
 .lines{flex:1;min-height:0;overflow-y:auto;margin-top:16px;border-top:1px solid var(--line);scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
 .line{display:flex;align-items:center;gap:10px;min-height:50px;border-bottom:1px solid var(--line)}
@@ -235,7 +268,7 @@ button.row:active kbd,.keys.new kbd{transform:translateY(1.5px);box-shadow:inset
 .line.gone{animation:gone .24s ease-in forwards}
 @keyframes gone{to{opacity:0;transform:translateX(24px)}}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
-@media (forced-colors:active){.thumb{border:2px solid Highlight}.go,.field,.sheet,.tile,.flip{border:1px solid ButtonText}.tile[aria-pressed=true]{border-color:Highlight}button.row:not(:disabled):hover::before,.who:hover>button:first-child:not(:disabled)::before,.names .at,.pop button:hover{outline:2px solid Highlight;outline-offset:-2px}}
+@media (forced-colors:active){.thumb{border:2px solid Highlight}.go,.field,.sheet,.tile,.flip{border:1px solid ButtonText}.tile[aria-pressed=true]{border-color:Highlight}button.row:not(:disabled):hover::before,.who:hover>button:first-child:not(:disabled)::before,.names .at,.pop button:hover{outline:2px solid Highlight;outline-offset:-2px}.slide input::-webkit-slider-runnable-track{border:1px solid ButtonText}.slide input::-webkit-slider-thumb{border:3px solid ButtonText}.pill{border:1px solid ButtonText}}
 </style>
 </head>
 <body>
@@ -251,10 +284,24 @@ const WORDS = {
     work: "操作模型", hear: "听写模型", custom: "自定义", customApi: "自定义 API", unset: "未设置", noHear: "订阅不含听写", oneMore: "还差这一步", planOneMore: "ChatGPT 订阅已连接。\n订阅不含听写，还差这一步。", needKey: "ChatGPT 订阅不含听写，需要一个 API Key", shared: "和操作模型共用", typeOnly: "先不设置，用打字", tryType: "点小球打字",
     signin: "登录", loginBad: "登录失败", again: "重试", other: "换个账号", team: "团队账号可能被管理员限制", url: "地址", modelName: "模型名", choose: "选择或搜索", listing: "正在获取…", noList: "没有取到模型列表，请手动填写", noModel: "选择模型", addService: "添加服务商", label: "名称", edit: "编辑", save: "保存",
     dropSure: (name) => `删除 ${name}？`, dropped: (then) => "会停下正在做的事，" + then.map(([side, who]) => (who ? `${side}改用 ${who}` : `${side}变为未设置`)).join("，"), test: "测试", testing: "正在测试…", use: "使用",
-    speed: "响应速度", "more-plan": "快速更耗订阅额度", "more-api": "快速费用更高", "no-account": "订阅账户不支持快速模式", "no-project": "API 项目不支持快速模式", "no-now": "快速暂时不可用", normal: "普通", quick: "快速", precise: "精确点击", "about-precise": "点击经常不准时再开启。\n每次点击前会先放大确认位置，每次慢约 1 秒。", about: "说明", off: "关", on: "开", pointer: "鼠标移动速度", slow: "慢", fast: "快", language: "语言", prefs: "自定义指令", reset: "恢复默认", resetSure: "恢复默认设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
+    speed: "响应速度", "more-plan": "快速更耗订阅额度", "more-api": "快速费用更高", "no-account": "订阅账户不支持快速模式", "no-project": "API 项目不支持快速模式", "no-now": "快速暂时不可用", normal: "普通", quick: "快速", about: "说明", pointer: "鼠标移动速度", slow: "慢", fast: "快", language: "语言", prefs: "自定义指令", reset: "恢复默认", resetSure: "恢复全部设置，包括进阶设置？", restore: "恢复", restored: "已恢复", agent: "让 AI 帮你改", copied: "已复制",
     ear: "持续聆听", live: "GPT-Live", letters: "Transcribe",
     mic: "麦克风", mics: "系统默认", nomic: "没有麦克风", quiet: "没有声音", way: "说话方式", key: "按住说话", open: "持续聆听", hot: "快捷键", press: "按下想用的键", badkey: "这个键不能用",
     tryKey: (k) => ["按住 ", k, " 说话"], tryOpen: "说句话试试", add: "添加", drop: "删除", whole: "展开", done: "完成", left: (n) => `还能写 ${n} 字`, over: (n) => `超出 ${n} 字`, tooMuch: (n, most) => `共 ${n} 字，只用前 ${most} 字`, giveUp: "放弃这次修改？", giveUpYes: "放弃", clearPrefs: "清空自定义指令", clearLog: "清空使用记录", sureP: "清空自定义指令？", sureL: "清空使用记录？", clear: "清空",
+    // the advanced settings, by the names the program has for them, and what the small i beside each of them tells
+    advanced: "进阶设置", all: "所有模型", none: "关", low: "低", medium: "中", high: "高", max: "最高", off: "关", s: "秒", ms: "毫秒", px: "像素", unfit: "不支持",
+    effort: "推理强度", "about-effort": "强度越高，复杂任务越准确，响应也越慢。",
+    think: "推理", "about-think": "开启后，复杂任务更准确，响应也更慢。",
+    precise: "精确点击", "about-precise": "每次点击前放大确认位置，每次约多 1 秒。",
+    respond_ms: "停顿后响应", "about-respond_ms": "持续聆听时，停顿超过此时长即开始响应。",
+    ask_every_ms: "说话中响应间隔", "about-ask_every_ms": "连续说话时，每隔多久响应一次。间隔越短，费用越高。",
+    quiet_ms: "画面静止后响应", "about-quiet_ms": "操作后，画面静止超过此时长才继续下一步。",
+    go_on_s: "手动操作后继续", "about-go_on_s": "你点击或按键后，停手超过此时长即继续任务。设为“关”时，等你开口再继续。",
+    look_back_s: "回看时长", "about-look_back_s": "可回看最近多久的画面。仅保存在内存中，时间越长占用越多。",
+    letter_ms: "打字间隔", "about-letter_ms": "每个字符之间的间隔。漏字或乱序时可调大。",
+    size: "指针大小",
+    ask_first: "发送、删除、付款前确认", "about-ask_first": "执行无法撤销的操作前先询问你。",
+    latency: "延迟测试", "about-latency": "发送一次简短请求，不含截图。实际操作耗时更长。", speak: "请说话", write: "正在识别…", first: "出声到首字", whole: "说完到整句",
     // what can be added with one press: on the button, and as it is written down; … is for the user to fill in
     ideas: [["干活更积极", "干活更积极"], ["少说话", "少说话"], ["多等我确认", "多等我确认，动手前先问我"], ["主要教我怎么做", "主要教我怎么做，不要替我操作"], ["默认用…浏览器", "默认用 … 浏览器"]],
   },
@@ -264,10 +311,23 @@ const WORDS = {
     work: "Action model", hear: "Speech model", custom: "Custom", customApi: "Custom API", unset: "Not set", noHear: "Not part of the plan", oneMore: "One more step", planOneMore: "ChatGPT plan connected.\nIt doesn’t include speech: one more step.", needKey: "The ChatGPT plan doesn’t include speech. It needs an API key", shared: "Same key as the action model", typeOnly: "Not now, I’ll type", tryType: "Click the ball and type",
     signin: "Sign in", loginBad: "Sign-in failed", again: "Try again", other: "Use another account", team: "Team accounts may be restricted by their admin", url: "Address", modelName: "Model", choose: "Choose or search", listing: "Loading…", noList: "No list of models here. Enter the name", noModel: "Choose a model", addService: "Add a provider", label: "Name", edit: "Edit", save: "Save",
     dropSure: (name) => `Delete ${name}?`, dropped: (then) => "Stops what it is doing. " + then.map(([side, who]) => (who ? `${side} changes to ${who}` : `${side} will not be set`)).join(". "), test: "Test", testing: "Testing…", use: "Use it",
-    speed: "Response speed", "more-plan": "Fast uses more of your plan", "more-api": "Fast costs more", "no-account": "No fast mode on this plan", "no-project": "No fast mode in this project", "no-now": "Unavailable for now", normal: "Normal", quick: "Fast", precise: "Precise clicking", "about-precise": "Turn this on if clicks often miss.\nBefore every click the spot is enlarged and checked, which takes about 1 second more each time.", about: "More about this", off: "Off", on: "On", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Custom instructions", reset: "Restore defaults", resetSure: "Restore defaults?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
+    speed: "Response speed", "more-plan": "Fast uses more of your plan", "more-api": "Fast costs more", "no-account": "No fast mode on this plan", "no-project": "No fast mode in this project", "no-now": "Unavailable for now", normal: "Normal", quick: "Fast", about: "More about this", pointer: "Pointer speed", slow: "Slow", fast: "Fast", language: "Language", prefs: "Custom instructions", reset: "Restore defaults", resetSure: "Restore all, advanced settings too?", restore: "Restore", restored: "Restored", agent: "Let your AI change it", copied: "Copied",
     ear: "Just talk", live: "GPT-Live", letters: "Transcribe",
     mic: "Microphone", mics: "System default", nomic: "No microphone", quiet: "No sound", way: "How to talk", key: "Hold to talk", open: "Just talk", hot: "Shortcut", press: "Press a key", badkey: "This key can’t be used",
     tryKey: (k) => ["Hold ", k, " and talk"], tryOpen: "Just talk", add: "Add", drop: "Delete", whole: "Open", done: "Done", left: (n) => `${n} characters left`, over: (n) => `${n} characters too many`, tooMuch: (n, most) => `${n} characters, only the first ${most} are used`, giveUp: "Discard this change?", giveUpYes: "Discard", clearPrefs: "Clear custom instructions", clearLog: "Clear history", sureP: "Clear custom instructions?", sureL: "Clear history?", clear: "Clear",
+    advanced: "Advanced", all: "All models", none: "Off", low: "Low", medium: "Med", high: "High", max: "Max", off: "Off", s: "s", ms: "ms", px: "px", unfit: "Not supported",
+    effort: "Reasoning", "about-effort": "Higher is more accurate on complex tasks, and slower.",
+    think: "Reasoning", "about-think": "More accurate on complex tasks, and slower.",
+    precise: "Precise clicking", "about-precise": "Enlarges and checks the spot before every click, about 1 second more each time.",
+    respond_ms: "After a pause", "about-respond_ms": "With “Just talk”, it responds once you have paused for this long.",
+    ask_every_ms: "While you talk", "about-ask_every_ms": "While you keep talking, it responds this often. Shorter intervals cost more.",
+    quiet_ms: "Once screen is still", "about-quiet_ms": "After each action, it goes on once the screen has been still for this long.",
+    go_on_s: "After your input", "about-go_on_s": "When you click or press a key, it goes on with the task once you have stopped for this long. When off, it waits until you speak.",
+    look_back_s: "Look back", "about-look_back_s": "How far back it can see what was on the screen. This is kept in memory only, and longer takes more of it.",
+    letter_ms: "Typing interval", "about-letter_ms": "The time between two characters. Raise it if characters get lost or mixed up.",
+    size: "Pointer size",
+    ask_first: "Confirm send, delete, pay", "about-ask_first": "Asks you before it does something that can’t be undone.",
+    latency: "Latency test", "about-latency": "Sends one short request without a screenshot. Real actions take longer.", speak: "Say something", write: "Transcribing…", first: "To the first word", whole: "To the full text",
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
   },
 };
@@ -278,7 +338,10 @@ const ICON = {
   on: line("M3.5 9.5 7.5 13.5 14.5 5", "#22252d", 18, 'class="tick" stroke-width="2"'),
   drop: line("M5 5l8 8M13 5l-8 8", "currentColor", 16),
   dots: line("M4 9h.01M9 9h.01M14 9h.01", "currentColor", 18, 'stroke-width="2.2"'),
-  about: '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="6.6"/><path d="M8 7.4v3.7" stroke-width="1.5"/><path d="M8 4.9h.01" stroke-width="1.9"/></svg>',
+  about: '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="6.6"/><path d="M8 7.4v3.7" stroke-width="1.5"/><path d="M8 4.9h.01" stroke-width="1.9"/></svg>',
+  undo: line("M3.5 7h7a4 4 0 0 1 0 8H7M6.5 4 3.5 7l3 3", "currentColor", 16),
+  // as it is on the screen, see ARROW in overlay.rs
+  pointer: '<svg aria-hidden="true" viewBox="0 0 1 1" fill="currentColor"><path d="M0 0 .94 .4 .53 .53 .4 .94Z"/></svg>',
   good: line("M3.5 9.5 7.5 13.5 14.5 5", "currentColor", 18, 'class="tick"'),
   bad: line("M5 5l8 8M13 5l-8 8", "currentColor"),
   down: line("M4 7l5 5 5-5", "#646771", 16),
@@ -296,10 +359,11 @@ const tell = (what, more) => host && host.postMessage({ do: what, ...more });
 // What the program says. lang: zh, en. work, hear: whose account does the work (plan, api, deepseek, custom) and whose writes down what is said (api, deepseek, custom); "" none.
 // acc: the accounts there are: plan: { mail }, api, deepseek: { tail }; null: not connected.
 // services: the user's own ones, [{ id, name, url, host, key: there is one, tail, work, hear: the model chosen there for each, "" none yet, full: { work, hear: what the service calls it, "" where its id says it all }, after: { work, hear: null: it does nothing there, or who takes over if it is deleted, { who, id }, who "": nobody } }]. service: { work, hear: the id of the one that is used, "" none of them }.
-// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done; ear, live or letters: who of OpenAI hears the user while no key is held.
+// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others; ear, live or letters: who of OpenAI hears the user while no key is held.
 // page: the one to begin with, if there is one. talk: { mode: key | open, key: "f8", name: "F8", mic: "", mics: ["…"], looking: the microphones are still being looked for }. prefs: { lines: ["…"], most, log }: one of them may have several paragraphs; most is how long all of them together may be; log: there is something to clear.
+// advanced: only in the window with the advanced settings, each by its name in ADVANCED. Every one has { value, usual: as it was delivered }, and besides options: ["none", …], or min, max, step and off: true if 0 is possible, too, and means not at all; without any of these value is on or off. null: the model at work cannot do it; not there: nobody knows whether it can.
 let state = null;
-// Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
+// Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref, advanced: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
 // was: the one that is open alone, as it stands in the list, null: a new one; text: as it is now; at: how far down the list was.
 // edit: another key is being typed although there is one. form, test: the user's own service, as typed and what came of trying it. names: the models it says it has, { of: which address and key, n: which question, all: [[id, full], …], null while it is asked }. pick: the list of microphones is open.
 let view = { page: "", from: "first", who: "deepseek", side: "work", tab: "gpt", id: "", up: "model", edit: false, form: {}, test: null, names: null, pick: false, setup: false, busy: false, wrong: "", sure: "", said: "", grab: false, grabbed: "", was: null, text: "", at: 0 };
@@ -392,19 +456,15 @@ function micList() {
 // tiny: what there is to know about it, in one line below the name. With a why the dark part stands on what there really is, and the line says why
 // it is not what was chosen.
 const choice = (r, tiny) => el("div", { class: "row" + (r.why ? " less " + r.why : "") }, el("span", { class: "fill", style: "flex:1" }, w(r.name), r.why ? el("span", { class: "tiny", role: "status" }, w("no-" + r.why)) : tiny && el("span", { class: "tiny" }, tiny)), seg(r));
-// What is told lies above its row if it would go beyond the lower edge of the window.
-const place = (tip) => tip.classList.toggle("up", tip.closest(".row").getBoundingClientRect().bottom + tip.offsetHeight + 8 > innerHeight);
-// On or off.
-function flip(r) {
-  const on = r.value === "on";
-  return el("button", { class: "flip", id: r.id, role: "switch", "aria-checked": String(on), "aria-label": w(r.name), onclick: () => { r.value = on ? "off" : "on"; choose(r.id, r.value, r.value); } },
-    el("span", { class: "thumb", id: "thumb-" + r.id, style: `transform:translateX(${on ? 16 : 0}px)` }));
+// A small i, if there is something to tell about it: that is only seen while the pointer or the focus is there.
+function about(id) {
+  const words = WORDS[state.lang]["about-" + id];
+  if (!words) return null;
+  const tip = el("span", { class: "tip", role: "tooltip", id: "tip-" + id }, words), see = () => place(tip);
+  return [el("button", { class: "mini", id: "about-" + id, "aria-label": w("about"), "aria-describedby": tip.id, onpointerenter: see, onfocus: see }, icon("about")), tip];
 }
-// A switch with a small i: what there is to know about it is only seen while the pointer or the focus is there.
-const explained = (r) => {
-  const tip = el("span", { class: "tip", role: "tooltip", id: "tip-" + r.id }, w("about-" + r.name));
-  return el("div", { class: "row" }, el("span", { class: "fill what" }, w(r.name), el("button", { class: "about", id: "about-" + r.id, "aria-label": w("about"), "aria-describedby": "tip-" + r.id, onpointerenter: () => place(tip), onfocus: () => place(tip) }, icon("about")), tip), flip(r));
-};
+// What is told lies above its row if it would go beyond the lower edge of the window.
+const place = (tip) => tip.classList.toggle("up", tip.offsetParent.getBoundingClientRect().bottom + tip.offsetHeight + 8 > innerHeight);
 const ways = () => ({ id: "mode", name: "way", value: state.talk.mode, options: [["key", "key"], ["open", "open"]] });
 
 const next = (words, page, more) => go(words, () => (page ? move({ page }) : finish()), { id: "next", ...more });
@@ -669,13 +729,102 @@ function pick(side, x) {
 const more = (tab) => w(owner("work", tab) === "plan" ? "more-plan" : "more-api");
 const speed = (tab) => state.rows.filter((r) => r.id === (tab === "gpt" ? "speed" : "speed-" + tab)).map((r) => choice(r, more(tab)));
 const ear = () => state.rows.filter((r) => r.id === "ear").map((r) => choice(r));
-const precise = (tab) => state.rows.filter((r) => r.id === "precise-" + tab).map(explained);
 // Those that are there, each with the model this side uses of it. A press changes to it; one that has no model for this side yet is asked for it first.
 const services = () => el("div", { class: "rows many", style: "margin-top:14px" }, state.services.map((x) => {
   const { side } = view, on = state.service[side] === x.id;
   return el("div", { class: "who" + chosen(x.id) }, el("button", { id: "s-" + x.id, "aria-pressed": String(on), disabled: on, onclick: () => (x[side] ? pick(side, x) : change(x)) }, el("span", {}, x.name), el("span", { class: "tiny" }, x.full[side] || x[side] || w("noModel"))),
     text(w("edit"), () => change(x), { id: "edit-" + x.id, "aria-label": w("edit") + " " + x.name }), on ? icon("on") : el("span", { style: "width:18px" }));
 }), el("button", { class: "row", id: "add", onclick: () => move({ page: "service", id: "", up: view.page, form: {} }) }, el("span", { class: "fill" }, w("add")), icon("more")));
+
+// --- the advanced settings ---
+
+// What there is, by the names the program has for it. unit: what is shown, per: so many of what the program counts in make one of them. look: a picture beside it that is always so many pixels high.
+const ADVANCED = {
+  model: [{ id: "effort" }, { id: "think" }, { id: "precise" }],
+  waits: [{ id: "respond_ms", unit: "s", per: 1000 }, { id: "ask_every_ms", unit: "s", per: 1000 }, { id: "quiet_ms", unit: "s", per: 1000 }, { id: "go_on_s", unit: "s" }, { id: "look_back_s", unit: "s" }],
+  hands: [{ id: "letter_ms", unit: "ms" }, { id: "size", unit: "px", look: () => el("span", { class: "pointer", html: ICON.pointer }) }, { id: "ask_first" }],
+};
+function put(id, value) {
+  state.advanced[id].value = value;
+  draw();
+  tell("set", { id, value: String(value) });
+}
+const options = (part) => ADVANCED[part].filter((o) => state.advanced[o.id] !== undefined).map(option);
+function option(o) {
+  const { id, look } = o, now = state.advanced[id], called = (look) => el("span", { class: "fill what" + look }, w(id), about(id));
+  if (!now) return el("div", { class: "row" }, called(" unfit"), el("span", { class: "note" }, w("unfit")));
+  const picture = look?.();
+  // the place of the way back is kept free, so that nothing moves when it comes
+  return el("div", { class: "row" }, called(""), picture, now.value === now.usual ? el("span", { class: "mini" }) : undo(id), now.options ? levels(id) : now.step ? slider(o, picture) : flip(id));
+}
+// The way back to the value it was delivered with.
+const undo = (id) => el("button", { class: "mini", id: "undo-" + id, "aria-label": w("reset") + " " + w(id), onclick: () => {
+  put(id, state.advanced[id].usual);
+  document.querySelector(`#${id},#${id}-${state.advanced[id].usual}`).focus();
+} }, icon("undo"));
+// One of several.
+function levels(id) {
+  const { value, options } = state.advanced[id];
+  return seg({ id, name: id, value, options: options.map((v) => [v, v]), press: (v) => put(id, v) });
+}
+// On or off.
+function flip(id) {
+  const on = state.advanced[id].value === "on";
+  return el("button", { class: "flip", id, role: "switch", "aria-checked": String(on), "aria-label": w(id), onclick: () => put(id, on ? "off" : "on") },
+    el("span", { class: "thumb", id: "thumb-" + id, style: `transform:translateX(${on ? 16 : 0}px)` }));
+}
+// A number. What it stands for is seen while it is moved, and it is kept when it is let go.
+function slider({ id, unit, per = 1 }, picture) {
+  const { value, usual, min, max, step, off } = state.advanced[id];
+  // the places it can have are counted from 0; if it can be off, that is the first of them
+  const low = off ? 1 : 0, last = Math.round((max - min) / step) + low, within = (n) => Math.min(last, Math.max(0, n));
+  const valueAt = (n) => (n < low ? 0 : +(min + (n - low) * step).toFixed(3)), placeOf = (v) => (off && !v ? 0 : within((v - min) / step + low));
+  const input = el("input", { type: "range", id, min: 0, max: last, step: "any", "aria-label": w(id) }), number = el("span", { class: "num" });
+  let at, moved = false;
+  const show = (v) => {
+    at = v;
+    input.value = placeOf(v);
+    input.style.setProperty("--at", placeOf(v) / last);
+    number.textContent = off && !v ? w("off") : `${+(v / per).toFixed(2)} ${w(unit)}`;
+    input.setAttribute("aria-valuetext", number.textContent);
+    if (picture) picture.style.height = v + "px";
+  };
+  const change = (v) => { moved = true; show(v); }, hold = () => { held = Infinity; };
+  // whatever takes the focus away ends it as well, and so does drawing it anew: then there is nothing to keep
+  const keep = () => {
+    held = 0;
+    if (moved && at !== state.advanced[id].value) put(id, at);
+    moved = false;
+  };
+  // it stays a little longer where it was when it was delivered, but the places beside that can be reached, too
+  input.addEventListener("input", () => change(Math.abs(input.value - placeOf(usual)) < 0.8 ? usual : valueAt(Math.round(input.value))));
+  input.addEventListener("keydown", (e) => {
+    const by = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, Home: -last, End: last }[e.key];
+    if (!by) return;
+    e.preventDefault();
+    hold();
+    change(valueAt(within(Math.round(placeOf(at)) + by)));
+  });
+  input.addEventListener("pointerdown", hold);
+  for (const end of ["change", "keyup", "blur"]) input.addEventListener(end, keep);
+  show(value);
+  return [el("span", { class: "slide", style: `--usual:${placeOf(usual) / last}` }, input, el("i")), number];
+}
+
+// How long the two models take to answer. Each by its side: { step, times: { total } or { first, whole } in seconds, why: it did not work }.
+// step: run, speak: the user is to say something, write: that is being written down, done, failed.
+let tests = {};
+function test(side) {
+  const { step, times, why } = tests[side] || {}, busy = ["run", "speak", "write"].includes(step);
+  const press = () => { tests[side] = busy ? undefined : { step: "run" }; draw(); tell("time", { side, on: !busy }); };
+  return el("div", { class: "row" }, el("span", { class: "fill" }, w(side), step === "failed" && el("span", { class: "tiny no", role: "status" }, why)),
+    !state[side] ? el("span", { class: "note" }, w("unset")) : [
+      busy && el("span", { class: "step", role: "status" }, step === "speak" ? bars() : el("span", { class: "spin" }), w(step === "run" ? "testing" : step)),
+      step === "done" && el("span", { class: "times", role: "status" }, Object.entries(times).map(([k, s]) => el("span", {}, k !== "total" && w(k), el("b", {}, `${s.toFixed(2)} ${w("s")}`)))),
+      el("button", { class: "pill", id: "test-" + side, onclick: press }, w(busy ? "cancel" : "test")),
+    ]);
+}
+const head = (words, id) => el("div", { class: "head" }, words, id && about(id));
 
 // --- the pages ---
 
@@ -693,6 +842,12 @@ const langs = () => ({ id: "lang", name: "language", value: state.lang, options:
 const BALL = { hello: [264, 226], first: [128, 112], hearing: [128, 112], login: [172, 200], mic: [172, 142], talk: [104, 100], ready: [264, 226], home: [90, 72] };
 
 const PAGES = {
+  advanced: () => [
+    el("div", {}, head(!any() ? w("work") : state.work === "custom" ? small("work") : big("work")),
+      el("div", { class: "box" }, any() ? options("model") : el("div", { class: "row" }, w("unset"))),
+      head(w("latency"), "latency"), ["work", "hear"].map(test)),
+    el("div", {}, head(w("all")), el("div", { class: "group" }, options("waits")), el("div", { class: "group" }, options("hands"))),
+  ],
   hello: () => [
     space(330),
     el("h1", { class: "center" }, "SayHand"),
@@ -753,7 +908,7 @@ const PAGES = {
         state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
         state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
         el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
-      el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); draw(); }, { id: "agent" })]),
+      el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), text(w("advanced"), () => tell("advanced"), { id: "advanced" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); draw(); }, { id: "agent" })]),
       micList(),
     ];
   },
@@ -869,10 +1024,10 @@ const PAGES = {
         speed(tab)),
       tab === "custom" && (state.services.length ? services() : service()),
       // below the list and not in it: it does not move away when there are many
-      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows" }, speed(tab), precise(tab)),
+      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows" }, speed(tab)),
       typing && keyForm(tab, side === "hear" && state.work === "plan" && !state.hear && w("needKey")),
       ["api", "deepseek"].includes(tab) && !typing && el("div", { class: "rows", style: "margin-top:14px" },
-        account(side, tab, "API Key", "···· " + acc(side, tab).tail + (side === "hear" && state.work === tab ? "  ·  " + w("shared") : ""), change, change), side === "work" && [speed(tab), precise(tab)], side === "hear" && tab === "api" && ear()),
+        account(side, tab, "API Key", "···· " + acc(side, tab).tail + (side === "hear" && state.work === tab ? "  ·  " + w("shared") : ""), change, change), side === "work" && speed(tab), side === "hear" && tab === "api" && ear()),
       who && who !== "custom" && !typing && el("div", { class: "low" }, who === "plan" ? text(w("usage"), () => tell("open", { what: "usage" })) : el("span"), text(w(who === "plan" ? "out" : "cut"), () => tell("cut", { who, side }), { id: "cut" })),
     ];
   },
@@ -982,6 +1137,7 @@ function draw(other) {
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   const back = BACK[view.page]?.(), skip = view.setup && SKIP[view.page];
   page.replaceChildren(el("header", {}, back ? el("button", { class: "ico", "aria-label": w("back"), id: "back", onclick: () => move({ page: back }) }, icon("back")) : el("span"), skip && text(w("skip"), () => move({ page: skip }), { id: "skip" })), ...PAGES[view.page]().flat().filter(Boolean));
+  page.classList.toggle("advanced", view.page === "advanced");
   document.querySelectorAll(".tip").forEach(place);
   const [size, y] = BALL[view.page] || [0, 40];
   ball.style.transform = `translateY(${y - 100}px) scale(${(size || 60) / 200})`;
@@ -1073,14 +1229,20 @@ function wide(l) {
 // --- what the program says ---
 
 function learn(s) {
+  const who = (side) => state?.advanced && big(side) + small(side), before = ["work", "hear"].map(who);
   state = s;
-  for (const side of ["work", "hear"]) last[side] = s.service[side] || last[side];
+  ["work", "hear"].forEach((side, i) => {
+    last[side] = s.service[side] || last[side];
+    // what was measured was somebody else
+    if (who(side) !== before[i]) delete tests[side];
+  });
 }
 const SAYS = {
   // everything there is to show; sent at the start and after every change
   state(m) {
     const start = !state;
     learn(m.state);
+    if (state.advanced) return start ? move({ page: "advanced" }) : draw();
     if (start && state.page === "speak" && any()) return move({ page: "home", pick: true });
     if (start && (state.page === "work" || state.page === "hear") && any()) return open(state.page);
     if (start) return move(state.first ? { page: "hello", setup: true } : { page: any() ? "home" : "first", setup: !any() });
@@ -1112,6 +1274,12 @@ const SAYS = {
   // what came of trying the user's own service. bad: the line that is to blame, if it is one of them
   tested(m) {
     if (view.test === "run") move({ test: { ok: m.ok, text: m.text, bad: m.bad } });
+  },
+  // how far the test of one side is, see tests. It may have been stopped in the meantime
+  time(m) {
+    if (!tests[m.side]) return;
+    tests[m.side] = m;
+    draw();
   },
   // the models the user's own service has; n: which question this answers
   models(m) {

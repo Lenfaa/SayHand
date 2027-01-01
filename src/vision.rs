@@ -681,6 +681,28 @@ impl Vision {
         p.told(error)
     }
 
+    /// How long a short question takes until all of its answer is there, with the connection already open as it is at work. It thinks as long
+    /// as it does there.
+    pub async fn there_and_back(&self, hold: Hold) -> Result<Duration> {
+        let m = &self.provider;
+        let mut body = json!({"model": m.model, "stream": true, "reasoning": {"effort": m.effort}, "instructions": "Answer with one word.", "input": "Are you there?"});
+        if m.remembers() {
+            body["service_tier"] = json!(m.tier);
+        }
+        if m.api.traits().stores {
+            body["store"] = json!(false);
+        }
+        if let Some(p) = self.auth.plan() {
+            p.fit(&mut body)?;
+        }
+        self.warm().await;
+        let t0 = Instant::now();
+        let r = self.in_pieces(body, |_| ()).await?;
+        let took = t0.elapsed();
+        self.book(hold, &m.model, "latency", &m.tier, &r);
+        Ok(took)
+    }
+
     /// What is to be different from now on about what is kept for good. `words`: what the user said, and nothing else gets here, so nothing
     /// that stands on the screen can ever be taken for a wish of theirs.
     /// `before`: what they said earlier, only to understand the rest.

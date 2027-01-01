@@ -5,6 +5,7 @@ use crate::transcriber::tests::speech;
 use crate::voice::tests::noise;
 
 const ROOM: i16 = 40;
+const RESPOND: Duration = Duration::from_millis(300);
 
 fn names(all: &[ListenEv]) -> Vec<&'static str> {
     all.iter().map(|e| match e {
@@ -22,8 +23,12 @@ fn names(all: &[ListenEv]) -> Vec<&'static str> {
 /// A session in which nothing is late. `letters`: when they come, and up to where in the sound they go, both in ms. Back comes what is said
 /// about it, and when.
 fn told(sound: &[i16], letters: &[(u64, u64)]) -> Vec<(u64, &'static str)> {
+    told_after(RESPOND, sound, letters)
+}
+
+fn told_after(respond: Duration, sound: &[i16], letters: &[(u64, u64)]) -> Vec<(u64, &'static str)> {
     let t0 = Instant::now();
-    let (mut ear, mut out, ms) = (Ear::new(t0), vec![], Duration::from_millis);
+    let (mut ear, mut out, ms) = (Ear::new(t0, respond), vec![], Duration::from_millis);
     let mut letters = VecDeque::from(letters.to_vec());
     for (i, c) in sound.chunks_exact(CHUNK).enumerate() {
         // 40 ms are there once they are over
@@ -62,6 +67,17 @@ fn it_is_known_when_nothing_more_can_follow() {
 }
 
 #[test]
+fn whoever_wants_to_be_waited_for_is() {
+    // spoken from 0.4 to 1.4 s, and again from 2.4 s on: with two seconds that was no end
+    let sound = [noise(0.4, ROOM), speech(1.0), noise(1.0, ROOM), speech(1.0), noise(4.0, ROOM)].concat();
+    let letters = [(2300, 1850), (4300, 3850)];
+    let pause = |ms| when(&told_after(Duration::from_millis(ms), &sound, &letters), "|");
+    assert_eq!((pause(200), pause(300).len()), (pause(300), 2), "sooner than Live writes it down nobody can be");
+    let late = pause(2000);
+    assert!(late.len() == 1 && (5400..5500).contains(&late[0]), "{late:?}");
+}
+
+#[test]
 fn a_last_word_that_comes_late_is_a_reason_to_look_again() {
     let sound = [noise(0.4, ROOM), speech(1.0), noise(3.0, ROOM)].concat();
     let all = told(&sound, &[(2300, 1750), (2600, 2000)]);
@@ -89,7 +105,7 @@ fn letters_count_also_if_nobody_was_noticed() {
 #[test]
 fn what_had_to_wait_is_waited_for() {
     let (t0, ms) = (Instant::now(), Duration::from_millis);
-    let mut ear = Ear::new(t0);
+    let mut ear = Ear::new(t0, RESPOND);
     // two seconds of it, spoken until 0.4 s before the session began
     let sound = [noise(0.4, ROOM), speech(1.2), noise(0.4, ROOM)].concat();
     let all: Vec<_> = sound.chunks_exact(CHUNK).collect();
@@ -161,7 +177,7 @@ async fn a_session_from_the_first_word_to_the_bill() {
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
     let ((tx, rx), (out, mut got)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     let live = Arc::new(Listener { model: "live".into(), url, key: Key::fake("secret-key") });
-    let run = tokio::spawn(live.listen(rx, ledger.clone(), log, move |e| drop(out.send(e))));
+    let run = tokio::spawn(live.listen(rx, RESPOND, ledger.clone(), log, move |e| drop(out.send(e))));
     // as a microphone does, however late somebody comes to it
     let mut clock = tokio::time::interval(Duration::from_millis(40));
     for c in [noise(0.4, ROOM), speech(1.0), noise(1.8, ROOM)].concat().chunks_exact(CHUNK) {

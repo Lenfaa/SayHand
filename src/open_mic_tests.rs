@@ -305,7 +305,7 @@ async fn listened(name: &str, sound: Vec<Vec<i16>>, reply: impl Fn(usize, f64) -
     let by = Arc::new(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap());
     let ((tx, rx), all) = (mpsc::unbounded_channel(), Arc::new(std::sync::Mutex::new(vec![])));
     let seen = all.clone();
-    let t = tokio::spawn(open_mic::listen(by, rx, voice::Gate::default(), r.a.ledger.clone(), r.a.log.clone(), move |e| {
+    let t = tokio::spawn(open_mic::listen(by, rx, voice::Gate::open(r.a.cfg.live.respond()), r.a.ledger.clone(), r.a.log.clone(), move |e| {
         seen.lock().unwrap().push(match e {
             ListenEv::Up { .. } => "up".into(),
             ListenEv::Coming(c) => format!("coming {c}"),

@@ -167,7 +167,7 @@ impl Agent {
             self.task.step = waits == Some(WaitFor::Step) || self.task.step && m.why.after_marks() && self.task.finished.is_none() && waits.is_none();
             self.rest();
             // whether everything can be read and is in the right place is for the model to see, also after it has corrected something
-            if m.drew && self.look.is_none() && !(m.only_replied && self.cfg.provider.pace == Pace::Normal) {
+            if m.drew && self.look.is_none() && (!m.only_replied || self.cfg.checks_replies()) {
                 self.look = Some((Instant::now(), Reason::Review));
             }
         } else if waits == Some(WaitFor::Screen) {

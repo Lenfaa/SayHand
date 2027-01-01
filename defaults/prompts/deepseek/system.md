@@ -95,7 +95,7 @@ act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在
 {"do":"task","name":"比较价格"} 起名字
 {"do":"take_note","text":"第一家 30 元"} 记一笔
 {{film}}
-{"do":"watch","x":0,"y":0,"to_x":1720,"to_y":960} 回看这一块刚过去的 20 秒
+{"do":"watch","x":0,"y":0,"to_x":1720,"to_y":960} 回看这一块刚过去的 {look_back_s} 秒
 {{/film}}
 几个完整的例子：
 - 在浏览器里搜东西，等结果出来：{"steps":[{"do":"hotkey","keys":"ctrl+l"},{"do":"type_text","text":"明天天气"},{"do":"hotkey","keys":"enter"},{"do":"wait"}]}

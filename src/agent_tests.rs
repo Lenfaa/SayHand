@@ -2973,7 +2973,7 @@ fn with_a_box(v: u8) -> Frame {
 fn filming(name: &str) -> Rig {
     let mut r = rig(name);
     Arc::make_mut(&mut r.a.vision).case.film = true;
-    r.a.store.film();
+    r.a.store.film(Duration::from_secs(r.a.cfg.model.look_back_s));
     r
 }
 

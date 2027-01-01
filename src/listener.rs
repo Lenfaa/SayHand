@@ -98,24 +98,25 @@ impl Turn {
         Self { began, ended: now, place: 0, heard: now, cut: None, last: None, unnoticed: false }
     }
 
-    /// From when on these are taken for all the words; None: somebody is speaking.
-    fn settles(&self) -> Option<Instant> {
-        let cut = self.cut?;
-        Some(cut.max(match self.last {
+    /// From when on these are taken for all the words; None: somebody is speaking. `respond`: the user is waited for so long.
+    fn settles(&self, respond: Duration) -> Option<Instant> {
+        let written = match self.last {
             None => self.heard + NO_WORDS,
             Some((t, to)) if to >= self.place + THROUGH && !self.unnoticed => t + SETTLED,
             Some((t, _)) => (self.heard + LATEST).max(t + SETTLED),
-        }))
+        };
+        Some(self.cut?.max(written).max(self.ended + respond))
     }
 
-    fn closes(&self) -> Option<Instant> {
-        Some(self.settles()?.max(self.heard + CERTAIN))
+    fn closes(&self, respond: Duration) -> Option<Instant> {
+        Some(self.settles(respond)?.max(self.heard + CERTAIN))
     }
 }
 
 /// Knows from the sound when somebody speaks, and from the letters whether all of it is written down.
 struct Ear {
     gate: Gate,
+    respond: Duration,
     /// When Live began to listen.
     started: Instant,
     /// So much sound it has got, and how much it was at each of the last chunks, the newest first.
@@ -129,8 +130,8 @@ struct Ear {
 }
 
 impl Ear {
-    fn new(started: Instant) -> Self {
-        Self { gate: Gate::along(), started, place: 0, places: VecDeque::new(), turn: None, wrote: None, more: false }
+    fn new(started: Instant, respond: Duration) -> Self {
+        Self { gate: Gate::along(), respond, started, place: 0, places: VecDeque::new(), turn: None, wrote: None, more: false }
     }
 
     /// The next 40 ms, recorded at `then`. `told`: Live gets to hear them.
@@ -176,21 +177,21 @@ impl Ear {
 
     /// When something has to be looked at, although nothing comes from anywhere.
     fn due(&self) -> Option<Instant> {
-        self.turn.as_ref().and_then(|t| if self.more { t.settles() } else { t.closes() })
+        self.turn.as_ref().and_then(|t| if self.more { t.settles(self.respond) } else { t.closes(self.respond) })
     }
 
     /// Whether more is coming, and whether that is certain.
     fn news(&mut self, now: Instant) -> Vec<ListenEv> {
         let mut out = vec![];
         let Some(t) = &self.turn else { return out };
-        let more = t.settles().is_none_or(|s| s > now);
+        let more = t.settles(self.respond).is_none_or(|s| s > now);
         if more != std::mem::replace(&mut self.more, more) {
             out.push(ListenEv::Coming(more));
             if !more && let Some(ended) = self.wrote.take() {
                 out.push(ListenEv::Pause(if t.last.is_some() { t.ended } else { ended }));
             }
         }
-        if !more && t.closes().is_some_and(|c| c <= now) {
+        if !more && t.closes(self.respond).is_some_and(|c| c <= now) {
             self.turn = None;
             out.push(ListenEv::Closed);
         }
@@ -201,10 +202,11 @@ impl Ear {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 impl Listener {
-    /// Until the microphone is closed or the connection ends; then `Down` comes, exactly once.
-    pub async fn listen(self: Arc<Self>, sound: mpsc::UnboundedReceiver<Vec<i16>>, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
+    /// Until the microphone is closed or the connection ends; then `Down` comes, exactly once. `respond`: so long after a voice what was said
+    /// counts as all of it, if the words are there by then.
+    pub async fn listen(self: Arc<Self>, sound: mpsc::UnboundedReceiver<Vec<i16>>, respond: Duration, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
         let mut sent = 0;
-        let r = self.serve(sound, &ledger, &log, &on, &mut sent).await;
+        let r = self.serve(sound, respond, &ledger, &log, &on, &mut sent).await;
         // seconds reported by the server win over our own count
         let secs = match &r {
             Ok(Some(s)) => *s,
@@ -230,7 +232,7 @@ impl Listener {
     }
 
     /// The seconds the server has counted, if it has said so.
-    async fn serve(&self, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, ledger: &Ledger, log: &Log, on: &impl Fn(ListenEv), sent: &mut usize) -> Result<Option<f64>> {
+    async fn serve(&self, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, respond: Duration, ledger: &Ledger, log: &Log, on: &impl Fn(ListenEv), sent: &mut usize) -> Result<Option<f64>> {
         let t0 = Instant::now();
         let mut ws = self.open().await?;
         let deadline = tokio::time::sleep(Duration::from_secs(10));
@@ -301,7 +303,7 @@ impl Listener {
                         ("session.started", _) => {
                             late.chunks = sound.len();
                             log.ev("behind", json!({"ms": late.chunks * voice::LENGTH.as_millis() as usize}));
-                            ear = Some(Ear::new(alive));
+                            ear = Some(Ear::new(alive, respond));
                             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64 });
                         }
                         ("session.input_transcript.delta", Some(ear)) => {

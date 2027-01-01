@@ -38,7 +38,7 @@ const SIZE: (f32, f32) = (440.0, 672.0);
 /// Where the ball is on the last page of the first steps: its middle, and how wide its picture is. The same numbers stand in the page.
 const BALL: ((f32, f32), f32) = ((220.0, 226.0), 264.0);
 /// Colors as Windows wants them: blue, green, red.
-const PAGE: u32 = 0xFDFCFC;
+const PAGE: u32 = 0xFFFFFF;
 const TITLE: u32 = 0x716764;
 
 /// Something for the page has arrived from another thread.
@@ -1036,7 +1036,7 @@ fn page(hwnd: HWND) -> Result<(ICoreWebView2Controller, ICoreWebView2)> {
     unsafe {
         let web = controller.CoreWebView2()?;
         if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
-            c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 252, G: 252, B: 253 })?;
+            c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
         }
         // nothing in it reminds of a browser
         let s = web.Settings()?;

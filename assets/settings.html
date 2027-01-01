@@ -7,7 +7,7 @@
 <!-- The inside of the settings window. src/settings_window.rs puts the pictures in and shows it; nothing here is loaded from the network.
      The page keeps no settings: it draws what the program tells it (state) and sends back what was pressed (tell). -->
 <style>
-:root{--bg:#fcfcfd;--ink:#22252d;--sub:#646771;--line:#e6e7ea;--soft:#f1f2f4;--over:#e5e7ec;--down:#d9dce2;--btn:#2c303a;--bad:#b3261e;--out:cubic-bezier(.22,.9,.28,1);--spring:cubic-bezier(.3,1.35,.45,1)}
+:root{--bg:#fff;--ink:#1d1f25;--sub:#696c75;--line:#ececef;--soft:#f5f5f7;--track:#eeeff2;--over:#e5e7ec;--down:#d9dce2;--btn:#1d1f25;--bad:#b3261e;--out:cubic-bezier(.22,.9,.28,1);--spring:cubic-bezier(.3,1.35,.45,1)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;overflow:hidden;background:var(--bg)}
 body{font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;font-size:15px;line-height:1.6;color:var(--ink);user-select:none;cursor:default}
@@ -15,8 +15,8 @@ button,input,textarea{font:inherit;color:inherit}
 button{border:0;background:none;padding:0;text-align:left;cursor:default}
 :focus{outline:none}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
-h1{margin:0;font-size:28px;line-height:1.35;font-weight:400}
-main{position:relative;height:100%;display:flex;flex-direction:column;padding:0 36px 28px}
+h1{margin:0;font-size:24px;line-height:1.35;font-weight:600}
+main{position:relative;height:100%;display:flex;flex-direction:column;padding:0 40px 28px}
 main>header{height:44px;flex:none;margin:0 -14px;display:flex;justify-content:space-between}
 main>header .txt{padding:0 14px}
 main.in>:not(header){animation:in .42s var(--out) backwards}
@@ -41,15 +41,14 @@ main.back>:not(header){--from:-18px}
 .said{height:24px;margin-top:-2px;text-align:center;font-size:14px;color:var(--sub);flex:none}
 .said span{display:inline-flex;align-items:center;gap:6px;animation:up .32s var(--out)}
 @keyframes up{from{opacity:0;transform:translateY(6px)}}
-.rows{border-top:1px solid var(--line);flex:none}
+.rows{flex:none}
 /* what lights up under the pointer is wider than the row, so there has to be room for it */
-.rows.many{margin:0 -14px;padding:0 14px;border-top:0;background:linear-gradient(var(--line) 0 0) 14px 0/calc(100% - 28px) 1px no-repeat;overflow:hidden auto;flex:0 1 auto;min-height:56px;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
-.row{position:relative;display:flex;align-items:center;gap:14px;width:100%;min-height:58px;padding:6px 0;border-bottom:1px solid var(--line);font-size:16px}
+.rows.many{margin:0 -14px;padding:0 14px;overflow:hidden auto;flex:0 1 auto;min-height:56px;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
+.row{position:relative;display:flex;align-items:center;gap:14px;width:100%;min-height:52px;padding:4px 0;font-size:15px}
 .row>*{position:relative}
-.rows.close .row{min-height:48px;padding:3px 0}
-.close .seg{height:40px}
-.close .thumb{height:34px}
-.close .seg:active .thumb{height:32px}
+/* groups on the first page: space between them, no lines */
+.group{margin-top:22px}
+.group .row{min-height:48px}
 .row.dim>*{opacity:.32}
 .row .fill>.tiny{display:block;line-height:1.35;margin-top:-1px}
 .row.less:not(.now) .seg button[aria-pressed=false]:not(:hover){color:#b3b6be}
@@ -74,14 +73,18 @@ button.row:focus-visible::before,.who>button:first-child:focus-visible::before{o
 .tick path{stroke-dasharray:20;stroke-dashoffset:0}
 .new .tick path{animation:tick .34s .06s var(--out) backwards}
 @keyframes tick{from{stroke-dashoffset:20}}
-/* chosen is dark, so that nobody has to look twice */
-.seg{--c:95px;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:var(--c);height:44px;padding:3px;border-radius:13px;background:var(--soft)}
-.seg button{position:relative;z-index:1;text-align:center;border-radius:10px;font-size:15px;color:var(--sub);transition:color .2s,transform .12s}
+/* what is chosen lies on top, white; black is only for the one button that goes on and for what is on */
+.seg{--c:88px;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:var(--c);height:36px;padding:2px;border-radius:10px;background:var(--track)}
+.seg button{position:relative;z-index:1;text-align:center;border-radius:8px;font-size:14px;white-space:nowrap;color:var(--sub);transition:color .2s,transform .12s}
 .seg button:hover{color:var(--ink)}
 .seg button:active{transform:scale(.94)}
-.seg button[aria-pressed=true]{color:#fff}
-.thumb{position:absolute;top:3px;left:3px;width:var(--c);height:38px;border-radius:10px;background:var(--btn);box-shadow:0 2px 6px rgba(20,24,34,.2);transition:transform .34s var(--spring)}
-.seg:active .thumb{height:36px;top:4px}
+.seg button[aria-pressed=true]{color:var(--ink);font-weight:600}
+.thumb{position:absolute;top:2px;left:2px;width:var(--c);height:32px;border-radius:8px;background:#fff;box-shadow:0 0 0 .5px rgba(20,24,34,.1),0 1px 3px rgba(20,24,34,.16);transition:transform .34s var(--spring)}
+/* on or off */
+.flip{position:relative;width:40px;height:24px;border-radius:12px;background:#c9cbd1;flex:none;transition:transform .12s}
+.flip:active{transform:scale(.94)}
+.flip .thumb{width:20px;height:20px;border-radius:50%}
+.flip[aria-checked=true]{background:var(--btn)}
 .go{width:100%;min-height:52px;border-radius:14px;background:var(--btn);color:#fff;font-size:16px;text-align:center;transition:background .2s,transform .12s;flex:none}
 .go:hover{background:#454b59}
 .go:active{transform:scale(.975);background:#1c1f27}
@@ -112,25 +115,26 @@ input::-ms-reveal{display:none}
 /* how loud it is */
 .bars{display:flex;gap:3px;align-items:center;height:18px}
 .bars i{width:3px;height:100%;border-radius:2px;background:var(--ink);transform:scaleY(.18);opacity:.22;transition:transform .1s,opacity .1s}
-.seg.wide{grid-auto-columns:1fr;width:100%;margin-top:20px;flex:none}
-.seg.wide .thumb{width:calc((100% - 6px)/var(--n))}
+.seg.wide{grid-auto-columns:1fr;width:100%;height:40px;margin-top:18px;flex:none}
+.seg.wide button{font-size:15px}
+.seg.wide .thumb{width:calc((100% - 4px)/var(--n));height:36px}
 /* the two things there are to choose: whose hand and whose ear */
 .cards{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:none}
-.card{position:relative;height:122px;padding:13px 16px 14px;border:1.5px solid transparent;border-radius:18px;background:var(--soft);display:flex;flex-direction:column;min-width:0;transition:background .25s,transform .14s}
+.card{position:relative;height:112px;padding:13px 15px 12px;border:1.5px solid transparent;border-radius:16px;background:var(--soft);display:flex;flex-direction:column;min-width:0;transition:background .25s,transform .14s}
 .card:hover{background:var(--over)}
 .card:active{transform:scale(.97)}
-.card .top{display:flex;justify-content:space-between;align-items:flex-start;font-size:14px;color:var(--sub);margin-bottom:auto}
+.card .top{display:flex;justify-content:space-between;align-items:flex-start;font-size:13px;color:var(--sub);margin-bottom:auto}
 .card .top svg{color:var(--ink)}
 .card b,.card small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.card b{font-weight:400;font-size:20px;line-height:1.35}
-.card b.long{font-size:16px;line-height:1.3;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.card b{font-weight:600;font-size:19px;line-height:1.35}
+.card b.long{font-size:15px;line-height:1.3;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .card small,.tiny{font-size:13px;color:var(--sub)}
 .card.miss{background:none;border:1.5px dashed #a9adb7}
 .card.miss:hover{background:var(--soft)}
 .card.miss .top svg{color:#a9adb7}
 /* an account: what it is, whose it is, and beside it the way to another one */
-.who{position:relative;display:flex;align-items:center;gap:12px;min-height:66px;border-bottom:1px solid var(--line);font-size:16px}
-.who>button:first-child{flex:1;min-width:0;min-height:58px;display:flex;flex-direction:column;justify-content:center;line-height:1.45}
+.who{position:relative;display:flex;align-items:center;gap:12px;min-height:60px;font-size:15px}
+.who>button:first-child{flex:1;min-width:0;min-height:56px;display:flex;flex-direction:column;justify-content:center;line-height:1.45}
 .who>button:first-child>*{position:relative;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .who>*{pointer-events:none}
 .who>button{pointer-events:auto}
@@ -162,7 +166,7 @@ input::-ms-reveal{display:none}
 .got.no{color:var(--bad)}
 .why{margin:10px 0 0;font-size:15px;line-height:1.6;color:var(--sub);white-space:pre-line}
 .line1{margin:6px 0 0;text-align:center;font-size:14px;line-height:1.55;color:var(--sub);white-space:pre-line}
-.fine{display:flex;justify-content:center;align-items:center;gap:14px;min-height:44px;font-size:13px;color:var(--sub);flex:none}
+.fine{display:flex;justify-content:center;align-items:center;gap:14px;min-height:44px;padding-bottom:6px;font-size:13px;color:var(--sub);flex:none}
 .fine .txt{font-size:13px;text-decoration:underline;text-decoration-color:#c5c8cf;text-underline-offset:4px}
 /* on the page about the hand the pointer is what one sees of the ball, on the one about the ear it is the ball */
 #ball i{transition:opacity .5s,transform .12s}
@@ -171,7 +175,7 @@ input::-ms-reveal{display:none}
 #ball.ear .halo,#ball.wait .halo{animation:hum 2.6s ease-in-out infinite}
 @keyframes hum{0%,100%{opacity:.25;transform:scale(1.02)}50%{opacity:.95;transform:scale(1.26)}}
 /* the list of microphones lies above what comes below it */
-.pop{position:absolute;z-index:3;left:22px;right:22px;max-height:248px;overflow-y:auto;padding:6px;border-radius:16px;background:#fff;box-shadow:0 0 0 .5px rgba(24,28,38,.18),0 18px 46px rgba(24,28,38,.2);animation:pop .3s var(--spring);transform-origin:50% 0;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
+.pop{position:absolute;z-index:3;left:26px;right:26px;max-height:248px;overflow-y:auto;padding:6px;border-radius:16px;background:#fff;box-shadow:0 0 0 .5px rgba(24,28,38,.18),0 18px 46px rgba(24,28,38,.2);animation:pop .3s var(--spring);transform-origin:50% 0;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
 .pop button{display:flex;align-items:center;gap:12px;width:100%;min-height:46px;padding:0 14px;border-radius:11px;font-size:15px;transition:background .15s}
 .pop button:hover{background:var(--over)}
 .pop button:active{background:var(--down)}
@@ -181,10 +185,10 @@ input::-ms-reveal{display:none}
 .turn.up svg{transform:rotate(180deg)}
 /* two ways to speak */
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:none}
-.tile{height:138px;border-radius:18px;background:var(--soft);display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:12px;padding-bottom:16px;font-size:15px;transition:background .25s,color .25s,transform .14s}
+.tile{height:138px;border-radius:16px;background:var(--soft);color:var(--sub);display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:12px;padding-bottom:16px;font-size:15px;transition:background .25s,color .25s,transform .14s}
 .tile:hover{background:var(--over)}
 .tile:active{transform:scale(.965)}
-.tile[aria-pressed=true]{background:var(--btn);color:#fff}
+.tile[aria-pressed=true]{background:#fff;color:var(--ink);font-weight:600;box-shadow:0 0 0 1.5px var(--ink)}
 .tile svg{overflow:visible}
 .tile .cap{animation:cap 2.8s ease-in-out infinite}
 .tile .wave rect{transform-box:fill-box;transform-origin:center;animation:wave 1.1s ease-in-out infinite alternate}
@@ -193,10 +197,10 @@ input::-ms-reveal{display:none}
 @keyframes wave{from{transform:scaleY(.35)}}
 @keyframes held{0%,22%,78%,100%{transform:scaleY(.2);opacity:.4}34%,58%{transform:scaleY(1)}46%,68%{transform:scaleY(.55)}}
 .keys{display:flex;gap:6px}
-.keys kbd{font:inherit;font-size:14px;min-width:38px;height:34px;padding:0 11px;display:grid;place-items:center;border-radius:9px;background:#fff;box-shadow:0 0 0 1px #d9dbe0,0 2px 0 #d0d2d8;transition:transform .12s,box-shadow .12s}
-button.row:active kbd,.keys.new kbd{transform:translateY(2px);box-shadow:0 0 0 1px #d9dbe0,0 0 0 #d0d2d8}
+.keys kbd{font:inherit;font-size:13px;min-width:34px;height:28px;padding:0 9px;display:grid;place-items:center;border-radius:7px;background:#fff;box-shadow:inset 0 0 0 1px #dcdde1,0 1.5px 0 #d6d7dc;transition:transform .12s,box-shadow .12s}
+button.row:active kbd,.keys.new kbd{transform:translateY(1.5px);box-shadow:inset 0 0 0 1px #dcdde1,0 0 0 #d6d7dc}
 .keys.new kbd{animation:key .4s var(--out)}
-@keyframes key{from{transform:translateY(2px);box-shadow:0 0 0 1px var(--ink),0 0 0 #d0d2d8}}
+@keyframes key{from{transform:translateY(1.5px);box-shadow:inset 0 0 0 1px var(--ink),0 0 0 #d6d7dc}}
 .wait{color:var(--sub);animation:wait 1.3s ease-in-out infinite alternate}
 @keyframes wait{from{opacity:.45}}
 .dots{display:flex;gap:7px;justify-content:center;margin:18px 0 -8px;flex:none}
@@ -231,7 +235,7 @@ button.row:active kbd,.keys.new kbd{transform:translateY(2px);box-shadow:0 0 0 1
 .line.gone{animation:gone .24s ease-in forwards}
 @keyframes gone{to{opacity:0;transform:translateX(24px)}}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
-@media (forced-colors:active){.thumb{border:2px solid Highlight}.go,.field,.sheet,.tile{border:1px solid ButtonText}.tile[aria-pressed=true]{border-color:Highlight}button.row:not(:disabled):hover::before,.who:hover>button:first-child:not(:disabled)::before,.names .at,.pop button:hover{outline:2px solid Highlight;outline-offset:-2px}}
+@media (forced-colors:active){.thumb{border:2px solid Highlight}.go,.field,.sheet,.tile,.flip{border:1px solid ButtonText}.tile[aria-pressed=true]{border-color:Highlight}button.row:not(:disabled):hover::before,.who:hover>button:first-child:not(:disabled)::before,.names .at,.pop button:hover{outline:2px solid Highlight;outline-offset:-2px}}
 </style>
 </head>
 <body>
@@ -390,10 +394,16 @@ function micList() {
 const choice = (r, tiny) => el("div", { class: "row" + (r.why ? " less " + r.why : "") }, el("span", { class: "fill", style: "flex:1" }, w(r.name), r.why ? el("span", { class: "tiny", role: "status" }, w("no-" + r.why)) : tiny && el("span", { class: "tiny" }, tiny)), seg(r));
 // What is told lies above its row if it would go beyond the lower edge of the window.
 const place = (tip) => tip.classList.toggle("up", tip.closest(".row").getBoundingClientRect().bottom + tip.offsetHeight + 8 > innerHeight);
+// On or off.
+function flip(r) {
+  const on = r.value === "on";
+  return el("button", { class: "flip", id: r.id, role: "switch", "aria-checked": String(on), "aria-label": w(r.name), onclick: () => { r.value = on ? "off" : "on"; choose(r.id, r.value, r.value); } },
+    el("span", { class: "thumb", id: "thumb-" + r.id, style: `transform:translateX(${on ? 16 : 0}px)` }));
+}
 // A switch with a small i: what there is to know about it is only seen while the pointer or the focus is there.
 const explained = (r) => {
   const tip = el("span", { class: "tip", role: "tooltip", id: "tip-" + r.id }, w("about-" + r.name));
-  return el("div", { class: "row" }, el("span", { class: "fill what" }, w(r.name), el("button", { class: "about", id: "about-" + r.id, "aria-label": w("about"), "aria-describedby": "tip-" + r.id, onpointerenter: () => place(tip), onfocus: () => place(tip) }, icon("about")), tip), seg(r));
+  return el("div", { class: "row" }, el("span", { class: "fill what" }, w(r.name), el("button", { class: "about", id: "about-" + r.id, "aria-label": w("about"), "aria-describedby": "tip-" + r.id, onpointerenter: () => place(tip), onfocus: () => place(tip) }, icon("about")), tip), flip(r));
 };
 const ways = () => ({ id: "mode", name: "way", value: state.talk.mode, options: [["key", "key"], ["open", "open"]] });
 
@@ -661,7 +671,7 @@ const speed = (tab) => state.rows.filter((r) => tab === "gpt" && r.id === "speed
 const ear = () => state.rows.filter((r) => r.id === "ear").map((r) => choice(r));
 const precise = (tab) => state.rows.filter((r) => r.id === "precise-" + tab).map(explained);
 // Those that are there, each with the model this side uses of it. A press changes to it; one that has no model for this side yet is asked for it first.
-const services = () => el("div", { class: "rows many", style: "margin-top:14px;background:none" }, state.services.map((x) => {
+const services = () => el("div", { class: "rows many", style: "margin-top:14px" }, state.services.map((x) => {
   const { side } = view, on = state.service[side] === x.id;
   return el("div", { class: "who" + chosen(x.id) }, el("button", { id: "s-" + x.id, "aria-pressed": String(on), disabled: on, onclick: () => (x[side] ? pick(side, x) : change(x)) }, el("span", {}, x.name), el("span", { class: "tiny" }, x.full[side] || x[side] || w("noModel"))),
     text(w("edit"), () => change(x), { id: "edit-" + x.id, "aria-label": w("edit") + " " + x.name }), on ? icon("on") : el("span", { style: "width:18px" }));
@@ -680,7 +690,7 @@ const link = (side, who, from) => (who === "plan" ? login(false, from) : move({ 
 const langs = () => ({ id: "lang", name: "language", value: state.lang, options: [["zh", "中文"], ["en", "English"]] });
 
 // Where the ball is on each page: how large, how far down its middle. 0: not there.
-const BALL = { hello: [264, 226], first: [128, 112], hearing: [128, 112], login: [172, 200], mic: [172, 142], talk: [104, 100], ready: [264, 226], home: [108, 78] };
+const BALL = { hello: [264, 226], first: [128, 112], hearing: [128, 112], login: [172, 200], mic: [172, 142], talk: [104, 100], ready: [264, 226], home: [90, 72] };
 
 const PAGES = {
   hello: () => [
@@ -696,7 +706,7 @@ const PAGES = {
     el("h1", { class: "center" }, w("work")),
     // the two that are recommended, as large as each other, and below them what else there is
     el("div", { class: "cards", style: "margin-top:24px" }, ["api", "deepseek"].map((who) => el("button", { class: "card", id: "f-" + who, onclick: () => link("work", who, "first") }, el("span", { class: "top" }, w("best"), icon("more")), el("b", {}, NAMES[who]), el("small", {}, "API")))),
-    el("div", { class: "rows", style: "margin-top:14px;border-top-color:transparent" }, ["plan", "custom"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => link("work", who, "first") }, el("span", { class: "fill" }, w(who === "plan" ? "plan" : "customApi")), icon("more")))),
+    el("div", { class: "rows", style: "margin-top:14px" }, ["plan", "custom"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => link("work", who, "first") }, el("span", { class: "fill" }, w(who === "plan" ? "plan" : "customApi")), icon("more")))),
     el("div", { class: "end" }, text(w("privacy"), () => tell("open", { what: "privacy" }), { style: "display:block;margin:0 auto -6px" }), dots(0)),
   ],
 
@@ -720,7 +730,7 @@ const PAGES = {
     space(120),
     el("h1", { class: "center", style: "margin-bottom:22px" }, w("way")),
     tiles(),
-    el("div", { class: "rows", style: "margin-top:14px;border-top-color:transparent" }, hotkey()),
+    el("div", { class: "rows", style: "margin-top:14px" }, hotkey()),
     el("div", { class: "end" }, next(w("next"), "ready"), dots(3)),
   ],
 
@@ -730,18 +740,20 @@ const PAGES = {
     el("div", { class: "end" }, next(w("start")), dots(4)),
   ],
 
+  // Everything on one page, in groups with space between them: the two models, talking, the rest, and below it what is hardly ever pressed.
   home: () => {
     const deaf = !state.hear, speaks = (row) => { if (deaf) { row.classList.add("dim"); row.inert = true; } return row; };
     return [
-      space(90),
+      space(66),
       el("div", { class: "said", role: "status" }, view.said && el("span", {}, view.said)),
-      el("div", { class: "cards", style: "margin:2px 0 14px" }, ["work", "hear"].map((side) =>
+      el("div", { class: "cards" }, ["work", "hear"].map((side) =>
         el("button", { class: "card" + (state[side] ? "" : " miss"), id: side, onclick: () => open(side) }, el("span", { class: "top" }, w(side), icon(side)), el("b", { class: big(side).length > 14 && "long" }, big(side)), el("small", {}, small(side) || "\u00a0")))),
-      el("div", { class: "rows close" },
-        speaks(choice(ways())), speaks(hotkey()), speaks(micRow()), state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
+      el("div", { class: "rows group" }, speaks(choice(ways())), speaks(hotkey()), speaks(micRow())),
+      el("div", { class: "rows group" },
         state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
+        state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
         el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
-      el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
+      el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); draw(); }, { id: "agent" })]),
       micList(),
     ];
   },
@@ -851,15 +863,15 @@ const PAGES = {
         move({ tab, edit: false, key: "", wrong: "", test: null });
         if (who && who !== state[side]) who === "custom" ? pick(side, acc(side, who)) : choose(side, who, "", who);
       } }, "wide"),
-      tab === "gpt" && el("div", { class: "rows", style: "margin-top:14px;border-top-color:transparent" },
+      tab === "gpt" && el("div", { class: "rows", style: "margin-top:14px" },
         account("work", "api", "API Key", state.acc.api && "···· " + state.acc.api.tail, () => link("work", "api", "model"), () => link("work", "api", "model")),
         account("work", "plan", w("plan"), state.acc.plan?.mail, () => login(false, "model"), () => login(true, "model")),
         speed(tab)),
       tab === "custom" && (state.services.length ? services() : service()),
       // below the list and not in it: it does not move away when there are many
-      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows", style: "margin-top:-1px;position:relative" }, speed(tab), precise(tab)),
+      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows" }, speed(tab), precise(tab)),
       typing && keyForm(tab, side === "hear" && state.work === "plan" && !state.hear && w("needKey")),
-      ["api", "deepseek"].includes(tab) && !typing && el("div", { class: "rows", style: "margin-top:14px;border-top-color:transparent" },
+      ["api", "deepseek"].includes(tab) && !typing && el("div", { class: "rows", style: "margin-top:14px" },
         account(side, tab, "API Key", "···· " + acc(side, tab).tail + (side === "hear" && state.work === tab ? "  ·  " + w("shared") : ""), change, change), side === "work" && [speed(tab), precise(tab)], side === "hear" && tab === "api" && ear()),
       who && who !== "custom" && !typing && el("div", { class: "low" }, who === "plan" ? text(w("usage"), () => tell("open", { what: "usage" })) : el("span"), text(w(who === "plan" ? "out" : "cut"), () => tell("cut", { who, side }), { id: "cut" })),
     ];
@@ -966,7 +978,7 @@ function draw(other) {
   if (!other && Date.now() - held < 800) return after(800);
   clearTimeout(late);
   late = 0;
-  const page = document.getElementById("page"), ball = document.getElementById("ball"), focus = document.activeElement?.id, before = Object.fromEntries([...document.querySelectorAll(".thumb")].map((t) => [t.id, t.style.transform])), at = document.querySelector(".many,#pop,.lines,#long")?.scrollTop, was = !!document.getElementById("pop");
+  const page = document.getElementById("page"), ball = document.getElementById("ball"), focus = document.activeElement?.id, before = Object.fromEntries([...document.querySelectorAll(".thumb")].map((t) => [t.id, getComputedStyle(t).transform])), at = document.querySelector(".many,#pop,.lines,#long")?.scrollTop, was = !!document.getElementById("pop");
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   const back = BACK[view.page]?.(), skip = view.setup && SKIP[view.page];
   page.replaceChildren(el("header", {}, back ? el("button", { class: "ico", "aria-label": w("back"), id: "back", onclick: () => move({ page: back }) }, icon("back")) : el("span"), skip && text(w("skip"), () => move({ page: skip }), { id: "skip" })), ...PAGES[view.page]().flat().filter(Boolean));
@@ -999,14 +1011,15 @@ function draw(other) {
     if (was) list.style.animation = "none";
   }
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
-  // the switch slides from where it was
+  // the switch slides from where it was, also if the page is drawn anew while it is on its way
   for (const t of document.querySelectorAll(".thumb")) {
     const to = t.style.transform;
-    if (before[t.id] && before[t.id] !== to) {
-      t.style.transform = before[t.id];
-      void t.offsetWidth;
-      t.style.transform = to;
-    }
+    if (!before[t.id]) continue;
+    t.style.transition = "none";
+    t.style.transform = before[t.id];
+    void t.offsetWidth;
+    t.style.transition = "";
+    t.style.transform = to;
   }
 }
 
@@ -1054,7 +1067,7 @@ const pen = document.createElement("canvas").getContext("2d");
 // more than a row can show
 function wide(l) {
   pen.font = "15px " + getComputedStyle(document.body).fontFamily;
-  return l.includes("\n") || pen.measureText(l).width > 268;
+  return l.includes("\n") || pen.measureText(l).width > 260;
 }
 
 // --- what the program says ---

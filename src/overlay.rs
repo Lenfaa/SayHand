@@ -66,7 +66,7 @@ pub enum Press {
 /// so it is the mouse hook that finds out whether the user means it. The other way round it says where the user's own mouse is, which is not
 /// where the pointer of the system is while that is on loan.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>, Arc<Mutex<Option<(i32, i32)>>>);
+pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>, Arc<Mutex<Option<(i32, i32)>>>, Arc<Mutex<Option<Instant>>>);
 
 impl StopButton {
     /// Only the one that stops.
@@ -85,6 +85,15 @@ impl StopButton {
     /// None as long as the hook has not seen it move.
     pub fn hand(&self) -> Option<(i32, i32)> {
         *self.1.lock().unwrap()
+    }
+
+    /// Since when the user has seen that Tab means yes; None: it means what it always does.
+    pub fn asks(&self, since: Option<Instant>) {
+        *self.2.lock().unwrap() = since;
+    }
+
+    pub fn asked(&self) -> Option<Instant> {
+        *self.2.lock().unwrap()
     }
 
     /// Where what they are on ends.

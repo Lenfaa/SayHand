@@ -10,7 +10,7 @@ use crate::key::Safe;
 use crate::overlay::{Bar, Pointer, Press, StopButton, free_part, scaling};
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Size, Sizes, TypeBox};
-use crate::ui::{Face, Front, t};
+use crate::ui::{Face, Front, TO_CONFIRM, t};
 use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -254,7 +254,7 @@ impl State {
     fn at_work(&self, now: Instant) -> Look {
         let f = &self.face;
         if let Some(q) = &f.question {
-            return Look::words(q, Right::Answer, Pose::Rest);
+            return Look::words(&q.what, Right::Answer, Pose::Rest);
         }
         if let Some((x, _)) = self.trouble.filter(|x| now.saturating_duration_since(x.1) < TROUBLE_STAYS) {
             return Look::words(&x.text(), if x.cure().is_some() { Right::Mend(x.button().into()) } else { Right::Nothing }, Pose::Off);
@@ -1114,6 +1114,20 @@ struct Drag {
     alone: bool,
 }
 
+/// The question for a yes, beside our pointer: what Tab does now, and in a ring how long that is so.
+struct Asking {
+    until: Instant,
+    /// When it came to be seen.
+    since: Instant,
+    k: f32,
+    /// In units: all of it, and the key.
+    size: (f32, f32),
+    key: [f32; 4],
+    words: Vec<(Picture, [f32; 2])>,
+    /// So many seconds are left, as a picture.
+    left: (u64, Option<Picture>),
+}
+
 struct Stage {
     own: Sender<Cmd>,
     wish: Box<dyn Fn(Wish)>,
@@ -1121,6 +1135,8 @@ struct Stage {
     d2: D2,
     glass: Glass,
     flight: Flight,
+    beside: Glass,
+    asking: Option<Asking>,
     state: State,
     /// What the taskbar leaves of the screen: x, y, width, height. And its scaling.
     screen: [i32; 4],
@@ -1182,6 +1198,8 @@ impl Stage {
             d2,
             glass: Glass::new(w!("sayhand ball"))?,
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
+            beside: Glass::new(w!("sayhand question"))?,
+            asking: None,
             state,
             screen,
             k,
@@ -1219,7 +1237,7 @@ impl Stage {
     fn serve(mut self, rx: Receiver<Cmd>) {
         loop {
             let now = Instant::now();
-            let (quick, lively) = (self.hurries(now), self.moves(now));
+            let (quick, lively) = (self.hurries(now), self.moves(now) || self.asking.is_some());
             // the last picture of a movement is drawn at once; breathing needs fewer pictures; without anything that moves it only looks now and then whether the mouse is on it
             let wait = if quick || !self.rests { Duration::ZERO } else if lively { Duration::from_millis(33) } else { self.state.next(now).unwrap_or(Duration::MAX).min(Duration::from_millis(if self.flight.out() || self.glass.takes { 60 } else if self.glass.shown { 80 } else { 250 })) };
             let mut next = match rx.recv_timeout(wait) {
@@ -1252,6 +1270,7 @@ impl Stage {
             self.settle();
             self.hover();
             self.draw();
+            self.asks();
             if quick {
                 // one picture for each the screen shows
                 if unsafe { DwmFlush() }.is_err() {
@@ -1637,6 +1656,42 @@ impl Stage {
         let _ = self.glass.show(&p, at, 1.0);
     }
 
+    /// What the user is asked stands beside our pointer as well, for that is where they are looking.
+    fn asks(&mut self) {
+        let now = Instant::now();
+        let Some(q) = self.state.face.question.clone().filter(|_| self.state.engine == Engine::On && self.comes.is_none()) else {
+            if self.asking.take().is_some() {
+                self.buttons.asks(None);
+                self.beside.hide();
+            }
+            return;
+        };
+        let home = self.home(now);
+        let out = self.flight.seen(home, now).filter(|_| self.flight.leaving.is_none()).map(|s| s.0);
+        let k = if out.is_some() { self.flight.arrow.k } else { self.k };
+        if self.asking.as_ref().is_none_or(|a| (a.until, a.k) != (q.until, k)) {
+            let since = self.asking.take().filter(|a| a.until == q.until).map_or(now, |a| a.since);
+            let Ok(a) = asking(&mut self.d2, &q.what, q.until, since, k) else { return };
+            self.asking = Some(a);
+            self.buttons.asks(Some(since));
+        }
+        let ((ball, high), (w, h)) = self.place(now);
+        let Some(a) = &mut self.asking else { return };
+        let left = q.until.saturating_duration_since(now);
+        a.count(left, &mut self.d2);
+        let size = (a.size.0 * k, a.size.1 * k);
+        let (x, y) = match out {
+            Some(tip) => beside(tip, FRAME / FLYING * self.flight.arrow.size * k, size, free_part((tip.0 as i32, tip.1 as i32)), k),
+            None => {
+                let edge = (self.screen[0] as f32 + GAP * k, (self.screen[0] + self.screen[2]) as f32 - GAP * k - size.0);
+                ((ball + (w * k - size.0) / 2.0).min(edge.1).max(edge.0), high + (h + 10.0) * k)
+            }
+        };
+        let come = ((now - a.since).as_secs_f32() / 0.16).min(1.0);
+        let p = a.picture(left.as_secs_f32() / TO_CONFIRM.as_secs_f32());
+        let _ = self.beside.show(&p, ((x - SHADOW * k).round() as i32, (y - SHADOW * k).round() as i32), come);
+    }
+
     /// The ball on its way from a window to its place. False: it is there.
     fn arrive(&mut self, now: Instant) -> bool {
         let Some((since, from, side, p)) = &self.comes else { return false };
@@ -1747,6 +1802,89 @@ impl Stage {
     }
 }
 
+/// The parts of the ring, in units: its middle, its radius and how thick it is.
+const RING: (f32, f32, f32) = (24.0, 12.5, 2.4);
+const ASK_HIGH: f32 = 40.0;
+
+/// The words around the key: on one line, unless it takes many to say what is to be done. None of them is ever left out.
+fn asking(d2: &mut D2, what: &str, until: Instant, since: Instant, k: f32) -> Result<Asking> {
+    let (before, after) = (t("按", "Press"), t("确认", "to confirm: "));
+    let wide = |d2: &D2, s: &str| d2.text(s, FONT * k, 1e4).0 / k;
+    let line = d2.text("字", FONT * k, 1e4).1 / k;
+    let one = format!("{after}{what}");
+    let (short, y) = (wide(d2, &one) <= NOTE_WIDE, (ASK_HIGH - line) / 2.0);
+    let first = if short { one.as_str() } else { after.trim_end_matches([':', ' ']) };
+    let x = 2.0 * RING.0;
+    let (bw, kw, fw) = (wide(d2, before), wide(d2, "Tab") + 14.0, wide(d2, first));
+    let key = [x + bw + 6.0, (ASK_HIGH - 24.0) / 2.0, kw, 24.0];
+    let mut all = vec![
+        (words(d2, before, bw + 1.0, line, INK, k, false, WHITE)?, [x, y]),
+        (words(d2, "Tab", kw - 8.0, line, INK, k, true, SOFT)?, [key[0] + 4.0, y]),
+        (words(d2, first, fw + 1.0, line, INK, k, false, WHITE)?, [key[0] + kw + 6.0, y]),
+    ];
+    let mut size = (key[0] + kw + 6.0 + fw + 18.0, ASK_HIGH);
+    if !short {
+        let (w, h) = d2.text(what, FONT * k, NOTE_WIDE * k);
+        let (w, h) = (w / k, h / k);
+        all.push((words(d2, what, w + 1.0, h, INK, k, false, WHITE)?, [x, ASK_HIGH - 4.0]));
+        size = (size.0.max(x + w + 18.0), ASK_HIGH - 4.0 + h + 11.0);
+    }
+    Ok(Asking { until, since, k, size, key, words: all, left: (u64::MAX, None) })
+}
+
+impl Asking {
+    /// The seconds that are left, written anew only when they are others. Nothing once the time is over and somebody is still heard out.
+    fn count(&mut self, left: Duration, d2: &mut D2) {
+        let s = left.as_secs_f32().ceil() as u64;
+        if s != self.left.0 {
+            self.left = (s, (s > 0).then(|| words(d2, &s.to_string(), 24.0, d2.text("1", FONT * 0.86 * self.k, 1e4).1 / self.k, INK, 0.86 * self.k, true, WHITE).ok()).flatten());
+        }
+    }
+
+    /// `left`: how much of the ring is still there, 1 to 0. It goes the way the hands of a clock do.
+    fn picture(&self, left: f32) -> Picture {
+        let (k, s) = (self.k, SHADOW * self.k);
+        let (w, h) = (self.size.0 * k, self.size.1 * k);
+        let (mut p, mask) = strip((w + 2.0 * s).ceil() as usize, (h + 2.0 * s).ceil() as usize, [s, s, w, h], k, 1.0);
+        let ((mx, my), r, half) = ((s + RING.0 * k, s + ASK_HIGH / 2.0 * k), RING.1 * k, RING.2 / 2.0 * k);
+        let area = [mx - r - half - 1.0, my - r - half - 1.0, mx + r + half + 1.0, my + r + half + 1.0];
+        let ring = |x: f32, y: f32| ((x - mx).hypot(y - my) - r).abs() - half;
+        p.fill(area, SOFT, 1.0, ring);
+        let gone = (1.0 - left.clamp(0.0, 1.0)) * std::f32::consts::TAU;
+        p.fill(area, SHINE, 1.0, |x, y| {
+            let turn = (x - mx).atan2(my - y).rem_euclid(std::f32::consts::TAU);
+            // how far along the ring it is to where that begins
+            ring(x, y).max((gone - turn) * r)
+        });
+        if let Some(n) = &self.left.1 {
+            p.stamp(n, ((mx - n.w as f32 / 2.0).round(), (my - n.h as f32 / 2.0).round()), n.w as f32, 1.0, None);
+        }
+        let [x, y, kw, kh] = self.key.map(|v| v * k);
+        p.round([s + x, s + y, kw, kh], 6.0 * k, SOFT, 1.0);
+        for (t, [x, y]) in &self.words {
+            p.stamp(t, ((s + x * k).round(), (s + y * k).round()), t.w as f32, 1.0, Some(&mask));
+        }
+        p
+    }
+}
+
+/// Where something of this size goes beside our pointer, all in pixels: at its right, or at its left where there is no room; never over it, nor
+/// beyond the screen. `side`: how large the pointer is.
+fn beside(tip: (f32, f32), side: f32, (w, h): (f32, f32), screen: [i32; 4], k: f32) -> (f32, f32) {
+    let ([x0, y0, sw, sh], gap) = (screen.map(|v| v as f32), 8.0 * k);
+    let (x1, y1) = (x0 + sw - gap, y0 + sh - gap);
+    let level = (tip.1 + side / 2.0 - h / 2.0).min(y1 - h).max(y0 + gap);
+    if tip.0 + side + w <= x1 {
+        (tip.0 + side, level)
+    } else if tip.0 - gap - w >= x0 + gap {
+        (tip.0 - gap - w, level)
+    } else {
+        // as wide as the screen is: below it, or above
+        let low = tip.1 + side + gap;
+        ((tip.0 - w / 2.0).min(x1 - w).max(x0 + gap), if low + h <= y1 { low } else { (tip.1 - gap - h).max(y0 + gap) })
+    }
+}
+
 fn cursor() -> (i32, i32) {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
@@ -1796,6 +1934,10 @@ mod tests {
         Some(Bar { text: text.into(), stop, moves, screen: [0, 0, 1920, 1080], scale: 1.0 })
     }
 
+    fn asked(what: &str) -> Option<crate::ui::Question> {
+        Some(crate::ui::Question { what: what.into(), until: Instant::now() + TO_CONFIRM })
+    }
+
     fn look(face: Face) -> Look {
         state(face).look(Instant::now()).unwrap()
     }
@@ -1820,7 +1962,7 @@ mod tests {
         let l = look(Face { bar: bar("比较显卡价格", true, false), ..live.clone() });
         assert!(l.text == "比较显卡价格" && l.pose == Pose::Rest && l.note.is_empty(), "while the user does something themselves the task stays, and nobody complains");
         assert_eq!(look(Face { bar: bar("正在转写", false, true), up: true, open: true, ..Default::default() }).text, "识别中");
-        let l = look(Face { question: Some("发送给王明？".into()), bar: bar("执行中", true, false), ..live.clone() });
+        let l = look(Face { question: asked("发送给王明？"), bar: bar("执行中", true, false), ..live.clone() });
         assert_eq!((l.text.as_str(), l.right), ("发送给王明？", Right::Answer));
         assert_eq!(look(Face { lost: true, open: false, up: false, mic: false, ..live }).right, Right::Mend("连接".into()));
     }
@@ -1942,6 +2084,33 @@ mod tests {
     }
 
     #[test]
+    fn the_question_stands_beside_the_pointer_and_never_over_it() {
+        let screen = [1920, 40, 2560, 1400];
+        for k in [1.0, 2.0] {
+            let (side, size) = (36.0 * k, (320.0 * k, 40.0 * k));
+            for tip in [(3000.0, 700.0), (1921.0, 41.0), (4470.0, 60.0), (4470.0, 1438.0), (1925.0, 1439.0), (2300.0, 1439.0)] {
+                let (x, y) = beside(tip, side, size, screen, k);
+                assert!(x >= 1920.0 && x + size.0 <= 4480.0 && y >= 40.0 && y + size.1 <= 1440.0, "{tip:?} {x} {y}");
+                assert!(x >= tip.0 + side || x + size.0 <= tip.0 || y >= tip.1 + side || y + size.1 <= tip.1, "{tip:?} {x} {y}");
+            }
+        }
+        let (x, y) = beside((600.0, 500.0), 36.0, (900.0, 40.0), [0, 0, 1000, 800], 1.0);
+        assert!(x >= 0.0 && x + 900.0 <= 1000.0 && y > 536.0);
+    }
+
+    #[test]
+    fn the_ring_gets_shorter_and_every_word_is_there() {
+        let (mut d2, now) = (D2::new().unwrap(), Instant::now());
+        let a = asking(&mut d2, "清空回收站", now + TO_CONFIRM, now, 1.0).unwrap();
+        assert!(a.size.1 == ASK_HIGH && a.words.len() == 3);
+        let blue = |left: f32| a.picture(left).px.as_chunks::<4>().0.iter().filter(|c| **c == [SHINE.2, SHINE.1, SHINE.0, 255]).count() as f32;
+        let all = blue(1.0);
+        assert!(all > 80.0 && (blue(0.5) / all - 0.5).abs() < 0.1 && (blue(0.25) / all - 0.25).abs() < 0.1 && blue(0.0) == 0.0, "{all} {}", blue(0.5));
+        let long = asking(&mut d2, &"把这封有三个附件的邮件发送给王明、李雷和韩梅梅，并抄送给整个部门".repeat(3), now + TO_CONFIRM, now, 1.5).unwrap();
+        assert!(long.words.len() == 4 && long.size.1 > 3.0 * 19.0 && long.size.0 < 420.0, "{:?}", long.size);
+    }
+
+    #[test]
     fn it_grows_less_than_everything_else_but_can_always_be_read() {
         assert_eq!(grows(1.0), 1.0);
         for s in [1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
@@ -2059,8 +2228,8 @@ mod tests {
                 ("task", Face { bar: bar("查找决策模型排行榜", true, true), ..live.clone() }),
                 ("taken over", Face { bar: bar("查找决策模型排行榜", true, false), ..live.clone() }),
                 ("waits", Face { bar: bar("等待用户操作", true, false), ..live.clone() }),
-                ("asks", Face { question: Some("清空回收站？".into()), ..live.clone() }),
-                ("asks at length", Face { question: Some("把这封有三个附件的邮件发送给王明、李雷和韩梅梅，并抄送给整个部门".into()), ..live.clone() }),
+                ("asks", Face { question: asked("清空回收站"), ..live.clone() }),
+                ("asks at length", Face { question: asked("把这封有三个附件的邮件发送给王明、李雷和韩梅梅，并抄送给整个部门"), ..live.clone() }),
                 ("lost", Face { open: false, up: false, lost: true, ..live.clone() }),
                 ("off", Face { open: false, up: false, ..live.clone() }),
                 ("with a key", held.clone()),

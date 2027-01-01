@@ -88,6 +88,7 @@ impl Agent {
         if self.confirm.is_some() && !self.task.phrase_checked && quiet >= PHRASE_SETTLED && self.answers_it(quiet) {
             return;
         }
+        self.waits_no_longer_for_a_yes(quiet);
         self.alone(now);
         self.closes_by_itself(now);
         self.asks_what_was_put_off(now);

@@ -1379,15 +1379,56 @@ async fn a_remark_with_a_no_in_it_does_not_answer_the_question() {
 }
 
 #[tokio::test]
-async fn the_question_before_a_risky_step_waits_as_long_as_it_takes() {
+async fn who_says_nothing_for_ten_seconds_has_not_said_yes() {
+    let mut r = rig("no-answer");
+    let asks = |r: &mut Rig, id: u64, what: &str| r.answers(id, vec![Action::AskConfirm { what: what.into(), then: vec![Action::Click { x: 400, y: 300 }] }]);
+    let later = |r: &mut Rig, s: u64| {
+        r.a.confirm.as_mut().unwrap().since -= Duration::from_secs(s);
+        r.silence(s * 1000);
+    };
+    r.hear("把旧邮件删掉，再把邮件发给王明");
+    let id = r.flight();
+    asks(&mut r, id, "删除 3 封旧邮件");
+    let q = r.a.face().question.unwrap();
+    assert!(q.what == "删除 3 封旧邮件" && q.until - Instant::now() > Duration::from_secs(9));
+    later(&mut r, 9);
+    assert!(r.a.confirm.is_some() && r.asked().is_none());
+    // whoever is just saying something is heard out
+    r.a.coming = true;
+    later(&mut r, 2);
+    assert!(r.a.confirm.is_some());
+    r.a.coming = false;
+    r.silence(2000);
+    // it counts as a no, nothing is done, and the model hears of it
+    assert!(r.a.confirm.is_none() && r.presses().is_empty() && r.log().contains(NOT_IN_TIME));
+    assert_eq!(r.asked(), Some("next step"));
+    // the same is not asked again and again, but something else is
+    let id = r.flight();
+    asks(&mut r, id, "把邮件发给王明");
+    assert!(r.a.confirm.is_some());
+    later(&mut r, 11);
+    let id = r.flight();
+    asks(&mut r, id, "删除 3 封旧邮件");
+    assert!(r.a.confirm.is_none() && r.a.task.resting && r.a.task.steps.last().unwrap().result == NOT_AGAIN);
+    r.silence(20_000);
+    assert!(r.presses().is_empty());
+    // unless the user comes back to it
+    r.hear("还是删掉吧");
+    let id = r.flight();
+    asks(&mut r, id, "删除 3 封旧邮件");
+    assert!(r.a.confirm.is_some());
+}
+
+#[tokio::test]
+async fn an_answer_to_the_question_is_weighed_when_it_is_complete() {
     let mut r = rig("patient");
     let ask = |r: &mut Rig| {
         r.hear("把邮件发给王明");
         let id = r.flight();
         r.answers(id, vec![Action::AskConfirm { what: "把邮件发给王明".into(), then: vec![] }]);
-        r.a.confirm.as_mut().unwrap().since -= Duration::from_secs(600);
-        r.a.task.touched -= Duration::from_secs(600);
-        r.silence(600_000);
+        r.a.confirm.as_mut().unwrap().since -= Duration::from_secs(8);
+        r.a.task.touched -= Duration::from_secs(8);
+        r.silence(8000);
         assert!(r.a.confirm.is_some() && r.asked().is_none() && r.presses().is_empty());
     };
     ask(&mut r);
@@ -1398,9 +1439,11 @@ async fn the_question_before_a_risky_step_waits_as_long_as_it_takes() {
     assert!(r.a.confirm.is_none());
     assert_eq!(r.asked(), Some("confirmed"));
     r.a.stop_task("");
-    // a short order that comes much later is no answer
+    // a short order may be the beginning of one, until nothing more comes
     ask(&mut r);
     r.hear("打开微信");
+    assert!(r.a.confirm.is_some());
+    r.silence(1000);
     assert!(r.a.confirm.is_none() && r.log().contains("the user did not confirm"));
     assert_eq!(r.asked(), Some("speech"));
 }

@@ -3,6 +3,10 @@ use super::*;
 
 /// So long after something short that is no yes, it is no beginning of one either.
 const NO_YES: Duration = Duration::from_millis(900);
+/// Whoever is answering when the time is over is heard out, but not for longer than this.
+const HEARD_OUT: Duration = Duration::from_secs(30);
+/// After so many questions that nobody has answered in one go, there is nobody there.
+const LAPSES: usize = 3;
 /// The question before a risky step, on the screen.
 const QUESTION: &str = "confirm";
 
@@ -53,6 +57,38 @@ impl Agent {
         if self.opts.execute {
             let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK) };
         }
+    }
+
+    /// They were asked for this before and let the time go by, and have not said anything since.
+    pub(super) fn has_lapsed(&self, what: &str) -> bool {
+        let (heard, all) = &self.task.lapsed;
+        *heard == self.task.heard.len() && (all.len() >= LAPSES || all.iter().any(|w| w == what))
+    }
+
+    pub(super) fn asks_no_more(&mut self, id: u64, call: String, what: &str) {
+        self.interrupt();
+        self.counter += 1;
+        let step = self.counter as usize;
+        self.log.ev("confirm_not_again", json!({"what": self.log.private(what)}));
+        self.task.steps.push(Step { flight: id, call, private: true, ..Step::plain(step, &format!("ask_confirm({what:?})"), "", Came::Other, NOT_AGAIN) });
+        self.rest();
+    }
+
+    /// Nobody has said yes in time, and that is a no. The model hears of it and says how to go on.
+    pub(super) fn waits_no_longer_for_a_yes(&mut self, quiet: Duration) {
+        let Some(c) = &self.confirm else { return };
+        let (waited, what) = (c.since.elapsed(), c.what.clone());
+        let answers = quiet < NO_YES || self.listening() || crate::type_box::has_keys();
+        if waited < ui::TO_CONFIRM || answers && waited < HEARD_OUT {
+            return;
+        }
+        let heard = self.task.heard.len();
+        if self.task.lapsed.0 != heard {
+            self.task.lapsed = (heard, vec![]);
+        }
+        self.task.lapsed.1.push(what);
+        self.answer(false, NOT_IN_TIME);
+        self.ask(Reason::NextStep);
     }
 
     /// The question is answered or dropped, so it goes from the screen too.

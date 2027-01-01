@@ -18,6 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Windows repeats a key that is held at least this often, whatever the user has set.
 pub const REPEATS: Duration = Duration::from_millis(1500);
 
+/// Tab is a yes while the user is asked for one. But whoever is typing may press it at that very moment for the program they type in: so long
+/// they must have been able to read the question, and so long they must not have pressed any other key.
+const TO_READ: Duration = Duration::from_millis(700);
+const NOT_TYPING: Duration = Duration::from_millis(1000);
+const TAB: u16 = 0x09;
+
 /// Whoever moves the mouse further than this with the button down means to move the ball, in pixels.
 const DRAGS: i32 = 4;
 
@@ -181,6 +187,12 @@ impl Core {
                 self.swallowed = None;
             }
             return (None, hide);
+        }
+        if vk == TAB && held == 0 && self.swallowed != Some(vk) && self.stop.asked().is_some_and(|t| now.saturating_duration_since(t) >= TO_READ)
+            && !self.lease.just_used(Duration::ZERO, NOT_TYPING) && !crate::type_box::is_open()
+        {
+            self.swallowed = Some(vk);
+            return (Some(GuardEv::Confirm), true);
         }
         for (c, ev) in [(&self.toggle, GuardEv::Toggle), (&self.confirm, GuardEv::Confirm)] {
             if c.mods == held && c.main() == Some(vk) {
@@ -668,6 +680,36 @@ mod tests {
         // the user's own Ctrl still makes it a shortcut for the program in front
         c.key(ctrl, true, false, t);
         assert_eq!(c.key(f8, true, false, t).0, Some(GuardEv::Takeover(Touch::Key, None)));
+    }
+
+    #[test]
+    fn tab_is_a_yes_only_while_the_user_is_asked_and_has_seen_it() {
+        let stop = StopButton::default();
+        let (mut c, t, ms) = (with(Watch::default(), stop.clone()), Instant::now(), Duration::from_millis);
+        let usual = || (Some(GuardEv::Takeover(Touch::Key, None)), false);
+        let long_ago = |c: &Desk| c.c.lease.touched(true, Instant::now() - Duration::from_secs(5));
+        let press = |c: &mut Desk, injected, at| {
+            let r = c.key(TAB, true, injected, at);
+            c.key(TAB, false, injected, at);
+            r
+        };
+        assert_eq!(press(&mut c, false, t), usual(), "nobody asks");
+        long_ago(&c);
+        stop.asks(Some(t));
+        assert_eq!(press(&mut c, false, t + ms(300)), usual(), "pressed for something else, just when the question came up");
+        assert_eq!(press(&mut c, false, t + ms(5000)), usual(), "still typing there");
+        long_ago(&c);
+        assert_eq!(press(&mut c, true, t + ms(5000)), (None, false), "our own is none");
+        c.key(0xA4, true, false, t);
+        assert_eq!(c.key(TAB, true, false, t + ms(5000)), usual(), "they go to another window");
+        c.key(0xA4, false, false, t);
+        c.key(TAB, false, false, t);
+        long_ago(&c);
+        assert_eq!(c.key(TAB, true, false, t + ms(5000)), (Some(GuardEv::Confirm), true));
+        assert_eq!(c.key(TAB, true, false, t + ms(5030)), (None, true), "once, however long it is held");
+        stop.asks(None);
+        assert_eq!((c.key(TAB, true, false, t + ms(5060)), c.key(TAB, false, false, t + ms(5090))), ((None, true), (None, true)), "no other program hears of it");
+        assert_eq!(press(&mut c, false, t + ms(6000)), usual());
     }
 
     #[test]

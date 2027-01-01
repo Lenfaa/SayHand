@@ -304,8 +304,12 @@ impl Agent {
                     self.settled_beside(id);
                     // its end is not waited for, and who is asked something has been talking to us
                     self.was_for_us(id, (self.task.id, words), false, 0.0);
-                    self.start_confirm(id, call, what, asked.map(|a| (a, self.marks_there())));
-                    self.is_ready(id, then);
+                    if self.has_lapsed(&what) {
+                        self.asks_no_more(id, call, &what);
+                    } else {
+                        self.start_confirm(id, call, what, asked.map(|a| (a, self.marks_there())));
+                        self.is_ready(id, then);
+                    }
                 }
             }
             Action::SwitchDisplay { screen } => {

@@ -82,8 +82,6 @@ const NOT_FOR_US: &str = "非指令";
 /// So many times it may turn out that this was not meant for it. Then it is over.
 const IN_VAIN: u32 = 2;
 const CHATTER_CLEAR: Duration = Duration::from_secs(8);
-/// A few characters said right after a question before a risky step belong to the answer; later they are something new.
-const CONFIRM_FRESH: Duration = Duration::from_secs(60);
 /// Texts that were meant to stay are looked at twice after everything is done: after the second of these, and then after the first.
 const TIDY_AFTER: [Duration; 2] = [Duration::from_secs(120), Duration::from_secs(30)];
 /// So many looks at a screen that is still busy before the model is told for how long that has been so, and so many one after another before
@@ -191,6 +189,9 @@ const HOTKEY_STOP: &str = "连按两次 Esc";
 const PRESSED_STOP: &str = "停止按钮";
 const BEGUN: &str = "the user confirmed, and the steps you had ready for this were begun at once; see below what came of them, and do not do them again";
 const SOMETHING_ELSE: &str = "the user did not confirm and said something else";
+/// Without these words it might ask again and again while nobody is there.
+const NOT_IN_TIME: &str = "not done: the user was asked and did not confirm within 10 seconds, which counts as a no. Leave it undone and do not ask for it again unless they say so; go on with what does not need it, or tell them that it was not done";
+const NOT_AGAIN: &str = "not asked again: they did not confirm the last time and have said nothing since";
 const CONFIRMED: &str = "the user confirmed; do exactly this step now, once";
 const STOPPED: &str = "The user stopped this before it was finished.";
 const FINISHED: &str = "It was finished.";
@@ -419,6 +420,8 @@ struct Task {
     recorded: (usize, usize),
     /// So many questions about new words have led to nothing since it was over, and how far the last of them had read.
     vain: (u32, usize),
+    /// What the user did not say yes to in time, and how much of their words was there then.
+    lapsed: (usize, Vec<String>),
     /// Speech since the last pause, for whole-phrase checks.
     utterance: String,
     phrase_checked: bool,
@@ -528,6 +531,7 @@ impl Task {
             over: (0, 0),
             recorded: (0, 0),
             vain: (0, 0),
+            lapsed: (0, vec![]),
             utterance: String::new(),
             phrase_checked: true,
             unseen: None,
@@ -1587,7 +1591,7 @@ impl Agent {
             hears: self.recording() || self.coming,
             mic: if live { up } else { self.recording() },
             typed_only: matches!(self.hearing, Hearing::Held(None)),
-            question: self.confirm.as_ref().map(|c| c.what.clone()),
+            question: self.confirm.as_ref().map(|c| ui::Question { what: c.what.clone(), until: c.since + ui::TO_CONFIRM }),
             lost: self.reopen.is_some(),
             yours: self.turn && self.at_rest,
         }
@@ -1889,10 +1893,9 @@ impl Agent {
         }
         self.task.engaged = true;
         if let Some(c) = &self.confirm {
-            // still answering the question, or already asking for something else?
+            // still answering the question, or already asking for something else? a few characters belong to the answer
             let said = self.task.since(c.heard);
-            let short = said.chars().count() < 6 && c.since.elapsed() < CONFIRM_FRESH;
-            if short || [said, &self.task.utterance].iter().any(|s| phrases::is_confirm(s)) {
+            if said.chars().count() < 6 || [said, &self.task.utterance].iter().any(|s| phrases::is_confirm(s)) {
                 return;
             }
             self.answer(false, SOMETHING_ELSE);

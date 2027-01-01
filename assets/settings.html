@@ -212,20 +212,24 @@ button.row:active kbd,.keys.new kbd{transform:translateY(1.5px);box-shadow:inset
 main.advanced{display:grid;grid-template-columns:336px 1fr;column-gap:52px;align-content:start;padding:8px 40px 24px}
 main.advanced>header{display:none}
 .head{position:relative;display:flex;align-items:center;gap:4px;height:32px;font-size:13px;color:var(--sub)}
+.head .side{margin-left:auto;font-variant-numeric:tabular-nums}
 .box{margin:0 -15px 20px;padding:5px 15px;border-radius:16px;background:var(--soft)}
 .box .seg{--c:46px;background:var(--over)}
 /* somebody has written one more level into the file */
 .box .seg:has(button:nth-of-type(5)){--c:37px}
 .box .seg:has(button:nth-of-type(5)) button{padding:0;font-size:13px}
 .advanced .group{margin-top:0}
-.advanced .row{gap:10px}
+.advanced .row{min-height:48px;gap:10px}
+.advanced .row+.head{margin-top:12px}
 .advanced .group+.group{margin-top:14px}
-.what.unfit{color:#a0a4af}
+.what.unfit,.idle{color:#a0a4af}
+.idle{--ink:#c9ccd3}
 .slide{position:relative;width:184px;height:28px;flex:none}
 .slide input{appearance:none;width:100%;height:100%;margin:0;background:none}
 .slide input::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--ink) calc(10px + (100% - 20px)*var(--at)),var(--track) 0)}
 .slide input::-webkit-slider-thumb{appearance:none;width:20px;height:20px;margin-top:-8px;border-radius:50%;background:#fff;box-shadow:0 0 0 .5px rgba(20,24,34,.16),0 1px 5px rgba(20,24,34,.28);transition:transform .12s}
 .slide input:active::-webkit-slider-thumb{transform:scale(1.12)}
+.advanced>header+div .slide{width:124px}
 /* where it was when it was delivered */
 .slide i{position:absolute;top:25px;left:calc(8px + (100% - 20px)*var(--usual));width:4px;height:4px;border-radius:50%;background:#a0a4af}
 .num{width:58px;flex:none;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
@@ -299,7 +303,9 @@ const WORDS = {
     ask_every_ms: "说话中响应间隔", "about-ask_every_ms": "连续说话时，每隔多久响应一次。间隔越短，费用越高。",
     quiet_ms: "画面静止后响应", "about-quiet_ms": "操作后，画面静止超过此时长才继续下一步。",
     go_on_s: "手动操作后继续", "about-go_on_s": "你点击或按键后，停手超过此时长即继续任务。设为“关”时，等你开口再继续。",
-    look_back_s: "回看时长", "about-look_back_s": "可回看最近多久的画面。仅保存在内存中，时间越长占用越多。",
+    look_back: "回看", look_back_s: "回看时长", "about-look_back_s": "可回看最近多久的画面，仅保存在内存中。设为“关”时不保存。",
+    look_back_per_s: "每秒张数", "about-look_back_per_s": "画面变化时每秒保存的张数。越多越能看清快速动作。", pics: "张",
+    look_back_memory: "预计内存", "about-look_back": "预计内存为画面持续变化时的占用，画面静止时更少。",
     letter_ms: "打字间隔", "about-letter_ms": "每个字符之间的间隔。漏字或乱序时可调大。",
     size: "指针大小",
     ask_first: "发送、删除、付款前确认", "about-ask_first": "执行无法撤销的操作前先询问你。",
@@ -325,7 +331,9 @@ const WORDS = {
     ask_every_ms: "While you talk", "about-ask_every_ms": "While you keep talking, it responds this often. Shorter intervals cost more.",
     quiet_ms: "Once screen is still", "about-quiet_ms": "After each action, it goes on once the screen has been still for this long.",
     go_on_s: "After your input", "about-go_on_s": "When you click or press a key, it goes on with the task once you have stopped for this long. When off, it waits until you speak.",
-    look_back_s: "Look back", "about-look_back_s": "How far back it can see what was on the screen. This is kept in memory only, and longer takes more of it.",
+    look_back: "Look back", look_back_s: "How far back", "about-look_back_s": "How long it can still see what was on the screen. This is kept in memory only. When off, nothing is kept.",
+    look_back_per_s: "Per second", "about-look_back_per_s": "How many pictures are kept each second while the screen changes. More of them show faster movements.", pics: "",
+    look_back_memory: "Memory:", "about-look_back": "The memory is an estimate for while the screen keeps changing. It is less when the screen is still.",
     letter_ms: "Typing interval", "about-letter_ms": "The time between two characters. Raise it if characters get lost or mixed up.",
     size: "Pointer size",
     ask_first: "Confirm send, delete, pay", "about-ask_first": "Asks you before it does something that can’t be undone.",
@@ -740,10 +748,11 @@ const services = () => el("div", { class: "rows many", style: "margin-top:14px" 
 
 // --- the advanced settings ---
 
-// What there is, by the names the program has for it. unit: what is shown, per: so many of what the program counts in make one of them. look: a picture beside it that is always so many pixels high.
+// What there is, by the names the program has for it. unit: what is shown, per: so many of what the program counts in make one of them. look: a picture beside it that is always so many pixels high. also: what else changes while it is moved. only: it means nothing while this one is off.
 const ADVANCED = {
   model: [{ id: "effort" }, { id: "think" }, { id: "precise" }],
-  waits: [{ id: "respond_ms", unit: "s", per: 1000 }, { id: "ask_every_ms", unit: "s", per: 1000 }, { id: "quiet_ms", unit: "s", per: 1000 }, { id: "go_on_s", unit: "s" }, { id: "look_back_s", unit: "s" }],
+  waits: [{ id: "respond_ms", unit: "s", per: 1000 }, { id: "ask_every_ms", unit: "s", per: 1000 }, { id: "quiet_ms", unit: "s", per: 1000 }, { id: "go_on_s", unit: "s" }],
+  back: [{ id: "look_back_s", unit: "s", also: showMemory }, { id: "look_back_per_s", unit: "pics", also: showMemory, only: "look_back_s" }],
   hands: [{ id: "letter_ms", unit: "ms" }, { id: "size", unit: "px", look: () => el("span", { class: "pointer", html: ICON.pointer }) }, { id: "ask_first" }],
 };
 function put(id, value) {
@@ -753,11 +762,11 @@ function put(id, value) {
 }
 const options = (part) => ADVANCED[part].filter((o) => state.advanced[o.id] !== undefined).map(option);
 function option(o) {
-  const { id, look } = o, now = state.advanced[id], called = (look) => el("span", { class: "fill what" + look }, w(id), about(id));
+  const { id, look, only } = o, now = state.advanced[id], called = (look) => el("span", { class: "fill what" + look }, w(id), about(id));
   if (!now) return el("div", { class: "row" }, called(" unfit"), el("span", { class: "note" }, w("unfit")));
-  const picture = look?.();
+  const picture = look?.(), idle = only && !state.advanced[only].value;
   // the place of the way back is kept free, so that nothing moves when it comes
-  return el("div", { class: "row" }, called(""), picture, now.value === now.usual ? el("span", { class: "mini" }) : undo(id), now.options ? levels(id) : now.step ? slider(o, picture) : flip(id));
+  return el("div", { class: "row" + (idle ? " idle" : ""), inert: idle }, called(""), picture, now.value === now.usual ? el("span", { class: "mini" }) : undo(id), now.options ? levels(id) : now.step ? slider(o, picture) : flip(id));
 }
 // The way back to the value it was delivered with.
 const undo = (id) => el("button", { class: "mini", id: "undo-" + id, "aria-label": w("reset") + " " + w(id), onclick: () => {
@@ -776,7 +785,7 @@ function flip(id) {
     el("span", { class: "thumb", id: "thumb-" + id, style: `transform:translateX(${on ? 16 : 0}px)` }));
 }
 // A number. What it stands for is seen while it is moved, and it is kept when it is let go.
-function slider({ id, unit, per = 1 }, picture) {
+function slider({ id, unit, per = 1, also }, picture) {
   const { value, usual, min, max, step, off } = state.advanced[id];
   // the places it can have are counted from 0; if it can be off, that is the first of them
   const low = off ? 1 : 0, last = Math.round((max - min) / step) + low, within = (n) => Math.min(last, Math.max(0, n));
@@ -790,6 +799,7 @@ function slider({ id, unit, per = 1 }, picture) {
     number.textContent = off && !v ? w("off") : `${+(v / per).toFixed(2)} ${w(unit)}`;
     input.setAttribute("aria-valuetext", number.textContent);
     if (picture) picture.style.height = v + "px";
+    also?.({ [id]: v });
   };
   const change = (v) => { moved = true; show(v); }, hold = () => { held = Infinity; };
   // whatever takes the focus away ends it as well, and so does drawing it anew: then there is nothing to keep
@@ -813,6 +823,18 @@ function slider({ id, unit, per = 1 }, picture) {
   return [el("span", { class: "slide", style: `--usual:${placeOf(usual) / last}` }, input, el("i")), number];
 }
 
+// How much memory looking back takes while the screen keeps changing. moved: what a slider shows that has not been let go yet.
+function memory(moved) {
+  const { look_back_s, look_back_per_s, look_back_memory: { least, most, limit } } = state.advanced;
+  const pictures = (moved.look_back_s ?? look_back_s.value) * (moved.look_back_per_s ?? look_back_per_s.value);
+  const [low, high] = [least, most].map((each) => Math.min(limit, each * pictures)).map((mb) => (mb < 100 ? Math.ceil(mb / 5) * 5 : Math.ceil(mb / 10) * 10));
+  return low === high ? `${high} MB` : `${low}–${high} MB`;
+}
+function showMemory(moved) {
+  const at = document.getElementById("look_back_memory");
+  if (at) at.textContent = memory(moved);
+}
+
 // How long the two models take to answer. Each by its side: { step, times: { total } or { first, whole } in seconds, why: it did not work }.
 // step: run, speak: the user is to say something, write: that is being written down, done, failed.
 let tests = {};
@@ -826,7 +848,7 @@ function test(side) {
       el("button", { class: "pill", id: "test-" + side, onclick: press }, w(busy ? "cancel" : "test")),
     ]);
 }
-const head = (words, id) => el("div", { class: "head" }, words, id && about(id));
+const head = (words, id, more) => el("div", { class: "head" }, words, id && about(id), more);
 
 // --- the pages ---
 
@@ -852,7 +874,8 @@ const PAGES = {
   advanced: () => [
     el("div", {}, head(!any() ? w("work") : state.work === "custom" ? small("work") : big("work")),
       el("div", { class: "box" }, any() ? options("model") : el("div", { class: "row" }, w("unset"))),
-      head(w("latency"), "latency"), ["work", "hear"].map(test)),
+      head(w("latency"), "latency"), ["work", "hear"].map(test),
+      head(w("look_back"), "look_back", el("span", { class: "side" }, w("look_back_memory"), " ", el("span", { id: "look_back_memory" }, memory({})))), options("back")),
     el("div", {}, head(w("all")), el("div", { class: "group" }, options("waits")), el("div", { class: "group" }, options("hands"))),
   ],
   hello: () => [

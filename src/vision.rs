@@ -12,7 +12,8 @@ use crate::ledger::{Hold, token_cost};
 use crate::memory::{self, Change};
 use crate::conversation::{Answer, Line, ONCE, as_sent, post};
 use crate::prompts::{Case, Prompts};
-use crate::crops::{self, Limit, Strip, View, Whole};
+use crate::crops::{self, Limit, View, Whole};
+use crate::film_pick::Shown;
 use crate::wire::{Answering, GRID, Places, Service, Talk, written};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -103,8 +104,8 @@ pub struct Ask {
     pub text: String,
     /// Parts of the screen that go along, enlarged.
     pub views: Vec<View>,
-    /// How a place has looked that the model wanted to watch.
-    pub film: Option<Strip>,
+    /// What has been in the part of the screen that the model wanted to watch.
+    pub film: Option<Shown>,
     /// The size of the picture.
     pub size: (u32, u32),
     /// Display scaling, 1.0 at 100 %.
@@ -156,8 +157,8 @@ struct Pictures {
     now: Option<String>,
     back: Vec<(i32, String)>,
     views: Vec<(View, String)>,
-    /// What it says, and the picture if there is one.
-    film: Option<(String, Option<String>)>,
+    /// What is said about what has been on the screen, each with the picture that follows it.
+    film: Vec<(String, Option<String>)>,
 }
 
 /// Every request brings its own credentials.
@@ -619,7 +620,7 @@ impl Vision {
             })
         };
         content.extend(see.views.iter().flat_map(shown));
-        if let Some((text, url)) = &see.film {
+        for (text, url) in &see.film {
             content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
                 part[ONCE] = json!(true);
                 part
@@ -953,12 +954,11 @@ impl Vision {
         let silent = self.silence(if self.ponders() { SILENT_THINKING } else { SILENT });
         *size = a.size;
         let whole = a.size;
-        // what counts in thousandths does not care how large the picture is
-        let encoded_in = if self.places() == Places::Thousandths { crops::kept(frame.w, frame.h, 1.0) } else { whole };
         // what a service of the user's own takes for a question nobody knows, so there it is up to the model to say what is small
         let (times, rows) = (self.provider.second_look_times, self.provider.api.traits().near_is_small);
         // with a look before every press this one would be the second for the same thing
         let (shown, pressed) = (Whole { screen: (frame.w, frame.h), sent: whole, scale: a.scale, limit: self.limit() }, frame.clone());
+        let encoded_in = shown.encoded_in();
         let (twice, by_words) = (self.provider.second_look && !self.provider.precise, self.provider.by_words);
         let parts = self.case.parts.then(|| (shown, views.clone()));
         let see = tokio::task::spawn_blocking(move || {
@@ -969,10 +969,8 @@ impl Vision {
             };
             see.now = Some(data_url(&now));
             see.views = views.into_iter().map(|v| v.jpeg(&frame, quality).map(|j| (v, data_url(&j)))).collect::<Result<_>>()?;
-            see.film = film.map(|s| {
-                let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| data_url(&j))).transpose()?;
-                anyhow::Ok((s.text, picture))
-            }).transpose()?;
+            let film = film.map(|f| f.pictures(quality)).transpose()?.unwrap_or_default();
+            see.film = film.into_iter().map(|(text, jpeg)| (text, jpeg.map(|j| data_url(&j)))).collect();
             anyhow::Ok(see)
         })
         .await??;

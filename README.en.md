@@ -172,7 +172,7 @@ One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. Mo
 - **The system pointer is borrowed briefly.** It waits until your mouse is still, clicks, and puts the pointer back, including any movement you made meanwhile. [pointer_lease.rs](src/pointer_lease.rs)
 - **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. When you change your mind, steps not yet carried out are dropped at once. [write_along.rs](src/write_along.rs), [phrases.rs](src/phrases.rs)
 - **Every sentence heard goes to the action model.** It sees whether there is anything to do; if there was nothing several times in a row, people are taken to be talking to each other, and it is asked less often. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
-- **It can look back at what was there only for a moment.** The squares of the screen that changed are kept in memory for 20 seconds (you can change that) and are used only when the model asks. [replay.rs](src/replay.rs)
+- **It can look back at what was there only for a moment.** While the screen changes, pictures of it are kept in memory for 20 seconds (you can change that) and are used only when the model asks. [film_store.rs](src/film_store.rs), [film_pick.rs](src/film_pick.rs)
 - **Drawings follow the content.** When the page scrolls, the lines and boxes move with it. [track.rs](src/track.rs)
 - **DeepSeek and custom APIs look twice at narrow targets.** The area is enlarged and checked again before the click. With "Precise clicking" on, this happens before every click. [crops.rs](src/crops.rs)
 

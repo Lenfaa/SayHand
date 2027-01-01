@@ -10,7 +10,7 @@ use crate::prompts::{Home, read_text, write_text};
 use crate::services::{self, Service};
 use crate::trouble::Trouble;
 use crate::ui::t;
-use crate::{chatgpt, keys};
+use crate::{chatgpt, displays, film_store, keys};
 use anyhow::{Context, Result, anyhow};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -455,7 +455,11 @@ impl Accounts {
 
     /// What the window with the advanced settings shows besides.
     pub fn advanced(&self) -> Value {
-        advanced::state(&self.config(), self.ready())
+        let mut all = advanced::state(&self.config(), self.ready());
+        let screen = displays::list().iter().map(|d| (d.w, d.h)).max_by_key(|s| s.0 * s.1).unwrap_or_default();
+        let ([least, most], limit) = film_store::memory(screen);
+        all["look_back_memory"] = json!({"least": least, "most": most, "limit": limit});
+        all
     }
 
     /// What is known about the user. How long records are kept makes no difference here.

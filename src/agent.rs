@@ -16,6 +16,7 @@ use crate::{fast, keys, say, settings_window, ui};
 use crate::log::Log;
 use crate::laps::Laps;
 use crate::snaps::Snaps;
+use crate::film_store::Film;
 use crate::frame_history::Pages;
 use crate::sim::Sim;
 use crate::phrases;
@@ -792,7 +793,7 @@ struct Known {
     asked: Instant,
 }
 
-/// A place whose looks the model wants to see with the next picture.
+/// A part of the screen of which the model wants to see, with the next picture, what has been there.
 struct Filmed {
     flight: u64,
     /// Two corners on the desktop.
@@ -1059,6 +1060,8 @@ pub struct Agent {
     pub vision: Arc<Vision>,
     pub store: Arc<FrameStore>,
     pages: Arc<Pages>,
+    /// None: nobody wants to look back.
+    film: Option<Arc<Film>>,
     pub generation: Arc<AtomicU64>,
     pub jobs: std::sync::mpsc::Sender<Job>,
     pub tx: mpsc::UnboundedSender<Ev>,
@@ -1204,6 +1207,7 @@ pub struct Parts {
     pub vision: Arc<Vision>,
     pub store: Arc<FrameStore>,
     pub pages: Arc<Pages>,
+    pub film: Option<Arc<Film>>,
     pub generation: Arc<AtomicU64>,
     pub next: Arc<Next>,
     pub tip: Tip,
@@ -1230,7 +1234,7 @@ impl Agent {
     pub fn new(p: Parts) -> Self {
         let now = Instant::now();
         let snaps = Snaps::start(&p.cfg.log);
-        let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
+        let Parts { cfg, view, log, ledger, vision, store, pages, film, generation, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
         // tests must not depend on this computer, nor on what the user is doing meanwhile
         let taskbar: fn((i32, i32)) -> Option<[i32; 4]> = if opts.sim.is_some() || cfg!(test) { |_| None } else { displays::taskbar };
         let drags: fn() -> bool = if opts.sim.is_some() || cfg!(test) { || false } else { || crate::input::real_buttons_held(&[]) };
@@ -1248,6 +1252,7 @@ impl Agent {
             vision,
             store,
             pages,
+            film,
             generation,
             jobs,
             tx,
@@ -2048,9 +2053,9 @@ impl Agent {
         let scale = self.view.scale(frame.display) as f64;
         let views = if looks { vec![] } else { self.views(&frame, size) };
         let t = Instant::now();
-        let film = if looks { None } else { self.film(&frame, size) };
+        let film = if looks { None } else { self.looked_back(&frame, size) };
         let took = t.elapsed().as_millis() as u64;
-        let images = 1 + back.len() + views.len() + film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize;
+        let images = 1 + back.len() + views.len() + film.as_ref().map_or(0, |f| f.images());
         let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images) else {
             self.close_session("达到费用上限");
             return self.trouble(Trouble::Budget);
@@ -2095,7 +2100,7 @@ impl Agent {
         let under_way = self.acting.as_ref().and_then(|a| a.running).and_then(|id| self.task.steps.iter().position(|s| s.id == id));
         let since = self.head.as_ref().filter(|h| h.known.task == self.task.id).map_or(0, |h| h.known.heard);
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: under_way.unwrap_or(self.task.steps.len()), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: seen, open: self.task.open, whole: self.task.whole, awaits, rested, clearing: told || clearing, base: self.head.as_ref().map(|h| h.base), preferences: self.preferences(), asked: self.looked };
-        self.log.ev("ask", json!({"id": id, "why": why.name(), "heard": self.task.heard.chars().count(), "new": self.task.since(since).chars().count(), "after_last_word": self.task.last_heard.elapsed().as_millis() as u64, "images": images, "height": size.1, "stays_large": !small && (1..=self.cfg.model.stay_large).contains(&self.sharp), "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": took})), "screen": frame.display + 1,
+        self.log.ev("ask", json!({"id": id, "why": why.name(), "heard": self.task.heard.chars().count(), "new": self.task.since(since).chars().count(), "after_last_word": self.task.last_heard.elapsed().as_millis() as u64, "images": images, "height": size.1, "stays_large": !small && (1..=self.cfg.model.stay_large).contains(&self.sharp), "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks(), "form": format!("{:?}", f.form), "ms": took})), "screen": frame.display + 1,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display, self.keys_elsewhere());
         self.task.steps.iter_mut().chain(self.past.iter_mut().flat_map(|p| p.task.steps.iter_mut())).for_each(|s| s.put_on(&frame, size));

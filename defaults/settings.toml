@@ -12,8 +12,9 @@ keep_days = 7                      # delete what you did with it after this many
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
-film = true                        # the model may ask what came and went on the screen, after a step or during the last seconds; kept in memory only
-look_back_s = 20                   # so many seconds, 10-60. 20 s take up to 96 MB of memory, 60 s up to 256 MB
+look_back_s = 20                   # how many seconds back the model may see what was on the screen, 10-60. Kept in memory only. 0: nothing is kept, and the model does not know of it
+look_back_per_s = 10               # so many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.5 MB at 2560x1440, all of them never more than 512 MB
+look_back_screens = 8              # if things have changed in many places, the model gets whole screens: so many at most
 max_parallel = 1                   # how many requests may run at once while the user is speaking
 stay_large = 2                     # after the model has asked for a screenshot in full size, the next ones are sent like that as well, this many. 0: only the one
 # afresh = true                    # when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts. Never with a ChatGPT plan. Without this line: yes, but not with speed = "normal"

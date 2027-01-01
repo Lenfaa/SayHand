@@ -1,5 +1,6 @@
 //! What the model is told with a question: what was said and done before, what has come since its last answer, and what is on the screen.
 use super::*;
+use crate::film_pick::{self, Shown};
 
 impl Agent {
     /// Parts of the screen that go along enlarged: what the model wanted to see, and the place it has pressed without anything happening there.
@@ -48,23 +49,24 @@ impl Agent {
         None
     }
 
-    /// How the place has looked that the newest answer wanted to watch: since its picture if it did something, for what came of that is what
-    /// counts then, and otherwise as far back as is remembered.
-    pub(super) fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<crops::Strip> {
+    /// What has been in the part of the screen that the newest answer wanted to watch: since its picture if it did something, for what came of
+    /// that is what counts then, and otherwise as far back as is remembered.
+    pub(super) fn looked_back(&self, frame: &Frame, sent: (u32, u32)) -> Option<Shown> {
+        let film = self.film.as_ref()?;
         let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
         let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
         let since = if did { f.seen } else { Instant::now().checked_sub(Duration::from_secs(self.cfg.model.look_back_s)).unwrap_or(f.seen) };
         let whole = Whole { screen: (frame.w, frame.h), sent, scale: self.view.scale(frame.display) as f64, limit: self.vision.limit() };
-        let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
-        whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did)
+        let [from, to] = f.part.map(|(x, y)| frame.from_desktop(x as f32, y as f32, sent));
+        Some(film_pick::pick(film, frame, &whole, [from.0, from.1, to.0, to.1], since, self.cfg.model.look_back_screens))
     }
 
     /// The conversation may be begun anew, and then the list of steps is all that is known of this: without it the model said that it had
     /// never looked (2026-12-30, after 49 times).
-    pub(super) fn film_shown(&mut self, film: &crops::Strip) {
+    pub(super) fn film_shown(&mut self, film: &Shown) {
         let flight = self.filmed.as_ref().map(|f| f.flight);
         if let Some(s) = self.task.steps.iter_mut().rfind(|s| Some(s.flight) == flight && s.name() == WATCH) {
-            s.result = if film.px.is_empty() { "done, nothing came and went there".into() } else { format!("done, you were shown {} pictures of it", film.looks) };
+            s.result = if film.looks() == 0 { "done, nothing has changed there".into() } else { format!("done, you were shown {} pictures of it", film.looks()) };
         }
     }
 

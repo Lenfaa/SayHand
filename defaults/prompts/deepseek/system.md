@@ -3,7 +3,7 @@
 // streaming: words arrive while the user is speaking; push_to_talk: the microphone is only open while the user holds a key; ask_first: [session] ask_first;
 // open_task: [live] open_task, no_open_task: without it;
 // not_admin: running without administrator rights; small_image: screenshots are scaled to small_height;
-// film: the model may ask what came and went on the screen ([model] film);
+// film: the model may look back at what was on the screen ([model] look_back_s is not 0);
 // ahead: with push_to_talk, words arrive while the key is still held;
 // second_look: small targets are looked at twice ([provider.*] second_look); precise: so is everything, just before it is pressed ([provider.*] precise);
 // words: the words on what is pressed are written down ([provider.*] by_words), no_words: without that.

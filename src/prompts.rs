@@ -120,7 +120,7 @@ impl Case {
             ask_first: cfg.session.ask_first,
             whole: cfg.whole(),
             ahead: cfg.whole(),
-            film: cfg.model.film,
+            film: cfg.model.look_back_s > 0,
             open_task: cfg.live.open_task,
             memory: true,
             records: cfg.memory.keep_days > 0,
@@ -554,7 +554,7 @@ mod tests {
         let at = |name: &str| h.0.join(name);
         let old = SETTINGS_TEXT.replace("\r\n", "\n").replace("[live] ", "[live] # with the model that watches");
         // with a line that is gone by now
-        let old = old.replace("\nfilm = true ", "\nquick = true\nfilm = true ");
+        let old = old.replace("\nlook_back_s = ", "\nquick = true\nlook_back_s = ");
         assert!(old.contains("\nquick = true"));
         let earlier = |own: &str| {
             write_text(&at("defaults/settings.toml"), &old).unwrap();
@@ -570,7 +570,7 @@ mod tests {
         let said = h.prepare().unwrap();
         assert!(said.len() == 1 && said[0].contains("backup-"), "{said:?}");
         let c = crate::config::Config::load(&at(SETTINGS), None, None).unwrap();
-        assert_eq!((c.live.pause_ms, c.model.film), (900, true));
+        assert_eq!((c.live.pause_ms, c.model.look_back_s), (900, 20));
         let kept = std::fs::read_dir(&h.0).unwrap().filter_map(|e| read_text(&e.ok()?.path().join(SETTINGS)).ok()).filter(|t| t.contains("pause_ms = 900") && t.contains("\nquick = true")).count();
         assert_eq!(kept, 1);
         assert!(h.prepare().unwrap().is_empty());

@@ -1,12 +1,10 @@
 //! What DeepSeek gets to see. Its servers make every picture smaller until it fits in, so a bigger one shows no more: to show small things
 //! clearly, a part of the screen has to be sent as a picture of its own. Where to press is always said in pixels of the whole screen.
 use crate::action::{Fields, placed_on_parts};
-use crate::frame::{Frame, FrameStore, encode, resized};
-use crate::replay;
+use crate::frame::{Frame, encode};
 use crate::wire::GRID;
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
 
 /// From the calculator in DeepSeek's documentation (docs "Token Usage"): a picture is laid out in cells of 42x42 pixels and is made
 /// smaller until `rows * (columns + 1) + 2` is at most 1024. Sides that are no multiple of 14 are stretched to one.
@@ -94,24 +92,6 @@ pub struct View {
     pub once: bool,
 }
 
-/// Several looks of one place in one picture, for this one question.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Strip {
-    /// Empty: there are only words.
-    pub px: Vec<u8>,
-    pub from: (u32, u32),
-    /// The size it is sent in.
-    pub size: (u32, u32),
-    pub text: String,
-    pub looks: usize,
-}
-
-impl Strip {
-    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>> {
-        encode(&resized(&self.px, self.from, self.size)?, self.size, quality)
-    }
-}
-
 /// The screen and the picture that shows all of it.
 #[derive(Clone, Copy)]
 pub struct Whole {
@@ -156,9 +136,18 @@ impl Whole {
         let on = |v: i32, k: f64, all: u32| (v as f64 / k).clamp(0.0, all as f64);
         let (x0, x1) = (on(c[0].min(c[2]), k.0, self.screen.0), on(c[0].max(c[2]), k.0, self.screen.0));
         let (y0, y1) = (on(c[1].min(c[3]), k.1, self.screen.1), on(c[1].max(c[3]), k.1, self.screen.1));
+        View { once: false, ..self.view(self.roomy([x0, y0, x1, y1]), None, "The part of the screen you wanted to see, enlarged.") }
+    }
+
+    /// This part of the screen, or more of what is around it if one could not tell what it is.
+    pub fn roomy(&self, [x0, y0, x1, y1]: [f64; 4]) -> [u32; 4] {
         let size = ((x1 - x0).max(LEAST.0 * self.scale), (y1 - y0).max(LEAST.1 * self.scale));
-        let view = self.view(self.around(((x0 + x1) / 2.0, (y0 + y1) / 2.0), size), None, "The part of the screen you wanted to see, enlarged.");
-        View { once: false, ..view }
+        self.around(((x0 + x1) / 2.0, (y0 + y1) / 2.0), size)
+    }
+
+    /// The size a picture of all of it is made in. Whoever counts in thousandths does not care how large it is.
+    pub fn encoded_in(&self) -> (u32, u32) {
+        if self.sent == GRID { kept(self.screen.0, self.screen.1, 1.0) } else { self.sent }
     }
 
     /// What is around a point of the whole picture, for a second look at it.
@@ -230,40 +219,6 @@ impl Whole {
                 *p = p.get(0).and_then(Value::as_f64).zip(p.get(1).and_then(Value::as_f64)).and_then(|(x, y)| place(x, y)).map_or(Value::Null, |(x, y)| json!([x, y]));
             }
         }
-    }
-
-    /// How a place has looked since then, in one picture that shows it as large as the screen does. Of a large part of the screen only that
-    /// place is shown where something came and went. `all`: the model does not know how it looked at the beginning. None: nobody films.
-    pub fn film(&self, store: &FrameStore, c: [i32; 4], since: Instant, all: bool) -> Option<Strip> {
-        let asked = self.closer(c).area;
-        let size = |a: [u32; 4]| ((a[2] - a[0]) as u64, (a[3] - a[1]) as u64);
-        let nothing = |since: Duration| Strip { px: vec![], from: (0, 0), size: (0, 0), text: format!("In the part you wanted to watch nothing came and went during the last {:.1} s; how it looks now is on the screenshot.", since.as_secs_f64()), looks: 1 };
-        let k = self.k();
-        let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
-        let place = |a: [u32; 4]| format!("({}, {}) to ({}, {})", on(a[0], k.0), on(a[1], k.1), on(a[2], k.0), on(a[3], k.1));
-        let mut others = String::new();
-        let area = if size(asked).0 * size(asked).1 * 6 > self.screen.0 as u64 * self.screen.1 as u64 {
-            let (found, since) = store.passing(asked, since, all)?;
-            let Some((&a, more)) = found.split_first() else { return Some(nothing(since.elapsed())) };
-            if !more.is_empty() {
-                others = format!(" Something came and went here too, not shown: {}.", more.iter().map(|a| place(*a)).collect::<Vec<_>>().join("; "));
-            }
-            let (w, h) = size(a);
-            self.around(((a[0] + a[2]) as f64 / 2.0, (a[1] + a[3]) as f64 / 2.0), ((w as f64).max(LEAST.0 * self.scale), (h as f64).max(LEAST.1 * self.scale)))
-        } else {
-            asked
-        };
-        let looks = store.looks(|_| area, since)?;
-        if let [one] = &looks[..] {
-            return Some(nothing(one.seen[0].0));
-        }
-        let (w, h) = (area[2] - area[0], area[3] - area[1]);
-        let (px, (tw, th), size, across) = replay::strip(&looks, (w, h), |w, h| kept(w, h, 1.0));
-        let (n, place) = (looks.len(), place(area));
-        let text = format!("{}, {place}: the {n} looks it has had, {}: {}.{others} Only to look at; x and y always count on the whole screen:",
-            if area == asked { "The place you wanted to watch" } else { "Where something came and went in the part you wanted to watch" },
-            if across { "from left to right" } else { "from top to bottom" }, replay::times(&looks));
-        Some(Strip { px, from: (tw, th), size, text, looks: n })
     }
 
     /// Where the last press was. Whether it did anything is not for us to say.

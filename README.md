@@ -174,7 +174,7 @@ SayHand 想一直保持轻量，不会加很多额外的功能；想要更多，
 - **短暂借用系统指针。** 等你的鼠标停下才点击，点完移回原处，你在这期间的移动会补上。[pointer_lease.rs](src/pointer_lease.rs)
 - **话没说完就问模型。** 提示词要求它先做能撤回的步骤；听到“不对”“算了”，立刻作废还没做的。[write_along.rs](src/write_along.rs)、[phrases.rs](src/phrases.rs)
 - **听到的每句话都交给操作模型。** 由它看有没有事要做；连着几次都没有，就当作旁人在聊天，少问几次。[listener.rs](src/listener.rs)、[open_mic.rs](src/open_mic.rs)
-- **能查看刚才一闪而过的内容。** 屏幕上变过的小块在内存里保留 20 秒（可以改），模型需要时才取。[replay.rs](src/replay.rs)
+- **能查看刚才一闪而过的内容。** 画面有变化就存一张，在内存里保留 20 秒（可以改），模型需要时才取。[film_store.rs](src/film_store.rs)、[film_pick.rs](src/film_pick.rs)
 - **标注跟着内容移动。** 页面滚动时，画的线和框一起走。[track.rs](src/track.rs)
 - **用 DeepSeek 或自定义 API 时，点很窄的目标之前放大再看一次。** 打开“精确点击”后，每次点击都这样。[crops.rs](src/crops.rs)
 

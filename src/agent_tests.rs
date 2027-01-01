@@ -1,6 +1,7 @@
 //! The safety rules of the loop, driven by synthetic events. Requests go to a dead local address, so nothing leaves the machine.
 use super::*;
 use crate::config::Budget;
+use crate::film_pick::Form;
 use crate::frame::tests::flat;
 use crate::auth::Auth;
 use crate::key::Key;
@@ -59,7 +60,7 @@ fn rig(name: &str) -> Rig {
         let r = |a: &annotate::Rf| crate::frame::Rect { x0: a[0] as i32, y0: a[1] as i32, x1: a[2] as i32 + 1, y1: a[3] as i32 + 1 };
         ours.set_ours(&areas.iter().map(r).collect::<Vec<_>>())
     });
-    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
+    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), film: None, generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
     a.greeted -= Duration::from_secs(10);
     let (audio_tx, _) = mpsc::unbounded_channel();
     a.session = Some(Session { id: 1, audio_tx, _audio: None, _screen: None, up: true });
@@ -3110,12 +3111,20 @@ fn with_a_box(v: u8) -> Frame {
 fn filming(name: &str) -> Rig {
     let mut r = rig(name);
     Arc::make_mut(&mut r.a.vision).case.film = true;
-    r.a.store.film(Duration::from_secs(r.a.cfg.model.look_back_s));
+    r.a.film = Some(Arc::new(Film::new(Duration::from_secs(r.a.cfg.model.look_back_s))));
+    r.films();
     r
 }
 
-fn film(r: &Rig) -> Option<crate::crops::Strip> {
-    r.a.film(&r.a.store.latest().unwrap(), (1920, 1080))
+impl Rig {
+    /// The picture on the screen is kept, as it would be ten times a second.
+    fn films(&self) {
+        self.a.film.as_ref().unwrap().look(&self.a.store);
+    }
+}
+
+fn film(r: &Rig) -> Option<crate::film_pick::Shown> {
+    r.a.looked_back(&r.a.store.latest().unwrap(), (1920, 1080))
 }
 
 #[tokio::test]
@@ -3130,21 +3139,19 @@ async fn what_a_step_brought_about_comes_with_the_next_picture() {
     for v in [30, 200] {
         std::thread::sleep(Duration::from_millis(150));
         r.a.store.push(with_a_box(v));
+        r.films();
     }
     let f = film(&r).unwrap();
-    assert_eq!(f.looks, 2, "{}", f.text);
+    assert_eq!(f.looks(), 3, "before it, then the box, and then it was gone: {}", f.text);
     // where it will be need not be known
-    let everywhere = r.a.filmed.as_mut().unwrap();
-    let place = std::mem::replace(&mut everywhere.part, [(0, 0), (1920, 1080)]);
-    assert_eq!(film(&r).unwrap().looks, 2);
-    r.a.filmed.as_mut().unwrap().part = place;
-    assert!(f.text.starts_with("The place you wanted to watch, (540, 240) to (780, 420): the 2 looks it has had, from left to right: 1) "), "{}", f.text);
-    assert!(f.jpeg(85).unwrap().len() > 500);
+    r.a.filmed.as_mut().unwrap().part = [(0, 0), (1920, 1080)];
+    assert_eq!(film(&r).unwrap().looks(), 3);
+    assert!(f.text.starts_with("Where something has changed in the part you wanted to watch, (") && f.pictures(85).unwrap()[0].1.is_some(), "{}", f.text);
     // a conversation that is begun anew knows only what the list of steps tells it
     let told = |r: &Rig| r.a.task.steps.iter().filter(|s| s.name() == WATCH).map(|s| s.result.clone()).collect::<Vec<_>>();
     assert_eq!((told(&r), r.a.task.acts()), (vec!["done, it comes with the next screenshot".to_string()], 1), "nothing was done to the computer with it");
     r.done(true);
-    assert_eq!((r.asked(), told(&r)), (Some("next step"), vec!["done, you were shown 2 pictures of it".to_string()]));
+    assert_eq!((r.asked(), told(&r)), (Some("next step"), vec!["done, you were shown 3 pictures of it".to_string()]));
     let one = Step::plain(1, &Action::Watch { part: [0, 0, 9, 9] }.describe(), "", Came::Done, "done");
     assert!(one.aside() && !one.stays(), "of old ones it is enough to know how many there were");
 }
@@ -3185,26 +3192,27 @@ async fn alone_it_shows_what_has_just_been() {
     let id = r.flight();
     r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
     let f = film(&r).unwrap();
-    assert!(f.px.is_empty() && f.text.starts_with("In the part you wanted to watch nothing came and went during the last "), "{}", f.text);
+    assert!(f.form.is_none() && f.text.starts_with("In the part you wanted to watch nothing has changed during the last "), "{}", f.text);
     // it was gone long before the picture the model has in front of it
     for v in [30, 200] {
         std::thread::sleep(Duration::from_millis(200));
         r.a.store.push(with_a_box(v));
+        r.films();
     }
     r.a.flights.get_mut(&id).unwrap().known.asked = Instant::now();
     r.reply(id, Action::Watch { part: [0, 0, 1920, 1080] });
     let f = film(&r).unwrap();
-    assert_eq!(f.looks, 2, "{}", f.text);
-    assert!(f.text.starts_with("Where something came and went in the part you wanted to watch, (") && f.from.0 < 700, "only the place itself: {} {:?}", f.text, f.from);
-    // something else far away, for which there is no room on the picture
+    assert!(f.looks() == 3 && matches!(f.form, Some(Form::Sheet { area, .. }) if area[2] - area[0] < 300), "only the place itself: {} {:?}", f.text, f.form);
+    // something else far away
     let mut two = with_a_box(30);
     crate::frame::tests::paint(&mut two, crate::frame::Rect { x0: 1750, y0: 950, x1: 1800, y1: 980 }, 30);
     for f in [two, with_a_box(200)] {
         std::thread::sleep(Duration::from_millis(200));
         r.a.store.push(f);
+        r.films();
     }
     let f = film(&r).unwrap();
-    assert!(f.from.0 < 700 && f.text.contains("Something came and went here too, not shown: (1728, 896) to (1856, 1024). Only to look at"), "{}", f.text);
+    assert!(matches!(f.form, Some(Form::Screens { size: (1920, 1080) })) && f.images() == 4, "{} {:?}", f.text, f.form);
     let calls = vec![("c1".to_string(), "watch".to_string())];
     r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: "fast".into(), calls, tokens: 0, place: None });
     assert_eq!(r.asked(), Some("next step"), "the next picture comes at once");

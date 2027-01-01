@@ -1,5 +1,4 @@
 //! The latest picture of the screen, plus "did it change / has it settled" tests. Nothing here leaves the machine.
-use crate::replay::{Look, Replay};
 use crate::wire::GRID;
 use anyhow::Result;
 use fast_image_resize::{PixelType, ResizeOptions, Resizer, images::Image, images::ImageRef};
@@ -374,11 +373,19 @@ impl Frame {
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        let im = image::open(path)?.into_rgba8();
+        Ok(Self::of_image(image::open(path)?))
+    }
+
+    pub fn from_jpeg(jpeg: &[u8]) -> Result<Self> {
+        Ok(Self::of_image(image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)?))
+    }
+
+    fn of_image(im: image::DynamicImage) -> Self {
+        let im = im.into_rgba8();
         let (w, h) = im.dimensions();
         let mut bgra = im.into_raw();
         bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-        Ok(Self::new(w, h, bgra))
+        Self::new(w, h, bgra)
     }
 }
 
@@ -401,14 +408,12 @@ struct Inner {
 pub struct FrameStore {
     inner: Mutex<Inner>,
     ours: Mutex<Ours>,
-    /// What places looked like during the last seconds, if anybody wants to know. Always locked before `inner`.
-    replay: Mutex<Option<Replay>>,
     cv: Condvar,
 }
 
 impl Default for FrameStore {
     fn default() -> Self {
-        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new(), places: VecDeque::new() }), ours: Mutex::default(), replay: Mutex::default(), cv: Condvar::new() }
+        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new(), places: VecDeque::new() }), ours: Mutex::default(), cv: Condvar::new() }
     }
 }
 
@@ -557,17 +562,6 @@ fn restless_since(history: &VecDeque<(Instant, Moved)>, since: Instant, now: Ins
 }
 
 impl Inner {
-    /// Squares that moved all the time just before this moment, as a video does. Messages that follow each other quickly do not.
-    fn streaming(&self, at: Instant) -> Vec<bool> {
-        const OFTEN: usize = 8;
-        let mut times: Vec<usize> = vec![];
-        for m in self.history.iter().filter(|(t, _)| *t <= at && at - *t <= Duration::from_millis(800)).filter_map(|(_, m)| m.as_ref()) {
-            times.resize(m.len().max(times.len()), 0);
-            times.iter_mut().zip(m).for_each(|(n, &m)| *n += (m > 0) as usize);
-        }
-        times.into_iter().map(|n| n >= OFTEN).collect()
-    }
-
     fn calm(&self, at: Instant) -> Calm {
         let Some(f) = &self.frame else { return Calm { restless: vec![], threshold: 0, blind: false } };
         let (tw, th) = f.tiles();
@@ -696,28 +690,11 @@ impl FrameStore {
         after.diff(before, r, mask.as_ref()) > 0.02
     }
 
-    /// From now on it is remembered what every place has looked like, for so long.
-    pub fn film(&self, reach: Duration) {
-        self.replay.lock().unwrap().get_or_insert_with(|| Replay::new(reach));
-    }
-
-    /// How a part of the screen has looked since then: the newest picture, and the looks, oldest first. None: nobody films.
-    pub fn looks(&self, area: impl Fn(&Frame) -> [u32; 4], since: Instant) -> Option<Vec<Look>> {
-        let r = self.replay.lock().unwrap();
-        let f = self.latest()?;
-        Some(r.as_ref()?.looks(&f, area(&f), since, Instant::now()))
-    }
-
-    /// Where in this part of the screen something came and went since then, see `Replay::passing`, and since when that is known. What moves by
-    /// itself does not count.
-    pub fn passing(&self, area: [u32; 4], since: Instant, all: bool) -> Option<(Vec<[u32; 4]>, Instant)> {
-        let streams = {
-            let i = self.inner.lock().unwrap();
-            [i.streaming(since), i.streaming(Instant::now())]
-        };
-        let r = self.replay.lock().unwrap();
-        let (r, f) = (r.as_ref()?, self.latest()?);
-        Some((r.passing(&f, area, since, all, |k| streams.iter().any(|s| s.get(k) == Some(&true))), r.reaches(since)))
+    /// Which squares of the screen look different, and in how many pixels, apart from our own marks. None: these are two displays.
+    pub fn changed_squares(&self, before: &Frame, after: &Frame) -> Option<Vec<(usize, u32)>> {
+        // one pixel in four is compared
+        let squares = self.tile_diff(before, after)?.into_iter().enumerate().filter(|&(_, n)| n > 0);
+        Some(squares.map(|(k, n)| (k, n as u32 * 4)).collect())
     }
 
     pub fn push(&self, f: Frame) {
@@ -733,16 +710,8 @@ impl FrameStore {
             places = f.boxes(o, t.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, _)| k), mask.as_ref());
         }
         let now = Instant::now();
-        // held until the new picture is in its place, so that the two always belong together
-        let mut replay = self.replay.lock().unwrap();
-        match (replay.as_mut(), &old, &moved) {
-            (Some(r), Some(o), Some(Some(t))) if t.iter().any(|&n| n > 0) => r.note(o, t.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, _)| k), now),
-            (Some(r), _, Some(None)) => r.clear(now),
-            _ => {}
-        }
         let mut i = self.inner.lock().unwrap();
         i.frame = Some(Arc::new(f));
-        drop(replay);
         match moved {
             Some(Some(t)) if t.iter().all(|&n| n == 0) => {}
             Some(m) => {
@@ -1091,27 +1060,6 @@ pub mod tests {
             let done = st.latest().unwrap();
             assert!(!st.came_to_rest(&done, rest, t0 + ms(10_020)), "whoever has seen it like that already learns nothing new");
         }
-    }
-
-    /// Four messages in one place, each for a moment, beside a video.
-    #[test]
-    fn messages_that_follow_each_other_are_no_video() {
-        let (s, t0) = (FrameStore::default(), Instant::now());
-        s.film(Duration::from_secs(20));
-        let draw = |ms: u64| {
-            let mut f = flat(1280, 960, 200);
-            paint(&mut f, Rect { x0: 0, y0: 0, x1: 300, y1: 200 }, (ms / 40 * 60 % 250) as u8);
-            if ms >= 900 {
-                paint(&mut f, Rect { x0: 800, y0: 700, x1: 1100, y1: 800 }, [30, 100, 160, 60][((ms - 900) / 320).min(3) as usize]);
-            }
-            f
-        };
-        while t0.elapsed() < Duration::from_millis(2100) {
-            s.push(draw(t0.elapsed().as_millis() as u64));
-            std::thread::sleep(Duration::from_millis(33));
-        }
-        let (found, _) = s.passing([0, 0, 1280, 960], t0 + Duration::from_millis(850), false).unwrap();
-        assert_eq!(found, [[768, 640, 1152, 832]]);
     }
 
     #[test]

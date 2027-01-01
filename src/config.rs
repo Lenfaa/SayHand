@@ -123,7 +123,7 @@ section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 18, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
-    provider: String = OPENAI.into(), session: bool = true, film: bool = true, look_back_s: u64 = 20, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
+    provider: String = OPENAI.into(), session: bool = true, look_back_s: u64 = 20, look_back_per_s: u32 = 10, look_back_screens: usize = 8, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
     /// Not there: as fast or as calm as the provider is, see `Config::afresh`.
     afresh: Option<bool> = None,
     /// Only in files of an earlier version. It means nothing any more: a mark in front of the rules that led to another machine.
@@ -137,6 +137,9 @@ section!(Model {
     guess: bool = false,
     #[allow(dead_code)]
     guess_on: bool = false,
+    /// The same: whether it may look back at all. Now that is `look_back_s`, where 0 means no.
+    #[allow(dead_code)]
+    film: bool = true,
 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
@@ -850,6 +853,9 @@ impl Config {
         if self.model.max_parallel == 0 {
             return Err("[model] max_parallel 至少为 1".into());
         }
+        if !(1..=40).contains(&self.model.look_back_screens) {
+            return Err(format!("[model] look_back_screens 取值范围为 1–40，当前为 {}", self.model.look_back_screens));
+        }
         let k = &self.hotkeys;
         for (name, combo) in [("toggle", &k.toggle), ("confirm", &k.confirm)] {
             crate::keys::Combo::parse(combo).map_err(|_| format!("[hotkeys] {name} = \"{combo}\" 含有未知按键，格式如 \"ctrl+alt+shift+f9\""))?;
@@ -940,8 +946,8 @@ pub fn renew(own: &str, old: &str, new: &str) -> String {
     text.join("\n") + "\n"
 }
 
-/// An update never changes how the user is used to talk, whatever the program is delivered with from then on. `own`: their file before the
-/// update. `old`: as it was delivered then. `new`: their file after it.
+/// An update never changes how the user is used to talk, whatever the program is delivered with from then on, and keeps nothing of the screen
+/// if they did not want that. `own`: their file before the update. `old`: as it was delivered then. `new`: their file after it.
 pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String> {
     let (theirs, before, now) = (entries(own), entries(old), entries(&new));
     let line = |all: &[Entry], path: &[&str]| all.iter().find(|e| e.on && e.path == path).map(|e| e.value.clone());
@@ -954,6 +960,9 @@ pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String>
         }
         Ok(())
     };
+    if was(&["model", "film"]) == Some(Value::Boolean(false)) {
+        put("model", "look_back_s", Value::from(0))?;
+    }
     if was(&["hear", "always"]).is_some() {
         put("hear", "always", was(&["hear", "always"]).expect("just seen"))?;
         return Ok(out);
@@ -1051,7 +1060,7 @@ mod tests {
     /// How often, how many at a time and how early is the same for everybody. What differs between them is what they are, or makes them hit.
     #[test]
     fn everybody_is_asked_in_the_same_way() {
-        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
+        let values = |c: &Config| (c.model.look_back_s > 0, c.model.max_parallel, c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
         let all = [
             "",
             "[model]\nprovider = \"deepseek\"",
@@ -1160,6 +1169,10 @@ mod tests {
         assert_eq!(after(&with(&[("provider.openai", "live", "gpt-live-2")]), old).0, "gpt-live-2", "a model of their own");
         // from then on it is about the new lines
         assert_eq!(as_they_talk(&new, &new, new.clone()).unwrap(), new);
+        // and whoever had switched looking back off has it off
+        let old = include_str!("../testdata/settings-v0.3.0.toml");
+        let looks_back = |own: &str| read(&as_they_talk(own, old, renew(own, old, &new)).unwrap()).unwrap().model.look_back_s;
+        assert_eq!((looks_back(old), looks_back(&with_line(old, "model", "film", "false").unwrap())), (20, 0));
         let own = with_line(&with_line(&new, "hear", "always", "true").unwrap(), "hear", "by", "\"deepseek\"").unwrap();
         assert_eq!(after(&own, &new), ("deepseek".into(), Some(Ear::DeepSeek), true, true));
     }

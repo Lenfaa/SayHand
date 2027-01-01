@@ -27,6 +27,9 @@ mod displays;
 mod ease;
 mod executor;
 mod fast;
+mod film_pick;
+mod film_sheet;
+mod film_store;
 mod frame;
 mod frame_history;
 mod hearing;
@@ -49,7 +52,6 @@ mod pointer_lease;
 mod probe;
 mod prompts;
 mod proxy;
-mod replay;
 mod screen_text;
 mod services;
 mod settings_window;
@@ -493,9 +495,6 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let talk = matches!(hearing, Hearing::Held(Some(_))).then_some(talk);
     let whole = matches!(hearing, Hearing::Held(_));
     let store = Arc::new(frame::FrameStore::default());
-    if cfg.model.film {
-        store.film(Duration::from_secs(cfg.model.look_back_s));
-    }
     let sim = sim_file.map(|f| sim::Sim::load(Path::new(&f), state.as_deref(), store.clone(), log.clone())).transpose()?;
     // the console this runs in is in front right now; it is never a reason to look at its display
     let view = Arc::new(match &sim {
@@ -648,6 +647,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let front = sim.clone();
     let pages = frame_history::Pages::start(store.clone(), move || front.as_ref().map_or_else(input::real_front_title, |s| s.state()));
+    let film = (cfg.model.look_back_s > 0).then(|| film_store::Film::start(store.clone(), Duration::from_secs(cfg.model.look_back_s), cfg.model.look_back_per_s));
     let opts = Opts { source, sim, execute, early_audio, once, autostart, mic, touch, say };
     let typing = tx.clone();
     let _terminal = (whole && face.is_none()).then(|| console_input::start(move |t| drop(typing.send(Ev::Typed(t)))));
@@ -660,7 +660,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends
-    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
+    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, film, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
     Ok(())
 }
 

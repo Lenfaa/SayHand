@@ -717,7 +717,8 @@ async fn command(mut args: Args) -> Result<()> {
     let cfg = config::Config::load(&settings, provider.as_deref(), auth)?.beside(&home.0);
     proxy::set(cfg.proxy.clone());
     if own.is_none() {
-        for f in home.prepare_for(&cfg.provider.name, cfg.provider.api)? {
+        let done = home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
+        for f in done.into_iter().chain(home.replace_outdated(&cfg.provider.name, cfg.provider.api)?) {
             println!("{f}");
         }
     }

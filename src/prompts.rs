@@ -1,6 +1,7 @@
 //! Everything the models are told, and the files it comes from. All of it can be edited: the files are read at startup, missing ones are
 //! written again, and an unreadable one is reported with its line.
 use crate::config::{Api, Config};
+use crate::ui::t;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -347,6 +348,24 @@ impl Home {
         Ok(done)
     }
 
+    /// Only the part `lines` tells GPT how to write its steps, and up to 0.3.0 the prompt had none. One that the user edited then would leave GPT
+    /// without any way to act, so it makes room for the one of this version. Returns what to tell them.
+    pub fn replace_outdated(&self, provider: &str, api: Api) -> Result<Option<String>> {
+        let (name, text) = (format!("{PROMPTS}/{provider}/system.md"), original(texts_for(api), "system.md"));
+        let own = self.0.join(&name);
+        let tells = |t: &str| t.lines().any(|l| marker(l) == Some((LINES, false)));
+        if !tells(text) || !own.exists() || tells(&read_text(&own)?) {
+            return Ok(None);
+        }
+        let aside = self.aside()?;
+        let old = aside.join(&name);
+        std::fs::create_dir_all(old.parent().expect("a file in a folder"))?;
+        std::fs::rename(&own, &old).with_context(|| format!("无法移动 {}", own.display()))?;
+        write_text(&own, &text.replace("\r\n", "\n"))?;
+        let folder = aside.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Some(t("提示词已更新，旧版移到了", "The prompt has been updated. Your old one is in").to_string() + " " + &folder))
+    }
+
     /// A new folder for files that make room for others.
     fn aside(&self) -> Result<PathBuf> {
         let name = format!("backup-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
@@ -580,6 +599,32 @@ mod tests {
             assert!(said.len() == 1 && said[0].starts_with("已更新") == (own == "old"), "{said:?}");
             assert_eq!(read_text(&at("prompts/openai/system.md")).unwrap() == "mine", own == "mine");
         }
+        std::fs::remove_dir_all(&h.0).unwrap();
+    }
+
+    /// Somebody has edited the prompt for GPT in a version that had no lines yet.
+    #[test]
+    fn a_prompt_that_does_not_say_how_to_act_makes_room_for_the_new_one() {
+        let h = folder("outdated");
+        h.prepare().unwrap();
+        h.prepare_for("mine", Api::OpenAi).unwrap();
+        for folder in ["openai", "mine"] {
+            let api = Api::OpenAi;
+            let own = h.0.join(PROMPTS).join(folder).join("system.md");
+            let edited = format!("{}\n- 说话再短一点。", read_text(&own).unwrap());
+            write_text(&own, &edited).unwrap();
+            assert_eq!((h.replace_outdated(folder, api).unwrap(), read_text(&own).unwrap()), (None, edited), "edited in this version, it stays");
+            write_text(&own, "你是小助手。用 act 动手。").unwrap();
+            let said = h.replace_outdated(folder, api).unwrap().expect("it cannot be used");
+            let aside = h.0.join(said.rsplit(' ').next().unwrap());
+            assert_eq!(read_text(&aside.join(PROMPTS).join(folder).join("system.md")).unwrap(), "你是小助手。用 act 动手。");
+            assert_eq!(h.prompts_of(folder, api).unwrap(), Prompts::default());
+            assert_eq!(h.replace_outdated(folder, api).unwrap(), None);
+        }
+        // others act with functions, as they always have
+        let own = h.0.join(PROMPTS).join("deepseek/system.md");
+        write_text(&own, "你是小助手。").unwrap();
+        assert_eq!((h.replace_outdated("deepseek", Api::DeepSeek).unwrap(), read_text(&own).unwrap()), (None, "你是小助手。".into()));
         std::fs::remove_dir_all(&h.0).unwrap();
     }
 

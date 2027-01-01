@@ -311,6 +311,9 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         accounts::fit(&mut cfg);
         ui::speak(cfg.lang());
         home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
+        if let Some(said) = home.replace_outdated(&cfg.provider.name, cfg.provider.api)? {
+            ui::note(&said);
+        }
         let prompts = home.prompts(&cfg)?;
         // this works, so the next version may begin with it. If it cannot be kept, that is no reason not to work
         if let Err(e) = carry::keep(&home) {

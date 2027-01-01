@@ -3111,6 +3111,7 @@ fn with_a_box(v: u8) -> Frame {
 fn filming(name: &str) -> Rig {
     let mut r = rig(name);
     Arc::make_mut(&mut r.a.vision).case.film = true;
+    r.a.cfg.model.look_back_s = 20;
     r.a.film = Some(Arc::new(Film::new(Duration::from_secs(r.a.cfg.model.look_back_s))));
     r.films();
     r
@@ -3596,9 +3597,9 @@ async fn it_goes_on_by_itself_once_the_user_keeps_still() {
     grabs(&mut r);
     r.a.show_bar();
     assert_eq!(r.tag(), ("执行中", true), "the task is not over");
-    assert_eq!(still(&mut r, 200), None);
+    assert_eq!(still(&mut r, 1500), None);
     r.a.on_guard(GuardEv::Takeover(Touch::Key, None));
-    assert_eq!(still(&mut r, 200), None, "they are still at it");
+    assert_eq!(still(&mut r, 1500), None, "they are still at it");
     r.a.touch -= Duration::from_millis(700);
     r.silence(100);
     assert_eq!(r.asked(), None, "they are saying something");
@@ -3609,8 +3610,8 @@ async fn it_goes_on_by_itself_once_the_user_keeps_still() {
     let id = r.flight();
     r.reply(id, click(300, 300));
     grabs(&mut r);
-    assert_eq!(still(&mut r, 900), None);
-    assert_eq!(still(&mut r, 800), Some("hands off"));
+    assert_eq!(still(&mut r, 2500), None);
+    assert_eq!(still(&mut r, 2000), Some("hands off"));
     // they are busy with something else: now it waits for them, and their clicks are no matter
     r.wait_answer(WaitFor::User);
     r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
@@ -3642,7 +3643,7 @@ async fn what_the_user_does_meanwhile_is_told_with_its_place() {
     r.a.on_guard(GuardEv::Takeover(Touch::Wheel, Some((800, 300))));
     r.a.on_guard(GuardEv::Takeover(Touch::Wheel, Some((820, 310))));
     r.a.on_guard(GuardEv::Takeover(Touch::Button, Some((-900, 300))));
-    r.a.touch -= Duration::from_secs(1);
+    r.a.touch -= Duration::from_secs(2);
     r.silence(5000);
     assert_eq!(r.asked(), Some("hands off"));
     let told = "the user took over mouse and keyboard -> they clicked at (800, 300), then typed something, then scrolled at (820, 310), then clicked on another screen; the screen may be different now, and what they have changed stays as they left it";
@@ -3676,7 +3677,7 @@ async fn an_answer_from_before_the_users_hand_is_not_carried_out() {
             r.a.flights.get_mut(&old).unwrap().known.asked -= Duration::from_secs(2);
             r.hear("继续");
         } else {
-            r.a.touch -= Duration::from_secs(1);
+            r.a.touch -= Duration::from_secs(2);
             r.silence(5000);
         }
         assert!(r.a.paused.is_none());

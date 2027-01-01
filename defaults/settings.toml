@@ -12,7 +12,7 @@ keep_days = 7                      # delete what you did with it after this many
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
-look_back_s = 20                   # how many seconds back the model may see what was on the screen, 10-60. Kept in memory only. 0: nothing is kept, and the model does not know of it
+look_back_s = 0                    # how many seconds back the model may see what was on the screen, 10-60, for example 20. Kept in memory only. 0: nothing is kept, and the model does not know of it
 look_back_per_s = 10               # so many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.8 MB at 2560x1440, all of them never more than 512 MB
 look_back_screens = 8              # if things have changed in many places, the model gets whole screens: so many at most
 max_parallel = 1                   # how many requests may run at once while the user is speaking
@@ -113,7 +113,7 @@ max_settle_ms = 1500               # take the screenshot after this long even if
 
 [session]
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
-go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
+go_on_s = 2.0                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
 stand_by_s = 60                    # with continuous listening, what is said within this many seconds after a task is taken as going on with it (0-3600)
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
 wait_screen_s = 600                # look again after waiting this long for the screen to change

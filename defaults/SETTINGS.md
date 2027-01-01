@@ -64,7 +64,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
-- `look_back_s` (20): how many seconds back the model can see what was on the screen, 10 to 60. Kept in memory only. 0 keeps nothing, and the model does not know of it.
+- `look_back_s` (0): how many seconds back the model can see what was on the screen, 10 to 60. Kept in memory only. 0 keeps nothing, and the model does not know of it. Also under "Advanced" in the settings window.
 - `look_back_per_s` (10): how many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.8 MB at 2560x1440, all of them never more than 512 MB.
 - `look_back_screens` (8): what changed in one place is shown on one sheet. If things have changed in many places, the model gets whole screens instead, this many at most. More show more and cost more.
 - `stay_large` (2): once the model has asked for a screenshot in full size, this many of the next ones are sent in full size as well. 0: only the one.
@@ -163,7 +163,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 ### [session]
 
 - `ask_first` (true): ask the user before sending, deleting or paying.
-- `go_on_s` (0.8): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
+- `go_on_s` (2): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
 - `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then is taken as going on with that task. If it is long, talk that was not meant for it is taken for that more easily. 0: over at once.
 - `task_clear_s` (45): a task without a name is over after so many idle seconds.
 - `wait_screen_s` (600): while waiting for the screen to change, look again after so many seconds at the latest.

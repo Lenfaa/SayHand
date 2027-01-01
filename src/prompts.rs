@@ -589,7 +589,7 @@ mod tests {
         let said = h.prepare().unwrap();
         assert!(said.len() == 1 && said[0].contains("backup-"), "{said:?}");
         let c = crate::config::Config::load(&at(SETTINGS), None, None).unwrap();
-        assert_eq!((c.live.pause_ms, c.model.look_back_s), (900, 20));
+        assert_eq!((c.live.pause_ms, c.model.look_back_s), (900, 0));
         let kept = std::fs::read_dir(&h.0).unwrap().filter_map(|e| read_text(&e.ok()?.path().join(SETTINGS)).ok()).filter(|t| t.contains("pause_ms = 900") && t.contains("\nquick = true")).count();
         assert_eq!(kept, 1);
         assert!(h.prepare().unwrap().is_empty());

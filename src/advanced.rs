@@ -207,7 +207,7 @@ mod tests {
             let Kind::Number { slider: [min, max, _], file: [least, most], is, .. } = s.kind else { continue };
             assert!(least <= min && max <= most, "{}", s.key);
             let usual = is(&usual);
-            assert!((min..=max).contains(&usual) && s.kind.written(&usual.to_string()) == Some(usual.to_string()), "{}: what is delivered can be chosen again", s.key);
+            assert_eq!(s.kind.written(&usual.to_string()), Some(usual.to_string()), "{}: what is delivered can be chosen again", s.key);
         }
     }
 

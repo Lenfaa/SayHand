@@ -123,7 +123,7 @@ section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 18, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
-    provider: String = OPENAI.into(), session: bool = true, look_back_s: u64 = 20, look_back_per_s: u32 = 10, look_back_screens: usize = 8, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
+    provider: String = OPENAI.into(), session: bool = true, look_back_s: u64 = 0, look_back_per_s: u32 = 10, look_back_screens: usize = 8, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
     /// Not there: as fast or as calm as the provider is, see `Config::afresh`.
     afresh: Option<bool> = None,
 });
@@ -427,7 +427,7 @@ impl Budget {
     }
 }
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 100, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
-section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 0.8, wait_screen_s: u64 = 600 });
+section!(Session { ask_first: bool = true, away_s: u64 = 1800, stand_by_s: u64 = 60, task_clear_s: u64 = 45, go_on_s: f64 = 2.0, wait_screen_s: u64 = 600 });
 section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200, pictures: bool = false, pictures_mb: u64 = 200 });
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -923,8 +923,8 @@ pub fn renew(own: &str, old: &str, new: &str) -> String {
     text.join("\n") + "\n"
 }
 
-/// An update never changes how the user is used to talk, whatever the program is delivered with from then on, and keeps nothing of the screen
-/// if they did not want that. `own`: their file before the update. `old`: as it was delivered then. `new`: their file after it.
+/// An update never changes how the user is used to talk, whatever the program is delivered with from then on. `own`: their file before the update.
+/// `old`: as it was delivered then. `new`: their file after it.
 pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String> {
     let (theirs, before, now) = (entries(own), entries(old), entries(&new));
     let line = |all: &[Entry], path: &[&str]| all.iter().find(|e| e.on && e.path == path).map(|e| e.value.clone());
@@ -937,9 +937,6 @@ pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String>
         }
         Ok(())
     };
-    if was(&["model", "film"]) == Some(Value::Boolean(false)) {
-        put("model", "look_back_s", Value::from(0))?;
-    }
     if was(&["hear", "always"]).is_some() {
         put("hear", "always", was(&["hear", "always"]).expect("just seen"))?;
         return Ok(out);
@@ -1037,7 +1034,7 @@ mod tests {
     /// How often, how many at a time and how early is the same for everybody. What differs between them is what they are, or makes them hit.
     #[test]
     fn everybody_is_asked_in_the_same_way() {
-        let values = |c: &Config| (c.model.look_back_s > 0, c.model.max_parallel, c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
+        let values = |c: &Config| (c.model.look_back_s, c.model.max_parallel, c.live.respond_ms, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms, c.mouse.fast_ms);
         let all = [
             "",
             "[model]\nprovider = \"deepseek\"",
@@ -1045,7 +1042,7 @@ mod tests {
             "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"",
         ]
         .map(|t| read(t).unwrap());
-        assert!(all.iter().all(|c| values(c) == (true, 1, 300, 2000, 700, 100, [55.0, 75.0, 140.0]) && c.provider.effort == "none"));
+        assert!(all.iter().all(|c| values(c) == (0, 1, 300, 2000, 700, 100, [55.0, 75.0, 140.0]) && c.provider.effort == "none"));
         assert_eq!(all.each_ref().map(|c| c.provider.remembers()), [true, false, false, true]);
         assert_eq!((all[0].provider.tier.as_str(), all[3].provider.name.as_str()), (FAST, "cheap"));
         // only whether something may be asked beside an older question depends on the speed, and a line of its own in the file wins
@@ -1122,10 +1119,6 @@ mod tests {
         assert_eq!(after(&with(&[("provider.openai", "live", "gpt-live-2")]), old).0, "gpt-live-2", "a model of their own");
         // from then on it is about the new lines
         assert_eq!(as_they_talk(&new, &new, new.clone()).unwrap(), new);
-        // and whoever had switched looking back off has it off
-        let old = include_str!("../testdata/settings-v0.3.0.toml");
-        let looks_back = |own: &str| read(&as_they_talk(own, old, renew(own, old, &new)).unwrap()).unwrap().model.look_back_s;
-        assert_eq!((looks_back(old), looks_back(&with_line(old, "model", "film", "false").unwrap())), (20, 0));
         let own = with_line(&with_line(&new, "hear", "always", "true").unwrap(), "hear", "by", "\"deepseek\"").unwrap();
         assert_eq!(after(&own, &new), ("deepseek".into(), Some(Ear::DeepSeek), true, true));
     }

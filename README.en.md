@@ -83,7 +83,7 @@ The pictures of the ball show the Chinese interface; yours uses the language you
 | Take over | Click or type, and it stops for the moment. Once you keep still, it looks at the screen again and decides whether to go on or to wait |
 | Custom instructions | Write them in the settings, or say "talk less from now on" or "remember that ..." |
 
-"Advanced" contains reasoning effort, precise clicking, response timing, look-back duration, pointer size and more, and measures the current latency of both models. All other options are in `settings.toml`. If you would rather not edit it yourself, press "Let your AI change it" and give the copied text to an AI that can edit files on your PC.
+"Advanced" contains reasoning effort, precise clicking, response timing, look back (off by default), pointer size and more, and measures the current latency of both models. All other options are in `settings.toml`. If you would rather not edit it yourself, press "Let your AI change it" and give the copied text to an AI that can edit files on your PC.
 
 ## Troubleshooting
 
@@ -116,7 +116,7 @@ If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues)
 - With "Just talk", every sentence heard goes to the action model, which sees for itself whether there is anything to do, so what other people say can be taken for a command. If people talk near you, use "Hold to talk".
 - If a program is already open in the background, it sometimes opens another one instead of switching to it.
 - The ball docks only at the left, centre or right of the top edge.
-- While large parts of the background keep changing, such as a live wallpaper, look back returns at most 8 full screenshots. Brief content may be missed, and small text may be unreadable.
+- With look back enabled and large parts of the background changing, such as a live wallpaper, it returns at most 8 full screenshots. Brief content may be missed, and small text may be unreadable.
 - It sees one display at a time; it can switch.
 - On a 4K display at 100% scaling, small text is hard to read for GPT.
 - Protected content (DRM video, some password managers) is black in the screenshots.
@@ -177,7 +177,7 @@ One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. Mo
 - **The system pointer is borrowed briefly.** It waits until your mouse is still, clicks, and puts the pointer back, including any movement you made meanwhile. [pointer_lease.rs](src/pointer_lease.rs)
 - **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. New speech during execution triggers another request immediately; the current steps continue, and the model decides whether to carry out the rest. [write_along.rs](src/write_along.rs), [answers.rs](src/answers.rs)
 - **Every sentence heard goes to the action model.** It sees whether there is anything to do; if there was nothing several times in a row, people are taken to be talking to each other, and it is asked less often. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
-- **Look back at brief content.** While the screen changes, full-screen frames are buffered in memory, by default at 10 fps for 20 seconds. They are read only when the model asks: changes within a single region are cropped and stitched into one image, otherwise full screenshots are returned. [film_store.rs](src/film_store.rs), [film_pick.rs](src/film_pick.rs)
+- **Look back at brief content.** Off by default; enabled by setting its duration (10–60 seconds) under "Advanced". While the screen changes, full-screen frames are buffered in memory, by default at 10 fps. They are read only when the model asks: changes within a single region are cropped and stitched into one image, otherwise full screenshots are returned. [film_store.rs](src/film_store.rs), [film_pick.rs](src/film_pick.rs)
 - **Drawings follow the content.** When the page scrolls, the lines and boxes move with it. [track.rs](src/track.rs)
 - **Click correction for DeepSeek and custom APIs.** Windows OCR locates the target text on the PC and the click is moved to its centre; narrow targets are enlarged and checked first. With "Precise clicking" on, every click is checked. [by_words.rs](src/by_words.rs), [crops.rs](src/crops.rs)
 

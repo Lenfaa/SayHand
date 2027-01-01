@@ -105,7 +105,7 @@ The pictures of the ball show the Chinese interface; yours uses the language you
 | Letters are missing or wrong | Raise "Typing interval" under "Advanced"; the default is 15 ms |
 | A window does not react to clicks | It may run as administrator. SayHand can operate it only when it runs as administrator, too |
 
-If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues) with the version, both models and the exact message; after a crash, add `logs\crashes.jsonl`. Do not post API keys.
+If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues) with the version, both models and the exact message; after a crash, add `logs\crashes.jsonl`; if signing in with ChatGPT failed, add `logs\sign-in.jsonl`. Do not post API keys.
 
 ## Known limits
 
@@ -151,7 +151,7 @@ This project has no server and collects no data. Data goes from your PC directly
 What stays on your PC:
 
 - **Custom instructions and history** are in `%USERPROFILE%\.sayhand`. Custom instructions are what you want it to do from now on and what you told it to remember. The history is one sentence about each task, written by the model when the task is over; trifles are left out, and so are your own words, screenshots and typed text. It is deleted after 7 days, and the model reads it only when you ask about earlier work. Until that sentence is written (you may be offline just then), what it is written from lies in the same folder, and it is deleted afterwards. What looks like a password, key or card number is left out; this works by patterns and cannot catch everything.
-- **Logs** record only the length of speech and typed text by default, not the content. If the program crashes, the time, the version, the place in the code and the reason are noted as well, again without any of that content. Screenshots are not written to disk by default; only with `[log] pictures = true` are some of them, made smaller, kept in the log folder.
+- **Logs** record only the length of speech and typed text by default, not the content. If the program crashes, the time, the version, the place in the code and the reason are noted as well, again without any of that content. If signing in with ChatGPT fails, the time, the version and the reason are noted. Screenshots are not written to disk by default; only with `[log] pictures = true` are some of them, made smaller, kept in the log folder.
 - **Keys and sign-ins** are encrypted for your Windows account with DPAPI and are never written to `settings.toml` or the logs.
 
 ## Speed and cost

@@ -189,7 +189,7 @@ These go by the estimated cost, not by the bill.
 
 ### [log]
 
-- `dir` (`"logs"`): where the logs are, relative to `settings.toml`. If the program crashes, the place in the code and the version are written into `crashes.jsonl` there, without anything you said or what was on the screen.
+- `dir` (`"logs"`): where the logs are, relative to `settings.toml`. If the program crashes, the place in the code and the version are written into `crashes.jsonl` there, without anything you said or what was on the screen. If signing in with ChatGPT fails, the reason is written into `sign-in.jsonl`.
 - `text` (false): write what was said and typed into the log.
 - `thoughts` (false): write what DeepSeek thinks into the log. That includes what is on the screen.
 - `keep_days` (14): how many days logs are kept. 0: for ever.

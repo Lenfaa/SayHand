@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,9 +114,10 @@ impl Store {
     /// In one go: after a crash there is the old file or the new one, never half of it.
     fn save(&self, s: &Saved) -> Result<()> {
         let dir = self.0.parent().context("没有文件夹")?;
-        std::fs::create_dir_all(dir)?;
+        let failed = |path: &Path| format!("无法保存登录信息 {}", path.display());
+        std::fs::create_dir_all(dir).with_context(|| failed(dir))?;
         let part = self.0.with_extension("part");
-        std::fs::write(&part, wincrypt::seal(&serde_json::to_vec(s)?)?)?;
+        std::fs::write(&part, wincrypt::seal(&serde_json::to_vec(s)?)?).with_context(|| failed(&part))?;
         std::fs::rename(&part, &self.0).with_context(|| format!("无法写入 {}", self.0.display()))
     }
 
@@ -537,7 +538,7 @@ async fn answer(mut c: TcpStream, port: u16, state: &str, client: &str) -> Back 
     let (status, say) = match &back {
         Back::No(why) => ("404 Not Found", *why),
         Back::Failed(why) => ("200 OK", why.as_str()),
-        Back::Code { .. } => ("200 OK", "登录成功，可以关闭此页面。"),
+        Back::Code { .. } => ("200 OK", "请返回 SayHand 查看登录结果。"),
     };
     // the code is taken out of the address bar, and so out of the browser's history
     let script = "history.replaceState(null,'','/')";
@@ -930,7 +931,7 @@ pub mod tests {
         let ask = |path: &str| reqwest::get(format!("http://127.0.0.1:{port}{path}"));
         assert_eq!(ask("/favicon.ico").await.unwrap().status(), 404);
         let page = ask("/auth/callback?code=c1&state=s1&client_id=oaiapp_1").await.unwrap().text().await.unwrap();
-        assert!(page.contains("登录成功") && !page.contains("c1"));
+        assert!(page.contains("请返回 SayHand 查看登录结果。") && !page.contains("成功") && !page.contains("c1"), "whether it worked is not known yet");
         assert_eq!(wait.await.unwrap().unwrap(), ("c1".into(), "oaiapp_1".into()));
     }
 

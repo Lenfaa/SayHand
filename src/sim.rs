@@ -62,6 +62,9 @@ struct StateFile {
     /// Where that window is; the rest of the screen belongs to normal windows. Missing: all of it.
     #[serde(default)]
     admin_box: Option<[f64; 4]>,
+    /// The window in front is still the one of this other state.
+    #[serde(default)]
+    window: Option<String>,
     /// What comes next all by itself, for the first state counted from the first sound.
     #[serde(default)]
     then: Option<Then>,
@@ -99,6 +102,7 @@ struct State {
     front: usize,
     admin: bool,
     admin_box: Option<Rect>,
+    window: Option<String>,
     then: Option<Then>,
     rules: Vec<Arc<Rule>>,
 }
@@ -177,7 +181,7 @@ impl Sim {
                 images.push(Arc::new(Frame { x: at[0], y: at[1], display: 1, ..im }));
             }
             let admin_box = s.admin_box.map(|b| Rect { x0: b[0] as i32, y0: b[1] as i32, x1: b[2] as i32, y1: b[3] as i32 });
-            states.insert(k, State { images, front: s.front, admin: s.admin, admin_box, then: s.then, rules });
+            states.insert(k, State { images, front: s.front, admin: s.admin, admin_box, window: s.window, then: s.then, rules });
         }
         for s in states.values() {
             for to in s.rules.iter().map(|r| &r.to).chain(s.then.as_ref().map(|t| &t.to)) {
@@ -279,7 +283,8 @@ impl Sim {
     }
 
     pub fn foreground(&self) -> u64 {
-        self.state().bytes().fold(5381, |h: u64, b| h.wrapping_mul(33) ^ b as u64)
+        let s = self.state();
+        self.states[&s].window.as_ref().unwrap_or(&s).bytes().fold(5381, |h: u64, b| h.wrapping_mul(33) ^ b as u64)
     }
 
     pub fn apply(self: &Arc<Self>, a: &Action) {

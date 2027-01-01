@@ -61,7 +61,7 @@ pub fn list() -> Vec<Display> {
 }
 
 /// Windows that belong to no display in particular: the desktop itself and the taskbars.
-fn spans_all(class: &str) -> bool {
+pub fn spans_all(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 

@@ -1013,6 +1013,19 @@ async fn a_pause_is_enough_to_write_down_the_beginning() {
     assert!(sent as f64 / crate::audio::RATE as f64 > 2.0, "nothing was left out");
 }
 
+/// The end of an answer has all of it once more, as DeepSeek sends it, and is given back by this. `n`: how much there was before it.
+fn and_all_of_it(events: &mut [(u64, Value)], n: usize) -> Vec<Value> {
+    let calls = events.iter().filter(|e| e.1["type"] == "response.function_call_arguments.done").map(|e| e.1.clone()).collect::<Vec<_>>();
+    let added = events.iter().filter(|e| e.1["type"] == "response.output_item.added").map(|e| e.1["item"].clone());
+    let mut output = vec![json!({"type": "reasoning", "id": format!("rs_{n}"), "content": [{"type": "reasoning_text", "text": "嗯"}]})];
+    output.extend(added.zip(&calls).map(|(mut item, done)| {
+        item["arguments"] = done["arguments"].clone();
+        item
+    }));
+    events.last_mut().unwrap().1["response"]["output"] = json!(output);
+    output
+}
+
 /// Stands in for DeepSeek: it keeps nothing, and turns down whatever leaves out a part of what came before, as DeepSeek does.
 /// `script`: the answers to the questions with a picture; none: the connection breaks.
 async fn pretend_deepseek(script: Vec<Vec<(&'static str, Value)>>) -> (String, mpsc::UnboundedReceiver<Value>) {
@@ -1067,15 +1080,7 @@ async fn pretend_deepseek(script: Vec<Vec<(&'static str, Value)>>) -> (String, m
                         Some(a) if a.is_empty() => None,
                         a => {
                             let mut events = stream(&a.unwrap_or_else(waits), 30);
-                            let n = all.1.len();
-                            let calls = events.iter().filter(|e| e.1["type"] == "response.function_call_arguments.done").map(|e| e.1.clone()).collect::<Vec<_>>();
-                            let added = events.iter().filter(|e| e.1["type"] == "response.output_item.added").map(|e| e.1["item"].clone());
-                            let mut output = vec![json!({"type": "reasoning", "id": format!("rs_{n}"), "content": [{"type": "reasoning_text", "text": "嗯"}]})];
-                            output.extend(added.zip(&calls).map(|(mut item, done)| {
-                                item["arguments"] = done["arguments"].clone();
-                                item
-                            }));
-                            events.last_mut().unwrap().1["response"]["output"] = json!(output);
+                            let output = and_all_of_it(&mut events, all.1.len());
                             // a new conversation forgets the old one
                             all.1 = given.into_iter().chain(output).collect();
                             Some(events)
@@ -1404,3 +1409,5 @@ async fn with_a_key_nothing_changes_when_tasks_decide_who_listens() {
 
 #[path = "own_service_tests.rs"]
 mod own_service_tests;
+#[path = "opens_once_tests.rs"]
+mod opens_once_tests;

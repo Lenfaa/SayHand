@@ -222,6 +222,12 @@ pub enum Ev {
 const WHAT: usize = 40;
 /// Results of steps that were carried out begin with this.
 const DONE: &str = "done";
+/// A program without a window is taken to be starting for so long.
+const STARTING: Duration = Duration::from_secs(20);
+/// What is known about a program that was opened. Whether the window is the right one nobody can tell but the model.
+const WINDOW_CAME: &str = "done; another window than before is in front now";
+const NO_WINDOW_YET: &str = "later the window in front is still the one from before. If that is not the program, it is still starting, and opening it again \
+may give a second one";
 
 struct Step {
     id: usize,
@@ -250,6 +256,8 @@ struct Step {
     /// What was to be done to the computer, with the places on the virtual desktop. `text` has them as they are on the picture that is
     /// uploaded along with it, or the model would press where its picture has something else.
     acts: Vec<Action>,
+    /// It opened a program, and by then no window of it had come: the one in front was still this one.
+    behind: Option<(u64, Instant)>,
     /// This is no step of ours: what the user has done meanwhile, and where on the virtual desktop.
     theirs: Option<Vec<Touched>>,
 }
@@ -275,7 +283,7 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, small: false, words: None, acts: vec![], theirs: None }
+        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false, what: None, small: false, words: None, acts: vec![], behind: None, theirs: None }
     }
 
     /// From now on it is told with the places as they are on this picture.
@@ -953,6 +961,8 @@ pub struct Agent {
     talks: VecDeque<Talk>,
     /// Where the taskbar is on the display with this point.
     taskbar: fn((i32, i32)) -> Option<[i32; 4]>,
+    /// Whether the program of this name has a window already.
+    has_window: fn(&str) -> bool,
     /// The last recording that could not be written down.
     unwritten: Unwritten,
     /// What the user has typed so far.
@@ -1113,6 +1123,7 @@ impl Agent {
         let Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory } = p;
         // tests and films must not depend on this computer
         let taskbar = if opts.sim.is_some() || cfg!(test) { |_| None } else { displays::taskbar };
+        let has_window: fn(&str) -> bool = if opts.sim.is_some() || cfg!(test) { |_| false } else { crate::open_windows::has_window };
         // tests must not depend on what the user is doing meanwhile
         let drags: fn() -> bool = if opts.sim.is_some() || cfg!(test) { || false } else { || crate::input::real_buttons_held(&[]) };
         let (practice, off) = (!opts.execute && opts.sim.is_none(), !opts.autostart);
@@ -1139,6 +1150,7 @@ impl Agent {
             live_decisions: Default::default(),
             talks: VecDeque::new(),
             taskbar,
+            has_window,
             unwritten: None,
             typing: String::new(),
             put_off: None,
@@ -2158,13 +2170,14 @@ impl Agent {
         if matches!(why, "speech" | "live") {
             self.task.wait_anew();
         }
+        let starting = self.starting();
         let id = self.next_id();
         let basis = Basis { frame: frame.clone(), foreground: self.foreground(), marks: self.ink.watch.rev(), insist: false };
         // said with a question that is asked anyway, and again only if nothing came of that one
         let full = (self.cfg.provider.keep_tokens as f64 * CLEARING_SHARE) as u64;
         let told = self.head.as_ref().is_some_and(|h| h.known.clearing);
         let clearing = !told && !looks && self.head.as_ref().is_some_and(|h| h.tokens > full);
-        let awaits = why == "next step" && self.task.steps.last().is_some_and(|s| s.text == Action::Wait { on: WaitFor::Screen }.describe());
+        let awaits = why == "next step" && (starting || self.task.steps.last().is_some_and(|s| s.text == Action::Wait { on: WaitFor::Screen }.describe()));
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: !back.is_empty(), think, open: self.task.open, whole: self.task.whole, awaits, clearing: told || clearing, preferences: self.preferences(), asked: self.looked };
         self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": took})), "screen": frame.display + 1, "think": think,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
@@ -2195,14 +2208,15 @@ impl Agent {
             self.filmed = None;
         }
         let ask = Ask { frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
-        // what is asked while the user still talks waits for a word of its own
-        let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
+        // what is asked while the user still talks waits for a word of its own. And of two answers the one that does something always comes before
+        // the one that waits, which is wrong as long as there is something to wait for
+        let twin = self.cfg.provider.twice && !starting && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
             let id = self.next_id();
             self.log.ev("twin", json!({"id": id, "of": id - 1}));
             self.launch(id, why, ask.clone(), hold, basis.clone(), known.clone());
         }
-        let again = (self.cfg.provider.plain_after_ms > 0 && !looks && !think && !ask.open).then(|| ask.clone());
+        let again = (self.cfg.provider.plain_after_ms > 0 && !starting && !looks && !think && !ask.open).then(|| ask.clone());
         self.launch(id, why, ask, hold, basis, known);
         if let Some(f) = self.flights.get_mut(&id) {
             f.ask = again;
@@ -2211,6 +2225,29 @@ impl Agent {
         if !looks {
             self.weigh();
         }
+    }
+
+    /// The program that was opened last has no window yet, as far as anybody can tell.
+    fn starting(&mut self) -> bool {
+        let front = self.foreground();
+        let Some(st) = self.task.steps.iter_mut().rfind(|s| !s.mark && !s.aside() && !["wait(", "pause("].iter().any(|k| s.text.starts_with(k))) else { return false };
+        let Some((behind, since)) = st.behind else { return false };
+        if front != behind {
+            st.behind = None;
+            if st.result.starts_with(DONE) {
+                st.result = WINDOW_CAME.into();
+            }
+        }
+        front == behind && since.elapsed() < STARTING
+    }
+
+    /// The same program was opened before, in this task or in one not long ago. Whether it is still there only somebody who sees the screen can say.
+    fn opened_before(&self, name: &str) -> bool {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let name = plain(name);
+        let steps = self.past.iter().filter(|p| p.at.elapsed() < EARLIER_FOR).flat_map(|p| &p.task.steps).chain(&self.task.steps);
+        let opened = steps.filter(|s| s.result.starts_with(DONE) || s.behind.is_some()).flat_map(|s| &s.acts);
+        opened.filter_map(|a| if let Action::OpenApp { name } = a { Some(plain(name)) } else { None }).any(|n| !n.is_empty() && !name.is_empty() && (n.contains(&name) || name.contains(&n)))
     }
 
     /// Nobody likes to watch a computer that does nothing. What is thought about for too long is asked once more without thinking, about the
@@ -2815,6 +2852,8 @@ impl Agent {
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let in_sight = matches!(&e, ModelEv::Call { action, .. } if self.in_sight(id, action, size));
         let by_task = self.by_task();
+        let unseen = self.flights.get(&id).is_some_and(|f| f.quick && f.why != LIVE_APP);
+        let once_more = unseen && matches!(&e, ModelEv::Call { action: Action::OpenApp { name }, .. } if self.opened_before(name) || (self.has_window)(name));
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
         f.heard_of = Instant::now();
         if !f.quick && !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
@@ -2952,6 +2991,9 @@ impl Agent {
                     // screen and are on their way already: this one must not take their place. In a long sentence it is not believed that there
                     // is nothing else. If it was right after all, the answer only comes a little later
                     Action::ShowAgain { only, .. } if !only || !phrases::is_short(self.task.since(self.task.led)) => self.log.ev("ignored", json!({"id": id, "action": action.name()})),
+                    // nor does it know whether a program is open already, by us or by the user. The one that sees the screen brings it to the front, or
+                    // opens it again if that is what is wanted
+                    Action::OpenApp { .. } if once_more => self.log.ev("ignored", json!({"id": id, "action": "open_app", "open_already": true})),
                     a if a.is_mark() => {
                         // newer words may have changed the question; then the task goes on
                         let last = matches!(a, Action::Reply { finished: true, .. } | Action::Erase { only: true, .. } | Action::ShowAgain { .. });
@@ -3802,6 +3844,7 @@ impl Agent {
         let moved = self.where_it_was(&o);
         let times = self.pressed_here(o.step);
         let by = if self.paused.is_some() { ", because the user took over" } else { "" };
+        let front = self.foreground();
         let Some(st) = self.task.steps.iter_mut().find(|s| s.id == o.step) else { return };
         // what was done, and nothing about whether it helped: that is for the model to see on the next picture
         st.result = match &o.kind {
@@ -3809,13 +3852,18 @@ impl Agent {
             Kind::Done { .. } if times > 1 => format!("done; you have pressed at this place {times} times now{}", if o.drifted { DRIFTED } else { "" }),
             Kind::Done { .. } if o.drifted => format!("done{DRIFTED}"),
             Kind::Done { .. } if o.rested => "done; as the last step it did not go by its time: the next picture was taken once the screen was at rest".into(),
-            Kind::Done { .. } => "done".into(),
+            Kind::Done { .. } => match o.notes.shown {
+                Some(Ok(_)) => WINDOW_CAME.into(),
+                Some(Err(t)) => format!("done; {:.1} s {NO_WINDOW_YET}", t.as_secs_f64()),
+                None => DONE.into(),
+            },
             Kind::Stale((why, _)) => format!("skipped, nothing was pressed: {why}"),
             Kind::Covered(id) => format!("skipped, nothing was pressed: your own mark {id:?} lies over the target"),
             Kind::Aborted { typed: 0 } => format!("stopped before it took effect{by}"),
             Kind::Aborted { typed } => format!("stopped after {typed} characters{by}"),
             Kind::Failed((why, _)) => format!("failed: {why}"),
         };
+        st.behind = matches!(o.notes.shown, Some(Err(_))).then(|| (front, Instant::now()));
         if moved && st.result.starts_with(DONE) {
             st.result += "; enlarged, it was found a little beside the place you gave, and pressed there";
         }
@@ -3841,6 +3889,7 @@ impl Agent {
                 "after_last_word": o.started.map(since), "kept_moving": busy, "hurried": o.hurried, "rested": o.rested, "drifted": o.drifted, "times_here": times,
                 "waited_ms": o.notes.waited.map(|w| w.0.as_millis() as u64), "wait_over": o.notes.waited.map(|w| w.1.name()),
                 "changed_target": o.notes.recolored.map(|r| r.map(told_in_numbers)), "only_color": o.notes.recolored.map(|r| r[0].is_some_and(|r| r.only_color())),
+                "window_after_ms": o.notes.shown.and_then(Result::ok).map(|t| t.as_millis() as u64), "no_window_ms": o.notes.shown.and_then(Result::err).map(|t| t.as_millis() as u64),
                 "pressed": o.notes.pressed.map(|p| [p.0, p.1]), "why": match &o.kind { Kind::Stale((_, why)) => Some(*why), _ => None }}),
         );
         if let Some(v) = self.laps.done(o.step, o.started, o.acted) {
@@ -4462,8 +4511,10 @@ impl Agent {
             }
             let (store, tx, task) = (self.store.clone(), self.tx.clone(), self.task.id);
             let q = Duration::from_millis(self.cfg.screen.quiet_ms);
+            // the window of a program that is just starting is there before anything is painted in it
+            let first = if self.task.steps.iter().any(|s| s.behind.is_some()) { q.max(Duration::from_millis(self.cfg.screen.first_change_ms)) } else { q };
             std::thread::spawn(move || {
-                store.settle(Instant::now() - q, Settle { first: q, quiet: q, max: q * 6 }, || false);
+                store.settle(Instant::now() - q, Settle { first, quiet: q, max: q * 6 }, || false);
                 let _ = tx.send(Ev::ScreenWaited(task));
             });
         }

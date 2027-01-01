@@ -2269,8 +2269,13 @@ async fn pretend_openai(script: Script) -> (String, mpsc::UnboundedReceiver<Valu
 
 /// The real hand on a pretend desktop with a keypad.
 fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim> {
+    with_a_hand_on(r, "keypad", closer)
+}
+
+/// The same on this desktop.
+fn with_a_hand_on(r: &mut Rig, desktop: &str, closer: Option<crate::executor::Closer>) -> Arc<Sim> {
     let ms = Duration::from_millis;
-    let sim = Sim::load(std::path::Path::new("testdata/sim/keypad.json"), None, r.a.store.clone(), r.a.log.clone()).unwrap();
+    let sim = Sim::load(&std::path::Path::new("testdata/sim").join(format!("{desktop}.json")), None, r.a.store.clone(), r.a.log.clone()).unwrap();
     r.a.opts.sim = Some(sim.clone());
     let jobs = std::mem::replace(&mut r.jobs, channel().1);
     let executor = crate::executor::Executor {
@@ -2297,6 +2302,7 @@ fn with_a_hand(r: &mut Rig, closer: Option<crate::executor::Closer>) -> Arc<Sim>
         notes: Default::default(),
         next: r.a.next.clone(),
         follows: false,
+        behind: 0,
         grip: Default::default(),
         search: false,
         eager: None,

@@ -31,7 +31,9 @@ const LOAN: Duration = Duration::from_millis(800);
 /// The same while a mouse button stays down, which is looked after all the time.
 const LONG_LOAN: Duration = Duration::from_secs(5);
 /// So long a program that was just opened may take to show its window, if something is to be typed there.
-const APPEARS: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 5000 });
+const APPEARS: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 5000 });
+/// And so long if nothing is to be done there yet: then the screen is looked at, even if no window has come. It may well be that none will.
+const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 2500 });
 
 /// Something is dragged at so many pixels a second, or programs miss where it went, and no way takes less or more than this.
 const DRAGGING: f64 = 2200.0;
@@ -83,7 +85,7 @@ const NO_START: Why = ("the start menu did not open", "开始菜单未打开");
 const NO_NAME: Why = ("the name did not show up in the start menu", "开始菜单中没有该程序");
 const FORBIDDEN: Why = ("this key combination is not allowed", "不允许的组合键");
 const NOTHING_OPENED: Why = ("nothing opened after this key", "按键没有打开窗口");
-const NOT_IN_FRONT: Why = ("no window of it came to the front in time, so the steps that belong into it were not begun", "窗口未切换到前台");
+const NOT_IN_FRONT: Why = ("no window of it came to the front in time, so the steps that belong into it were not begun. It may still be starting, and opening it again may give a second one", "窗口未切换到前台");
 const LET_GO: Why = ("everything held was let go: no further step came for 20 s", "按住超时，已释放");
 const TAKEN_BACK: Why = ("the user pulled the mouse away; everything held was let go", "用户移动了鼠标，已释放");
 const BROKEN_OFF: Why = ("everything held was let go, because what was being done was broken off", "已释放全部按键");
@@ -200,6 +202,8 @@ pub struct Notes {
     pub waited: Option<(Duration, Over)>,
     /// The target had changed, so it was not pressed: how it had, in the area that is compared and in the inner half of it.
     pub recolored: Option<[Option<Recolored>; 2]>,
+    /// A program was opened: how long after that another window than before was in front, or for how long there was none.
+    pub shown: Option<Result<Duration, Duration>>,
 }
 
 pub struct Outcome {
@@ -295,6 +299,8 @@ pub struct Executor {
     pub next: Arc<Next>,
     /// The step being done comes right after another one.
     pub follows: bool,
+    /// The window in front before the start menu was opened.
+    pub behind: u64,
     pub grip: Grip,
     /// Typing into the search of the start menu, which begins to search while it is still opening.
     pub search: bool,
@@ -401,6 +407,9 @@ impl Executor {
                     self.look = look;
                     (self.hurried, self.rested, self.drifted, self.follows) = (false, false, false, follows);
                     self.notes = Notes::default();
+                    if !self.body.start_menu_open() {
+                        self.behind = self.body.foreground();
+                    }
                     if self.grip.gen_ != gen_ {
                         self.drop_everything(BROKEN_OFF, &on);
                     }
@@ -863,7 +872,6 @@ impl Executor {
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
-                let front = self.body.foreground();
                 // win would close a start menu that is still open, for example after a correction; its search text is replaced instead
                 if self.body.start_menu_open() {
                     self.single(gen_, &key("ctrl+a"), Some(basis), started)?;
@@ -883,23 +891,41 @@ impl Executor {
                     return Err(Kind::Failed(NO_NAME));
                 }
                 let changed = self.enter_and_wait(gen_, started)?;
-                // the start menu is gone long before a slow program is there; until then the keys would go to the window from before
-                if !matches!(self.next.get(), 0 | Next::POINTER | Next::WAIT) && !self.practice {
-                    let t0 = Instant::now();
-                    while self.body.start_menu_open() || self.body.foreground() == front {
-                        if t0.elapsed() > APPEARS {
-                            return Err(Kind::Failed(NOT_IN_FRONT));
-                        }
-                        self.live(gen_)?;
-                        nap(20);
-                    }
-                    self.store.settle(self.last_press, self.settle, || self.generation.load(Ordering::Relaxed) != gen_);
+                if !self.practice {
+                    self.wait_for_window(gen_)?;
                 }
                 Ok(changed)
             }
             // what comes after scrolling is compared with the picture, so that has to have come to rest
             _ => self.press_and_release(gen_, a, Some(basis), started, !matches!(a, Action::Scroll { .. })),
         }
+    }
+
+    /// The start menu is gone long before a program that takes its time is there. Whoever looked at the screen then would find nothing of it
+    /// and open it once more, and what is typed would go to the window from before.
+    fn wait_for_window(&mut self, gen_: u64) -> Result<(), Kind> {
+        let gone = || self.generation.load(Ordering::Relaxed) != gen_;
+        let (t0, mut late) = (self.last_press, false);
+        while self.body.start_menu_open() || self.body.nothing_in_front() || self.body.foreground() == self.behind {
+            let next = self.next.get();
+            let types = !matches!(next, 0 | Next::POINTER | Next::WAIT);
+            // it has been opened, whatever the user wants now. And what was on the picture already can be pressed
+            if gone() || next == Next::POINTER {
+                return Ok(());
+            }
+            if t0.elapsed() > if types { APPEARS } else { SHOWS } || !types && self.next.is_spoken() {
+                self.notes.shown = Some(Err(t0.elapsed()));
+                return if types { Err(Kind::Failed(NOT_IN_FRONT)) } else { Ok(()) };
+            }
+            late = true;
+            nap(20);
+        }
+        self.notes.shown = Some(Ok(t0.elapsed()));
+        // a window is there before anything is painted in it
+        if late {
+            self.store.settle(Instant::now() - self.settle.quiet, self.settle, gone);
+        }
+        Ok(())
     }
 
     /// Windows and pages take a moment to appear; a longer wait here saves a useless look at the old screen.
@@ -1131,6 +1157,8 @@ mod tests {
         fg: AtomicU64,
         refuse: AtomicBool,
         start: AtomicBool,
+        /// Only the desktop or the taskbar is in front.
+        empty: AtomicBool,
         /// An administrator window is in front and covers x < `admin_right`.
         admin: AtomicBool,
         admin_right: std::sync::atomic::AtomicI32,
@@ -1185,6 +1213,9 @@ mod tests {
         }
         fn start_menu_open(&self) -> bool {
             self.s.start.load(Ordering::Relaxed)
+        }
+        fn nothing_in_front(&self) -> bool {
+            self.s.empty.load(Ordering::Relaxed)
         }
         fn out_of_reach(&self) -> bool {
             self.s.admin.load(Ordering::Relaxed)
@@ -1304,6 +1335,7 @@ mod tests {
             notes: Notes::default(),
             next: next.clone(),
             follows: false,
+            behind: 0,
             grip: Grip::default(),
             search: false,
             eager: None,
@@ -1661,6 +1693,61 @@ mod tests {
                 assert!(matches!(kind, Kind::Done { .. }) && t.elapsed() >= Duration::from_millis(440), "{kind:?} {:?}", t.elapsed());
             } else {
                 assert_eq!(kind, Kind::Failed(NOT_IN_FRONT), "or the text would end up in the window from before");
+            }
+        }
+    }
+
+    /// Nothing follows, so the screen is what is asked about next.
+    #[test]
+    fn a_program_just_opened_is_not_looked_for_before_its_window_is_there() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Then {
+            Window,
+            Nothing,
+            NewWords,
+            Click,
+        }
+        for then in [Then::Window, Then::Nothing, Then::NewWords, Then::Click] {
+            let mut r = rig(Speed::Fast);
+            r.basis.foreground = 3;
+            r.s.fg.store(3, Ordering::Relaxed);
+            let (s, store, gen_) = (r.s.clone(), r.store.clone(), r.gen_.clone());
+            std::thread::spawn(move || {
+                let pressed = |n: usize| while s.events.lock().unwrap().iter().filter(|e| e.starts_with("key ")).count() < n { nap(2) };
+                // the start menu has the keyboard, then the desktop for a moment, then the window from before
+                pressed(1);
+                (s.fg.store(4, Ordering::Relaxed), s.start.store(true, Ordering::Relaxed));
+                store.push(flat(800, 600, 90));
+                while !s.events.lock().unwrap().iter().any(|e| e.starts_with('u')) { nap(2) }
+                store.push(flat(800, 600, 60));
+                pressed(4);
+                nap(10);
+                (s.empty.store(true, Ordering::Relaxed), s.start.store(false, Ordering::Relaxed), s.fg.store(9, Ordering::Relaxed));
+                store.push(flat(800, 600, 200));
+                nap(100);
+                (s.fg.store(3, Ordering::Relaxed), s.empty.store(false, Ordering::Relaxed));
+                nap(400);
+                match then {
+                    Then::Window => {
+                        s.fg.store(5, Ordering::Relaxed);
+                        nap(15);
+                        store.push(flat(800, 600, 20));
+                    }
+                    Then::NewWords => gen_.store(2, Ordering::Relaxed),
+                    _ => {}
+                }
+            });
+            if then == Then::Click {
+                r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
+            }
+            let (o, painted) = (r.outcome(Action::OpenApp { name: "n".into() }), r.store.latest().unwrap().bgra[0] == 20);
+            let after = o.acted.elapsed().as_millis();
+            assert!(matches!(o.kind, Kind::Done { .. }), "it was opened, whatever comes of it: {then:?} {:?}", o.kind);
+            match then {
+                Then::Window => assert!(o.notes.shown.is_some_and(|w| w.is_ok_and(|t| t.as_millis() >= 500)) && painted && after < 1000, "{after} {:?}", o.notes),
+                Then::Nothing => assert!(o.notes.shown.is_some_and(|w| w.is_err()) && (1400..2200).contains(&after), "{after} {:?}", o.notes),
+                Then::NewWords => assert!(o.notes.shown.is_none() && (500..900).contains(&after), "nobody waits for it any more: {after} {:?}", o.notes),
+                Then::Click => assert!(o.notes.shown.is_none() && after < 400, "what was on the picture already can be pressed: {after} {:?}", o.notes),
             }
         }
     }

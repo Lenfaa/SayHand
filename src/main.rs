@@ -38,6 +38,7 @@ mod live_rtc;
 mod log;
 mod memory;
 mod offers;
+mod open_windows;
 mod overlay;
 mod phrases;
 mod pointer_lease;
@@ -559,6 +560,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         notes: Default::default(),
         next: next.clone(),
         follows: false,
+        behind: 0,
         grip: executor::Grip::default(),
         search: false,
         eager: cfg.first_look(),

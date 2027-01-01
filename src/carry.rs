@@ -189,10 +189,15 @@ mod tests {
 
     impl Place {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("sayhand-carry-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            // old versions are looked for a few folders up, and other tests have theirs in the same folder for temporary files
+            let dir = (1..UP).fold(Self::top(name), |d, _| d.join("in"));
+            let _ = std::fs::remove_dir_all(Self::top(name));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
+        }
+
+        fn top(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!("sayhand-carry-{name}-{}", std::process::id()))
         }
 
         fn home(&self, name: &str) -> Home {
@@ -212,7 +217,7 @@ mod tests {
 
     impl Drop for Place {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(self.0.ancestors().nth(UP - 1).unwrap());
         }
     }
 

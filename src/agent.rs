@@ -1579,7 +1579,6 @@ impl Agent {
             typed_only: matches!(self.hearing, Hearing::Held(None)),
             question: self.confirm.as_ref().map(|c| c.what.clone()),
             lost: self.reopen.is_some(),
-            place: self.view.displays().get(self.display).map(|d| ([d.x, d.y, d.w as i32, d.h as i32], d.scale as f32 / 100.0)),
         }
     }
 

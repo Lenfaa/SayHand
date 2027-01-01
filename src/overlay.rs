@@ -47,6 +47,9 @@ pub enum Press {
     No,
     /// The ball itself, or the words beside it: the user wants to type.
     Ball,
+    /// The mouse button went down on it. What is meant is known only when it goes up: that was a press, or it was moved and is let go here.
+    Grab,
+    Drop,
     /// The same with the right mouse button: what else there is.
     Menu,
     /// The button beside a trouble that makes it go away.
@@ -60,9 +63,10 @@ pub enum Press {
 }
 
 /// Where the buttons are (x0, y0, x1, y1 on the desktop) while there are any, those on top first. What they are on lets clicks through,
-/// so it is the mouse hook that finds out whether the user means it.
+/// so it is the mouse hook that finds out whether the user means it. The other way round it says where the user's own mouse is, which is not
+/// where the pointer of the system is while that is on loan.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>);
+pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>, Arc<Mutex<Option<(i32, i32)>>>);
 
 impl StopButton {
     /// Only the one that stops.
@@ -72,6 +76,15 @@ impl StopButton {
 
     pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
         *self.0.lock().unwrap() = all;
+    }
+
+    pub fn hand_at(&self, at: Option<(i32, i32)>) {
+        *self.1.lock().unwrap() = at;
+    }
+
+    /// None as long as the hook has not seen it move.
+    pub fn hand(&self) -> Option<(i32, i32)> {
+        *self.1.lock().unwrap()
     }
 
     /// Where what they are on ends.
@@ -346,11 +359,22 @@ impl Drop for Window {
     }
 }
 
-/// The display with this point on it.
-pub fn display(at: (i32, i32)) -> [i32; 4] {
+fn monitor(at: (i32, i32)) -> MONITORINFO {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
-    [i.rcMonitor.left, i.rcMonitor.top, i.rcMonitor.right, i.rcMonitor.bottom]
+    i
+}
+
+/// The display with this point on it.
+pub fn display(at: (i32, i32)) -> [i32; 4] {
+    let r = monitor(at).rcMonitor;
+    [r.left, r.top, r.right, r.bottom]
+}
+
+/// What the taskbar leaves of it: x, y, width, height.
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    let r = monitor(at).rcWork;
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
 }
 
 /// The scaling of the display with this point on it.

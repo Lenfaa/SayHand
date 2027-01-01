@@ -72,8 +72,6 @@ pub struct Face {
     pub question: Option<String>,
     /// The connection is gone, and it waits before it tries again.
     pub lost: bool,
-    /// The display in use: x, y, width, height; and its scaling.
-    pub place: Option<([i32; 4], f32)>,
 }
 
 impl Face {

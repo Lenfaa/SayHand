@@ -1,11 +1,13 @@
-//! What the user sees of us while the interface is there: a ball in the middle of the upper edge with our pointer set into it, and beside it
-//! what is going on. When there is something to do the pointer flies out, leaves a gap, and comes back into it when that is over.
+//! What the user sees of us while the interface is there: a ball at the upper edge with our pointer set into it, and beside it what is going on.
+//! The user may drag it: it stays at the left, in the middle or at the right, always on the screen their mouse is on.
+//! When there is something to do the pointer flies out, leaves a gap, and comes back into it when that is over.
 //! Both windows let clicks through and are left out of captures. The mouse hook finds out whether the user means one of the buttons;
 //! only while no work can go on, and there is no hook, the ball takes the clicks itself.
 //! All sizes are in units: pixels at 100 % scaling.
 use crate::annotate::{Draw, Measure, Rgb};
 use crate::annotate_window::{D2, Dib};
-use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
+use crate::key::Safe;
+use crate::overlay::{Bar, Pointer, Press, StopButton, free_part, scaling};
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Size, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
@@ -18,6 +20,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -84,6 +87,9 @@ const TRAILS: f32 = 0.17;
 const TRAIL: f32 = 190.0;
 const THICK: f32 = 3.4;
 const BEHIND: f32 = 11.0;
+/// So long it takes to its place when it is let go, and so long the mouse has to be on another screen before it goes there too.
+const GLIDES: f32 = 0.42;
+const MOVES_OVER: Duration = Duration::from_millis(200);
 /// How long the ball flies out of the window to its place.
 const ARRIVES: f32 = 0.9;
 
@@ -106,6 +112,55 @@ pub enum Wish {
     Mend(Trouble),
     /// This was typed.
     Line(String),
+    /// From now on the ball stays here.
+    Place(Slot),
+}
+
+/// Where the ball is at the upper edge of a screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Slot {
+    Left,
+    #[default]
+    Middle,
+    Right,
+}
+
+impl Slot {
+    const ALL: [(Self, &str); 3] = [(Self::Left, "left"), (Self::Middle, "middle"), (Self::Right, "right")];
+
+    /// Where the left end of something so wide (units) is on this screen: x, y, width, height in pixels. So it gets longer to the right, to both
+    /// sides, or to the left.
+    fn left(self, screen: [i32; 4], k: f32, w: f32) -> f32 {
+        let along = match self {
+            Self::Left => 0.0,
+            Self::Middle => 0.5,
+            Self::Right => 1.0,
+        };
+        screen[0] as f32 + GAP * k + (screen[2] as f32 - (2.0 * GAP + w) * k) * along
+    }
+
+    /// The one that is nearest when something so wide is let go with its left end here.
+    fn nearest(x: f32, screen: [i32; 4], k: f32, w: f32) -> Self {
+        let far = |s: Self| (s.left(screen, k, w) - x).abs();
+        Self::ALL.map(|s| s.0).into_iter().min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or_default()
+    }
+
+    fn file() -> Option<std::path::PathBuf> {
+        Some(Safe::usual()?.folder().join("ball"))
+    }
+
+    /// Where the user has put it, whichever version of the program that was.
+    pub fn kept() -> Self {
+        let name = Self::file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        Self::ALL.iter().find(|s| s.1 == name.trim()).map_or(Self::default(), |s| s.0)
+    }
+
+    pub fn keep(self) {
+        let (Some(file), Some((_, name))) = (Self::file(), Self::ALL.iter().find(|s| s.0 == self)) else { return };
+        let _ = file.parent().map(std::fs::create_dir_all);
+        // then it is in the middle again the next time, and nothing else is lost
+        let _ = std::fs::write(file, name);
+    }
 }
 
 // ---- what is shown ----
@@ -361,8 +416,8 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
 
 impl Layout {
     /// What can be pressed, on the desktop. While the user types the strip belongs to the box they type in. `cross`: it is to be seen.
-    fn areas(&self, screen: [i32; 4], k: f32, typing: bool, cross: bool) -> Vec<(Press, [i32; 4])> {
-        let (x, y) = (screen[0] as f32 + (screen[2] as f32 - self.w * k) / 2.0, screen[1] as f32 + self.top * k);
+    fn areas(&self, slot: Slot, screen: [i32; 4], k: f32, typing: bool, cross: bool) -> Vec<(Press, [i32; 4])> {
+        let (x, y) = (slot.left(screen, k, self.w), screen[1] as f32 + self.top * k);
         let on = |[l, t, w, h]: [f32; 4]| [(x + l * k) as i32, ((y + t * k) as i32).max(screen[1]), (x + (l + w) * k).ceil() as i32, (y + (t + h) * k).ceil() as i32];
         let whole = (if typing { Press::Field } else { Press::Ball }, on([0.0, 0.0, self.w, self.h]));
         let half = CROSS / 2.0 + 2.0;
@@ -637,23 +692,33 @@ struct Pictures {
     pen: Picture,
     ball_off: Picture,
     pen_off: Picture,
-    /// The pointer on its way, and the thin line along its outline that makes it easy to find on any background.
+}
+
+/// The pointer on its way, and the thin line along its outline that makes it easy to find on any background. It may be on another screen than the
+/// ball, with another scaling.
+struct Arrow {
+    size: f32,
+    k: f32,
     fly: Picture,
     line: Picture,
 }
 
+impl Arrow {
+    fn new(size: f32, k: f32) -> Result<Self> {
+        let side = (size * (1.0 + 2.0 * ROOM / FLYING) * k).round() as usize;
+        Ok(Self { size, k, fly: Picture::read(include_bytes!("../assets/fly.png"), side)?, line: Picture::read(include_bytes!("../assets/line.png"), side)? })
+    }
+}
+
 impl Pictures {
-    fn new(k: f32, flying: f32) -> Result<Self> {
-        let side = |u: f32| (u * k).round() as usize;
-        let (home, away) = (side(FRAME + 2.0 * ROOM), side(flying * (1.0 + 2.0 * ROOM / FLYING)));
+    fn new(k: f32) -> Result<Self> {
+        let home = ((FRAME + 2.0 * ROOM) * k).round() as usize;
         Ok(Self {
             ball: Picture::read(include_bytes!("../assets/ball.png"), home)?,
             light: Picture::read(include_bytes!("../assets/light.png"), home)?,
             pen: Picture::read(include_bytes!("../assets/pen.png"), home)?,
             ball_off: Picture::read(include_bytes!("../assets/ball-off.png"), home)?,
             pen_off: Picture::read(include_bytes!("../assets/pen-off.png"), home)?,
-            fly: Picture::read(include_bytes!("../assets/fly.png"), away)?,
-            line: Picture::read(include_bytes!("../assets/line.png"), away)?,
         })
     }
 }
@@ -771,18 +836,25 @@ struct Flight {
     stays: bool,
     /// So long after the last thing it did it goes home by itself, unless a task is going on.
     rest: Duration,
-    size: f32,
+    arrow: Arrow,
     /// Where it has just been, the newest last.
     trail: VecDeque<(Instant, (f32, f32))>,
-    /// What was drawn last: scaling and whether it was plain.
-    plain: Option<f32>,
+    /// Nothing but the pointer itself was drawn last.
+    plain: bool,
 }
 
 impl Flight {
     fn new(size: f32, rest: Duration) -> Result<Self> {
         let now = Instant::now();
         // the window with our marks goes right under the one of this class
-        Ok(Self { glass: Glass::new(w!("sayhand pointer"))?, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, size, trail: VecDeque::new(), plain: None })
+        Ok(Self { glass: Glass::new(w!("sayhand pointer"))?, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, arrow: Arrow::new(size, 1.0)?, trail: VecDeque::new(), plain: false })
+    }
+
+    /// So large (units) from now on, on a screen with this scaling.
+    fn sized(&mut self, size: f32, k: f32) {
+        if (size, k) != (self.arrow.size, self.arrow.k) && let Ok(a) = Arrow::new(size, k) {
+            (self.arrow, self.plain) = (a, false);
+        }
     }
 
     /// It is not in the ball.
@@ -857,8 +929,8 @@ impl Flight {
         }
     }
 
-    /// Show it where it is now. True: it has arrived in the ball.
-    fn draw(&mut self, pics: &Pictures, k: f32, home: (f32, f32), now: Instant) -> bool {
+    /// Show it where it is now. `k`: the scaling of the ball. True: it has arrived there.
+    fn draw(&mut self, k: f32, home: (f32, f32), now: Instant) -> bool {
         if self.leaving.is_none() && !self.stays && self.at.is_some() && now.saturating_duration_since(self.busy) > self.rest {
             self.leave(home, now);
         }
@@ -866,7 +938,7 @@ impl Flight {
         let Some((at, t)) = self.seen(home, now) else { return false };
         if t >= 1.0 {
             self.glass.hide();
-            (self.at, self.leaving, self.tapped, self.plain) = (None, None, None, None);
+            (self.at, self.leaving, self.tapped, self.plain) = (None, None, None, false);
             self.trail.clear();
             return true;
         }
@@ -874,21 +946,22 @@ impl Flight {
         if tap.is_none() {
             self.tapped = None;
         }
-        let side = pics.fly.w as f32;
+        let (side, size) = (self.arrow.fly.w as f32, self.arrow.size);
         // it grows into the size it has in the ball
-        let grown = 1.0 + (FRAME / self.size - 1.0) * t;
+        let there = FRAME * k / (size * self.arrow.k);
+        let grown = 1.0 + (there - 1.0) * t;
         let press = tap.map_or(1.0, |t| if t < 0.4 { 0.9 } else { 1.0 });
-        let unit = side / (self.size + 2.0 * ROOM * self.size / FLYING);
-        let tip = (ROOM / FLYING + TIP) * self.size * unit;
-        let whole = (side * (FRAME / self.size).max(1.0)).ceil() as usize + 2;
+        let unit = side / (size + 2.0 * ROOM * size / FLYING);
+        let tip = (ROOM / FLYING + TIP) * size * unit;
+        let whole = (side * there.max(1.0)).ceil() as usize + 2;
         let corner = ((at.0 - tip * grown).floor(), (at.1 - tip * grown).floor());
-        let tail = self.tail(at, unit * self.size / FLYING, now);
-        if tap.is_none() && t == 0.0 && tail.is_empty() && self.plain == Some(k) && self.glass.shown {
+        let tail = self.tail(at, unit * size / FLYING, now);
+        if tap.is_none() && t == 0.0 && tail.is_empty() && self.plain && self.glass.shown {
             self.glass.shift((corner.0 as i32, corner.1 as i32));
             return false;
         }
         // it begins in the middle of the pointer, so it comes out behind it whatever way it goes
-        let behind = BEHIND * self.size / FLYING * unit * grown;
+        let behind = BEHIND * size / FLYING * unit * grown;
         let tail: Vec<_> = tail.into_iter().map(|((x, y), much)| ((x + behind, y + behind), much)).collect();
         // the window reaches to the end of the tail
         let more = tail.iter().fold([f32::MIN; 4], |m, ((x, y), _)| [m[0].max(corner.0 - x), m[1].max(corner.1 - y), m[2].max(x - corner.0 - whole as f32), m[3].max(y - corner.1 - whole as f32)]).map(|v| if v > -3.0 { v.max(0.0).ceil() + 4.0 } else { 0.0 });
@@ -897,18 +970,18 @@ impl Flight {
         let mut p = Picture::new(whole + (more[0] + more[2]) as usize, whole + (more[1] + more[3]) as usize);
         let hot = if t == 0.0 { ((tip * grown).ceil() + more[0], (tip * grown).ceil() + more[1]) } else { (at.0 - corner.0, at.1 - corner.1) };
         let tail: Vec<_> = tail.into_iter().map(|((x, y), much)| ((x - corner.0, y - corner.1), much)).collect();
-        p.tail(&tail, THICK * self.size / FLYING * unit, SHINE);
+        p.tail(&tail, THICK * size / FLYING * unit, SHINE);
         if let Some(t) = tap {
-            let r = 24.0 * self.size / FLYING * unit * (0.25 + 0.75 * curve(PLAIN, t));
+            let r = 24.0 * size / FLYING * unit * (0.25 + 0.75 * curve(PLAIN, t));
             p.fill([hot.0 - r, hot.1 - r, hot.0 + r, hot.1 + r], INK, 0.45 * (1.0 - t), |x, y| (x - hot.0).hypot(y - hot.1) - r);
         }
         let s = grown * press;
-        for (pic, much) in [(&pics.fly, 1.0), (&pics.line, 1.0 - t)] {
+        for (pic, much) in [(&self.arrow.fly, 1.0), (&self.arrow.line, 1.0 - t)] {
             // the line goes out on the way home
             p.stamp(pic, (hot.0 - tip * s, hot.1 - tip * s), side * s, much, None);
         }
         let _ = self.glass.show(&p, place, 1.0);
-        self.plain = (tap.is_none() && t == 0.0 && tail.is_empty()).then_some(k);
+        self.plain = tap.is_none() && t == 0.0 && tail.is_empty();
         false
     }
 }
@@ -957,11 +1030,11 @@ impl Pointer for Ball {
 }
 
 impl Ball {
-    /// `buttons`: where the hook finds out what can be pressed. `wish` hears what the user wants.
-    pub fn start(buttons: StopButton, wish: impl Fn(Wish) + Send + 'static) -> Result<Self> {
+    /// `buttons`: where the hook finds out what can be pressed. `slot`: where the ball is at first. `wish` hears what the user wants.
+    pub fn start(buttons: StopButton, slot: Slot, wish: impl Fn(Wish) + Send + 'static) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
         let own = tx.clone();
-        std::thread::spawn(move || match Stage::new(buttons, own, Box::new(wish)) {
+        std::thread::spawn(move || match Stage::new(buttons, slot, own, Box::new(wish)) {
             Ok(s) => {
                 let _ = up_tx.send(Ok(()));
                 s.serve(rx)
@@ -1009,6 +1082,16 @@ impl Ball {
     }
 }
 
+/// The user has the ball in their hand.
+struct Drag {
+    /// Where the mouse was when it began, and how far (pixels) the ball was from its place.
+    from: (i32, i32),
+    off: (f32, f32),
+    moved: bool,
+    /// There is no hook that says when it is let go.
+    alone: bool,
+}
+
 struct Stage {
     own: Sender<Cmd>,
     wish: Box<dyn Fn(Wish)>,
@@ -1017,8 +1100,15 @@ struct Stage {
     glass: Glass,
     flight: Flight,
     state: State,
+    /// What the taskbar leaves of the screen: x, y, width, height. And its scaling.
     screen: [i32; 4],
     k: f32,
+    slot: Slot,
+    drag: Option<Drag>,
+    /// How far (pixels) it is from its place, while it is dragged and on its way back.
+    away: (Glide, Glide),
+    /// Since when the mouse has been on another screen.
+    elsewhere: Option<Instant>,
     pictures: Pictures,
     look: Option<Look>,
     layout: Layout,
@@ -1054,9 +1144,9 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
-        let [x0, y0, x1, y1] = display((0, 0));
-        let k = scaling((0, 0));
+    fn new(buttons: StopButton, slot: Slot, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
+        let (screen, k) = at_home(cursor());
+        let glide = || Glide::new(0.0, GLIDES, [0.2, 0.9, 0.3, 1.0]);
         let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
@@ -1068,9 +1158,13 @@ impl Stage {
             glass: Glass::new(w!("sayhand ball"))?,
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
             state,
-            screen: [x0, y0, x1 - x0, y1 - y0],
+            screen,
             k,
-            pictures: Pictures::new(k, FLYING)?,
+            slot,
+            drag: None,
+            away: (glide(), glide()),
+            elsewhere: None,
+            pictures: Pictures::new(k)?,
             look: None,
             layout,
             wide: Glide::swinging(HIGH),
@@ -1119,12 +1213,14 @@ impl Stage {
             }
             if let Some((x, y, right)) = PRESSED.take() {
                 match self.buttons.at(x, y) {
+                    Some(Press::Ball) if !right => self.grab(true),
                     Some(p) => self.on(Cmd::Pressed(if right { Press::Menu } else { p })),
                     // only its shadow is there
                     None if !right => self.stop_typing(),
                     None => {}
                 }
             }
+            self.follow();
             self.settle();
             self.hover();
             self.draw();
@@ -1139,7 +1235,8 @@ impl Stage {
 
     /// Something is on its way from one place to another.
     fn hurries(&self, now: Instant) -> bool {
-        [&self.wide, &self.high, &self.top, &self.white, &self.grey, &self.ink, &self.stir, &self.cross].iter().any(|g| g.moves(now)) || self.flight.moves(now)
+        [&self.wide, &self.high, &self.top, &self.white, &self.grey, &self.ink, &self.stir, &self.cross, &self.away.0, &self.away.1].iter().any(|g| g.moves(now)) || self.flight.moves(now)
+            || self.drag.is_some()
             || self.comes.is_some()
             || self.wobble(now) != (0.0, 0.0)
             || self.state.pushed(now).is_some()
@@ -1153,7 +1250,10 @@ impl Stage {
     fn on(&mut self, c: Cmd) {
         let now = Instant::now();
         match c {
-            Cmd::At(x, y) => self.flight.go(x, y, self.home(now)),
+            Cmd::At(x, y) => {
+                self.flight.sized(self.flight.arrow.size, scaling((x, y)));
+                self.flight.go(x, y, self.home(now));
+            }
             Cmd::Press => (self.flight.busy, self.flight.tapped) = (now, Some(now)),
             Cmd::Stay => {
                 self.flight.stays = true;
@@ -1167,9 +1267,6 @@ impl Stage {
                 self.flight.leave(self.home(now), now);
             }
             Cmd::Told(f) => {
-                if let Front::Face(Face { place: Some((screen, k)), .. }) = &f {
-                    self.move_to(*screen, *k);
-                }
                 // whoever says something about itself is there
                 if matches!(f, Front::Face(_)) && self.state.engine == Engine::Starting {
                     self.state.engine = Engine::On;
@@ -1178,6 +1275,8 @@ impl Stage {
             }
             Cmd::Engine(e) => {
                 if e != Engine::On {
+                    // nobody will say any more that it was let go
+                    self.let_go();
                     self.state.face = Face::default();
                     self.flight.stays = false;
                     self.flight.leave(self.home(now), now);
@@ -1186,13 +1285,16 @@ impl Stage {
             }
             Cmd::Pointer(size, rest) => {
                 self.flight.rest = rest;
-                let flying = FLYING * size as f32 / USUAL;
-                if flying != self.flight.size && let Ok(p) = Pictures::new(self.k, flying) {
-                    (self.pictures, self.flight.size, self.flight.plain) = (p, flying, None);
-                }
+                self.flight.sized(FLYING * size as f32 / USUAL, self.flight.arrow.k);
             }
             Cmd::Hint(text) => self.state.hint = Some((text, now)),
-            Cmd::Pressed(Press::Ball) => self.type_now(),
+            Cmd::Pressed(Press::Grab) => self.grab(false),
+            Cmd::Pressed(Press::Drop) => self.let_go(),
+            Cmd::Pressed(Press::Ball) => {
+                // it may have been moved a little
+                self.let_go();
+                self.type_now();
+            }
             Cmd::Pressed(Press::Field) => {
                 if let Some(b) = &self.typing {
                     b.focus();
@@ -1211,6 +1313,8 @@ impl Stage {
                 }
             }
             Cmd::From(mid, side) => {
+                let (screen, k) = at_home((mid.0 as i32, mid.1 as i32));
+                self.move_to(screen, k);
                 // as large as it is there, so that nobody sees a difference
                 let read = |png: &[u8]| Picture::read(png, side.round() as usize);
                 if let (Ok(mut p), Ok(pen)) = (read(include_bytes!("../assets/ball.png")), read(include_bytes!("../assets/pen.png"))) {
@@ -1257,7 +1361,7 @@ impl Stage {
         let k = self.k;
         let sizes = sizes([self.screen[2], self.screen[3]], k);
         let short = WORDS + TYPED[0].0 + SIDE;
-        let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - short / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        let at = ((self.slot.left(self.screen, k, short) + WORDS * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
         let said = move |s| {
             let _ = own.send(match s {
                 Said::Room(r) => Cmd::Room(r),
@@ -1274,6 +1378,69 @@ impl Stage {
         (self.typing, self.state.typing) = (None, None);
     }
 
+    /// Where the user's own mouse is, whatever the work does with the pointer.
+    fn hand(&self) -> (i32, i32) {
+        self.buttons.hand().filter(|_| self.state.engine == Engine::On).unwrap_or_else(cursor)
+    }
+
+    /// The button went down on the ball.
+    fn grab(&mut self, alone: bool) {
+        let now = Instant::now();
+        if self.state.typing.is_none() && self.comes.is_none() {
+            self.drag = Some(Drag { from: self.hand(), off: (self.away.0.at(now), self.away.1.at(now)), moved: false, alone });
+        }
+    }
+
+    /// And up again: from where it is now the ball goes to the nearest place on the screen the mouse is on.
+    fn let_go(&mut self) {
+        let (now, hand) = (Instant::now(), self.hand());
+        if !self.drag.take().is_some_and(|d| d.moved) {
+            return;
+        }
+        let ((x, y), (w, _)) = self.place(now);
+        let (screen, k) = at_home(hand);
+        self.move_to(screen, k);
+        self.slot = Slot::nearest(x, self.screen, self.k, w);
+        let to = (self.slot.left(self.screen, self.k, w), self.screen[1] as f32 + self.top.at(now) * self.k);
+        for (g, off) in [(&mut self.away.0, x - to.0), (&mut self.away.1, y - to.1)] {
+            g.jump(off);
+            g.go(0.0, now);
+        }
+        self.rests = false;
+        self.touchable();
+        (self.wish)(Wish::Place(self.slot));
+    }
+
+    /// The ball goes with the hand that holds it, and otherwise to the screen the user's mouse is on.
+    fn follow(&mut self) {
+        let (now, hand) = (Instant::now(), self.hand());
+        if let Some(d) = &mut self.drag {
+            let (dx, dy) = (hand.0 - d.from.0, hand.1 - d.from.1);
+            d.moved |= dx.abs().max(dy.abs()) > 4;
+            if d.moved {
+                self.away.0.jump(d.off.0 + dx as f32);
+                self.away.1.jump(d.off.1 + dy as f32);
+            }
+            // whichever of the two it is for this user
+            if d.alone && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 } {
+                self.let_go();
+            }
+            return;
+        }
+        let there = at_home(hand);
+        if there == (self.screen, self.k) || self.state.typing.is_some() || self.comes.is_some() || self.flight.leaving.is_some() {
+            self.elsewhere = None;
+        } else if now - *self.elsewhere.get_or_insert(now) >= MOVES_OVER {
+            self.elsewhere = None;
+            let ([x, y, ..], [was_x, was_y, ..]) = (there.0, self.screen);
+            self.move_to(there.0, there.1);
+            if (x, y) != (was_x, was_y) {
+                // it comes in from above there
+                self.top.jump(-HIGH - 8.0);
+            }
+        }
+    }
+
     /// Onto another display, or one that has changed.
     fn move_to(&mut self, screen: [i32; 4], k: f32) {
         if screen == self.screen && k == self.k {
@@ -1281,8 +1448,8 @@ impl Stage {
         }
         self.stop_typing();
         if k != self.k {
-            let Ok(p) = Pictures::new(k, self.flight.size) else { return };
-            (self.pictures, self.k, self.flight.plain) = (p, k, None);
+            let Ok(p) = Pictures::new(k) else { return };
+            (self.pictures, self.k) = (p, k);
         }
         self.screen = screen;
         (self.strip, self.look) = (None, None);
@@ -1291,7 +1458,8 @@ impl Stage {
     /// Where the corner of the strip is on the desktop now, and how large it is in units.
     fn place(&self, now: Instant) -> ((f32, f32), (f32, f32)) {
         let (w, h) = (self.wide.at(now).max(HIGH), self.high.at(now).max(HIGH));
-        ((self.screen[0] as f32 + (self.screen[2] as f32 - w * self.k) / 2.0, self.screen[1] as f32 + self.top.at(now) * self.k), (w, h))
+        let (x, y) = (self.away.0.at(now).round(), self.away.1.at(now).round());
+        ((self.slot.left(self.screen, self.k, w) + x, self.screen[1] as f32 + self.top.at(now) * self.k + y), (w, h))
     }
 
     /// How much the strip is squeezed from above and below, and from the sides.
@@ -1305,8 +1473,8 @@ impl Stage {
     /// The little cross is there while the mouse is on the ball or on what stands beside it.
     fn hover(&mut self) {
         let may = self.look.is_some() && self.comes.is_none() && (self.state.typing.is_some() || self.state.idle());
-        let mut p = POINT::default();
-        let over = may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
+        let p = cursor();
+        let over = may && self.layout.areas(self.slot, self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.0) && (*y0..*y1).contains(&p.1));
         if over != std::mem::replace(&mut self.over, over) {
             self.cross.go(if over { 1.0 } else { 0.0 }, Instant::now());
             self.rests = false;
@@ -1317,14 +1485,14 @@ impl Stage {
     /// Tell the hook where the buttons are.
     fn touchable(&self) {
         let Some(look) = &self.look else { return self.buttons.set_all(vec![]) };
-        self.buttons.set_all(self.layout.areas(self.screen, self.k, look.typing.is_some(), self.over));
+        self.buttons.set_all(self.layout.areas(self.slot, self.screen, self.k, look.typing.is_some(), self.over));
     }
 
     /// Where the tip of the pointer is while it is in the ball.
     fn home(&self, now: Instant) -> (f32, f32) {
         let k = self.k;
-        let x = self.screen[0] as f32 + (self.screen[2] as f32 - self.wide.at(now) * k) / 2.0;
-        let y = self.screen[1] as f32 + self.top.at(now).max(-HIGH) * k;
+        let x = self.slot.left(self.screen, k, self.wide.at(now)) + self.away.0.at(now);
+        let y = self.screen[1] as f32 + self.top.at(now).max(-HIGH) * k + self.away.1.at(now);
         (x + (LEFT + TIP * FRAME) * k, y + ((HIGH / 2.0 - MID * FRAME) + TIP * FRAME) * k)
     }
 
@@ -1398,7 +1566,7 @@ impl Stage {
             return;
         }
         let home = self.home(now);
-        let back = self.flight.draw(&self.pictures, self.k, home, now);
+        let back = self.flight.draw(self.k, home, now);
         let was = std::mem::replace(&mut self.out, self.flight.out());
         let (rested, moving) = (self.rests, self.moves(now));
         self.rests = !moving;
@@ -1419,7 +1587,7 @@ impl Stage {
         let Some((since, from, side, p)) = &self.comes else { return false };
         let k = self.k;
         let t = now.saturating_duration_since(*since).as_secs_f32() / ARRIVES;
-        let to = (self.screen[0] as f32 + self.screen[2] as f32 / 2.0 + (LEFT + MID * FRAME - HIGH / 2.0) * k, self.screen[1] as f32 + (TOP + HIGH / 2.0) * k);
+        let to = (self.slot.left(self.screen, k, HIGH) + (LEFT + MID * FRAME) * k, self.screen[1] as f32 + (TOP + HIGH / 2.0) * k);
         if t >= 1.0 {
             self.comes = None;
             // right where it has come to
@@ -1442,13 +1610,12 @@ impl Stage {
     /// The strip with everything on it, and where its corner goes on the desktop.
     fn picture(&mut self, look: &Look, now: Instant) -> (Picture, (i32, i32)) {
         let k = self.k;
-        let ((left, _), (w, h)) = self.place(now);
-        let top = self.top.at(now);
+        let ((left, high), (w, h)) = self.place(now);
         let (white, grey, ink) = (self.white.at(now).clamp(0.0, 1.0), self.grey.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
         // the window is a little larger than the strip, for the shadow; its corner is on a whole pixel
-        let corner = ((left - SHADOW * k).floor(), self.screen[1] as f32 + ((top - TOP) * k).floor());
+        let corner = ((left - SHADOW * k).floor(), (high - TOP * k).floor());
         let size = (((w + 2.0 * SHADOW) * k).ceil() as usize + 1, ((h + TOP + SHADOW) * k).ceil() as usize + 1);
-        let (x, y) = (left - corner.0, self.screen[1] as f32 + top * k - corner.1);
+        let (x, y) = (left - corner.0, high - corner.1);
         let key = [size.0 as f32, size.1 as f32, x, y, w * k, white];
         let (flat, thin) = self.wobble(now);
         if self.strip.as_ref().is_none_or(|s| s.0 != key || self.high.moves(now) || self.wobbled.is_some()) {
@@ -1523,6 +1690,23 @@ impl Stage {
         }
         (p, (corner.0 as i32, corner.1 as i32))
     }
+}
+
+fn cursor() -> (i32, i32) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+/// The part of the screen with this point on it where the ball may be, and its scaling.
+fn at_home(at: (i32, i32)) -> ([i32; 4], f32) {
+    (free_part(at), grows(scaling(at)))
+}
+
+/// How large the ball is on a screen with this scaling. What is easy to see at 100 % need not become twice as large at 200 %; only its words are
+/// never smaller than those of Windows itself, 12 pixels at 100 %.
+fn grows(scale: f32) -> f32 {
+    (1.0 + 0.6 * (scale - 1.0)).max(12.0 / FONT * scale).min(scale)
 }
 
 /// A microphone, 11 units wide and 17 high.
@@ -1648,7 +1832,7 @@ mod tests {
             let screen = [1920, 0, 2560, 1440];
             let l = layout(&Look::words("发送？", Right::Answer, Pose::Rest), &Even, k);
             let b = StopButton::default();
-            b.set_all(l.areas(screen, k, false, false));
+            b.set_all(l.areas(Slot::Middle, screen, k, false, false));
             let (left, mid) = (1920.0 + (2560.0 - l.w * k) / 2.0, ((TOP + HIGH / 2.0) * k) as i32);
             let at = |u: f32| b.at((left + u * k) as i32, mid);
             assert_eq!(at(20.0), Some(Press::Ball));
@@ -1659,7 +1843,7 @@ mod tests {
         }
         // the little cross is at the upper right corner, above the button that stops everything
         let l = layout(&Look::words("聆听中", Right::Stop, Pose::Rest), &Even, 1.0);
-        let areas = l.areas([0, 0, 1920, 1080], 1.0, false, true);
+        let areas = l.areas(Slot::Middle, [0, 0, 1920, 1080], 1.0, false, true);
         assert_eq!(areas.iter().map(|a| a.0).collect::<Vec<_>>(), [Press::Hide, Press::Stop, Press::Ball]);
         let corner = |a: &[(Press, [i32; 4])]| (a[0].1[2] - a.last().unwrap().1[2], a[0].1[1] - a.last().unwrap().1[1]);
         assert!(areas[1].1[2] == areas[2].1[2] && areas[0].1[0] < areas[1].1[2] && corner(&areas).0 > 0);
@@ -1667,13 +1851,89 @@ mod tests {
         // where the user types lies inside the strip, and beside the microphone, however much they have typed
         for (wide, rows) in [(112, 1), (290, 1), (290, 5), (820, 40)] {
             let l = layout(&Look { typing: Some(Room { wide, rows, row: 19 }), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
-            assert_eq!(corner(&l.areas([0, 0, 1920, 1080], 1.0, true, true)), listens, "in the same place while they type");
-            let areas = l.areas([0, 0, 1920, 1080], 1.0, true, false);
-            let f = field((960.0 - l.w / 2.0, TOP), (l.w, l.h), 19, 1.0);
-            assert!(areas[0].0 == Press::Mic && f[2] <= areas[0].1[0]);
-            assert!(areas[1].0 == Press::Field && f[0] > areas[1].1[0] && f[1] > areas[1].1[1] && f[3] < areas[1].1[3]);
-            assert!((f[3] - f[1] - 19 * rows as i32).abs() <= 1, "every line is to be seen: {f:?}");
+            for slot in [Slot::Left, Slot::Middle, Slot::Right] {
+                let screen = [-1920, 40, 1920, 1040];
+                assert_eq!(corner(&l.areas(slot, screen, 1.0, true, true)), listens, "in the same place while they type");
+                let areas = l.areas(slot, screen, 1.0, true, false);
+                let f = field((slot.left(screen, 1.0, l.w), 40.0 + TOP), (l.w, l.h), 19, 1.0);
+                assert!(areas[0].0 == Press::Mic && f[2] <= areas[0].1[0]);
+                assert!(areas[1].0 == Press::Field && f[0] > areas[1].1[0] && f[1] > areas[1].1[1] && f[3] < areas[1].1[3]);
+                assert!(areas[1].1[0] >= -1920 + 16 && areas[1].1[2] <= -16 && areas[1].1[1] == 52, "all of it is on the screen, below a taskbar at the top");
+                assert!((f[3] - f[1] - 19 * rows as i32).abs() <= 1, "every line is to be seen: {f:?}");
+            }
         }
+    }
+
+    #[test]
+    fn it_stays_at_the_left_in_the_middle_or_at_the_right() {
+        let screen = [1920, 0, 2560, 1440];
+        for (w, k) in [(HIGH, 1.0), (HIGH, 2.0), (260.0, 1.0)] {
+            let left = |s: Slot| s.left(screen, k, w);
+            assert_eq!((left(Slot::Left), left(Slot::Right) + w * k), (1920.0 + 16.0 * k, 4480.0 - 16.0 * k));
+            assert_eq!(left(Slot::Middle) + w * k / 2.0, 3200.0);
+            for s in [Slot::Left, Slot::Middle, Slot::Right] {
+                assert!([-300.0, 0.0, 300.0].iter().all(|d| Slot::nearest(left(s) + d, screen, k, w) == s), "wherever it is let go it goes to the nearest");
+            }
+        }
+        for s in [Slot::Right, Slot::Left, Slot::Middle] {
+            s.keep();
+            assert_eq!(Slot::kept(), s, "also the next time");
+        }
+    }
+
+    #[test]
+    fn it_grows_less_than_everything_else_but_can_always_be_read() {
+        assert_eq!(grows(1.0), 1.0);
+        for s in [1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            assert!(grows(s) < s && grows(s) > grows(s - 0.25) && FONT * grows(s) >= 11.99 * s, "{s}: {}", grows(s));
+        }
+        assert!(HIGH * grows(2.0) < 76.0);
+    }
+
+    /// The whole way of it: the hand takes it along, and lets it go somewhere at the right.
+    #[test]
+    fn the_ball_goes_with_the_hand_and_then_to_its_place() {
+        std::thread::spawn(|| {
+            unsafe {
+                use windows::Win32::System::StationsAndDesktops::*;
+                let d = CreateDesktopW(w!("sayhand-ball-drag"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
+                SetThreadDesktop(d).unwrap();
+            }
+            let ((tx, rx), buttons) = (channel(), StopButton::default());
+            let mut s = Stage::new(buttons.clone(), Slot::Middle, channel().0, Box::new(move |w| drop(tx.send(w)))).unwrap();
+            s.state.engine = Engine::On;
+            s.settle();
+            s.top.jump(TOP);
+            let [x, y, w, _] = s.screen;
+            let hand = |x, y| buttons.hand_at(Some((x, y)));
+            let far = Duration::from_secs(9);
+            let at = |s: &Stage, d| s.place(Instant::now() + d).0;
+            let mid = at(&s, far);
+            hand(x + w / 2, y + 30);
+            s.on(Cmd::Pressed(Press::Grab));
+            hand(x + w / 2 + 3, y + 30);
+            s.follow();
+            assert_eq!(at(&s, far), mid, "a hand is never quite still");
+            hand(x + w - 200, y + 400);
+            s.follow();
+            let there = at(&s, far);
+            assert_eq!((there.0 - mid.0, there.1 - mid.1), ((w - 200 - w / 2) as f32, 370.0));
+            assert!(s.hurries(Instant::now()) && rx.try_recv().is_err());
+            s.on(Cmd::Pressed(Press::Drop));
+            assert_eq!(rx.try_recv(), Ok(Wish::Place(Slot::Right)));
+            let now = at(&s, Duration::ZERO);
+            assert!((now.0 - there.0).hypot(now.1 - there.1) < 60.0, "from where it was: {now:?} {there:?}");
+            assert_eq!(at(&s, far), (Slot::Right.left(s.screen, s.k, HIGH), mid.1));
+            let (right, high) = ((x + w) as f32 - (GAP + 20.0) * s.k, y as f32 + (TOP + 20.0) * s.k);
+            assert_eq!(buttons.at(right as i32, high as i32), Some(Press::Ball));
+            // a press without a movement leaves it where it is
+            s.on(Cmd::Pressed(Press::Grab));
+            s.follow();
+            s.on(Cmd::Pressed(Press::Drop));
+            assert!(s.slot == Slot::Right && s.drag.is_none() && rx.try_recv().is_err());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -1708,8 +1968,8 @@ mod tests {
 
     #[test]
     fn the_pictures_are_there_and_clean() {
-        let p = Pictures::new(1.0, FLYING).unwrap();
-        for (name, p) in [("ball", &p.ball), ("light", &p.light), ("pen", &p.pen), ("ball off", &p.ball_off), ("pen off", &p.pen_off), ("fly", &p.fly), ("line", &p.line)] {
+        let (p, a) = (Pictures::new(1.0).unwrap(), Arrow::new(FLYING, 1.0).unwrap());
+        for (name, p) in [("ball", &p.ball), ("light", &p.light), ("pen", &p.pen), ("ball off", &p.ball_off), ("pen off", &p.pen_off), ("fly", &a.fly), ("line", &a.line)] {
             assert!(p.px.as_chunks::<4>().0.iter().all(|c| c[..3].iter().all(|v| *v <= c[3])), "{name} is premultiplied");
             assert!(p.px.as_chunks::<4>().0.iter().any(|c| c[3] == 255), "{name}");
         }
@@ -1747,7 +2007,7 @@ mod tests {
                 ("paused with a key", Face::default()),
             ];
             for k in [1.0f32, 1.5, 2.0] {
-                let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {})).unwrap();
+                let mut s = Stage::new(StopButton::default(), Slot::Middle, channel().0, Box::new(|_| {})).unwrap();
                 s.move_to([0, 0, (460.0 * k) as i32, (110.0 * k) as i32], k);
                 let (cw, ch) = ((460.0 * k) as u32, (110.0 * k) as u32);
                 let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 7));
@@ -1824,7 +2084,7 @@ mod tests {
         }
         assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
         let (tx, rx) = channel();
-        let ball = Ball::start(StopButton::default(), move |w| drop(tx.send(w))).unwrap();
+        let ball = Ball::start(StopButton::default(), Slot::Middle, move |w| drop(tx.send(w))).unwrap();
         ball.engine(Engine::Starting);
         ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
         let until = |f: &dyn Fn() -> Option<HWND>| {
@@ -1911,7 +2171,7 @@ mod tests {
         }
         assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
         let ((tx, rx), buttons) = (channel(), StopButton::default());
-        let ball = Ball::start(buttons.clone(), move |w| drop(tx.send(w))).unwrap();
+        let ball = Ball::start(buttons.clone(), Slot::Middle, move |w| drop(tx.send(w))).unwrap();
         ball.engine(Engine::Starting);
         ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
         let wait = || std::thread::sleep(Duration::from_millis(1200));
@@ -1996,7 +2256,6 @@ mod tests {
             let d = CreateDesktopW(w!("sayhand-ball-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
             SetThreadDesktop(d).unwrap();
             let mut f = Flight::new(FLYING, Duration::from_secs(4)).unwrap();
-            let pics = Pictures::new(1.0, FLYING).unwrap();
             let (home, now) = ((960.0, 30.0), Instant::now());
             assert!(!f.out());
             // it may stay for long, so nobody's clicks end on it, and the model does not see it
@@ -2010,10 +2269,10 @@ mod tests {
             assert!((at.0 - home.0).hypot(at.1 - home.1) < 1.0, "it comes out of the ball: {at:?}");
             assert_eq!(f.seen(home, now + Duration::from_secs(1)).unwrap().0, (500.0, 600.0), "and is where the work is soon after");
             f.stays = true;
-            assert!(!f.draw(&pics, 1.0, home, now + Duration::from_secs(60)) && f.leaving.is_none(), "as long as the task goes on it stays");
+            assert!(!f.draw(1.0, home, now + Duration::from_secs(60)) && f.leaving.is_none(), "as long as the task goes on it stays");
             f.stays = false;
-            assert!(!f.draw(&pics, 1.0, home, now + Duration::from_secs(61)) && f.leaving.is_some());
-            assert!(f.draw(&pics, 1.0, home, now + Duration::from_secs(63)) && !f.out());
+            assert!(!f.draw(1.0, home, now + Duration::from_secs(61)) && f.leaving.is_some());
+            assert!(f.draw(1.0, home, now + Duration::from_secs(63)) && !f.out());
             // behind it there is a tail while it moves, thinner and thinner, and soon nothing of it is left
             f.go(500, 600, home);
             let now = Instant::now() + Duration::from_secs(1);
@@ -2026,11 +2285,11 @@ mod tests {
                 GetWindowRect(f.glass.hwnd, &mut r).unwrap();
                 r.right - r.left
             };
-            f.draw(&pics, 1.0, home, now);
+            f.draw(1.0, home, now);
             let with = width(&f);
-            assert!(f.moves(now) && f.plain.is_none());
-            f.draw(&pics, 1.0, home, now + Duration::from_secs(1));
-            assert!(with > width(&f) + 20 && f.plain == Some(1.0) && !f.moves(now + Duration::from_secs(1)), "{with} {}", width(&f));
+            assert!(f.moves(now) && !f.plain);
+            f.draw(1.0, home, now + Duration::from_secs(1));
+            assert!(with > width(&f) + 20 && f.plain && !f.moves(now + Duration::from_secs(1)), "{with} {}", width(&f));
         })
         .join()
         .unwrap();

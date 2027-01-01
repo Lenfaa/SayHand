@@ -3,7 +3,7 @@
 //! beginning, so the user never has to restart anything.
 use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
-use crate::ball::{Ball, Engine, Wish};
+use crate::ball::{Ball, Engine, Slot, Wish};
 use crate::config::Config;
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
@@ -224,6 +224,8 @@ impl App {
         *self.work.lock().unwrap() = None;
         *self.face.lock().unwrap() = Face::default();
         self.buttons.set_all(vec![]);
+        // the hook that knew about it is gone
+        self.buttons.hand_at(None);
         self.refresh_tray();
     }
 
@@ -275,7 +277,7 @@ impl App {
             },
             Wish::Press(Press::Mend) => self.pause(false),
             Wish::Press(Press::Hide) => self.dismiss(),
-            Wish::Press(_) => {}
+            Wish::Press(_) | Wish::Place(_) => {}
         }
     }
 }
@@ -432,7 +434,11 @@ pub fn start(guide: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
-    let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
+    let ball = Ball::start(buttons.clone(), Slot::kept(), move |w| match w {
+        // also while there is no work that could hear of it
+        Wish::Place(p) => p.keep(),
+        w => drop(wishes.send(Order::Wish(w))),
+    })?;
     let app = Arc::new(App {
         ball,
         buttons,

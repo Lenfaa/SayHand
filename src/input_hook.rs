@@ -18,6 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Windows repeats a key that is held at least this often, whatever the user has set.
 pub const REPEATS: Duration = Duration::from_millis(1500);
 
+/// Whoever moves the mouse further than this with the button down means to move the ball, in pixels.
+const DRAGS: i32 = 4;
+
 /// Volume and media keys.
 const VOLUME: std::ops::RangeInclusive<u16> = 0xAD..=0xB7;
 
@@ -93,13 +96,15 @@ pub struct Core {
     ours: u8,
     /// Buttons whose press was hidden, so the release has to be hidden too.
     hidden: u8,
+    /// The button went down on the ball: where the user's mouse was then, and whether it has gone further than a press needs.
+    grabbed: Option<((i32, i32), bool)>,
     /// This press is on a menu that belongs to what the user types for us.
     on_our_menu: bool,
 }
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false }
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, grabbed: None, on_our_menu: false }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -239,6 +244,11 @@ impl Core {
                 if !v.hide {
                     self.marks.mouse_at(at.0, at.1);
                 }
+                let hand = v.warp.or(self.lease.home()).unwrap_or(at);
+                self.stop.hand_at(Some(hand));
+                if let Some((from, far)) = &mut self.grabbed {
+                    *far |= (hand.0 - from.0).abs().max((hand.1 - from.1).abs()) > DRAGS;
+                }
                 (None, v)
             }
             Mouse::Button(b, false) => {
@@ -248,7 +258,8 @@ impl Core {
                     // whoever has dragged something is done only now
                     self.lease.touched(false, now);
                 }
-                (None, Verdict { hide, warp: None })
+                let held = self.grabbed.take_if(|_| b == 0);
+                (held.map(|(_, far)| GuardEv::Front(if far { Press::Drop } else { Press::Ball })), Verdict { hide, warp: None })
             }
             Mouse::Button(b, true) => {
                 // such as paste. It may lie on our buttons, and what is typed for us is no takeover
@@ -267,6 +278,11 @@ impl Core {
                         Press::Stop => GuardEv::Halt,
                         Press::Yes => GuardEv::Confirm,
                         Press::No => GuardEv::Refuse,
+                        // it may be moved, so what is meant is not known yet
+                        Press::Ball => {
+                            self.grabbed = Some((hand, false));
+                            GuardEv::Front(Press::Grab)
+                        }
                         p => GuardEv::Front(p),
                     };
                     return (Some(ev), Verdict { hide: true, warp: None });
@@ -467,6 +483,32 @@ mod tests {
         c.c.lease.end();
         c.c.lease.begin(|| (500, 500), Duration::from_secs(5));
         assert_eq!(c.c.mouse(press, (110, 110), false, t).0, Some(GuardEv::Takeover(Touch::Button, None)), "our click is there, not the user's hand");
+    }
+
+    /// Whoever moves the ball does not want to type, and the work goes on meanwhile.
+    #[test]
+    fn a_press_on_the_ball_is_one_only_if_it_is_not_moved() {
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Ball, [100, 0, 144, 44])]);
+        let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
+        let hidden = || Verdict { hide: true, warp: None };
+        for (way, meant) in [(vec![(1, 1), (3, -2)], Press::Ball), (vec![(9, 0), (-9, 0)], Press::Drop)] {
+            let mut at = (120, 20);
+            assert_eq!(c.c.mouse(Mouse::Button(0, true), at, false, t), (Some(GuardEv::Front(Press::Grab)), hidden()));
+            for d in way {
+                at = (at.0 + d.0, at.1 + d.1);
+                assert_eq!(c.c.mouse(Mouse::Move(d.0, d.1), at, false, t), (None, Verdict::default()));
+                assert_eq!(stop.hand(), Some(at));
+            }
+            assert_eq!(c.c.mouse(Mouse::Button(0, false), at, false, t), (Some(GuardEv::Front(meant)), hidden()));
+            assert_eq!(c.c.mouse(Mouse::Button(0, false), at, false, t), (None, Verdict::default()));
+        }
+        // while the pointer is on loan the hand is where it was borrowed, and goes on from there
+        c.c.lease.begin(|| (120, 20), Duration::from_secs(5));
+        c.c.mouse(Mouse::Button(0, true), (900, 900), false, t);
+        c.c.mouse(Mouse::Move(7, 0), (907, 900), false, t);
+        assert_eq!(stop.hand(), Some((127, 20)));
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (900, 900), false, t).0, Some(GuardEv::Front(Press::Drop)));
     }
 
     /// Paste is picked from a menu that may lie on our buttons. That is no takeover either: it is for the line the user types to us.

@@ -157,10 +157,6 @@ impl Log {
         self.audio0.get().map(|a| a.elapsed())
     }
 
-    pub fn now_ms(&self) -> u64 {
-        self.t0.elapsed().as_millis() as u64
-    }
-
     /// `t` is ms since start, `a` is ms since the first audio sample was sent.
     pub fn ev(&self, ev: &str, mut v: Value) {
         v["ev"] = ev.into();

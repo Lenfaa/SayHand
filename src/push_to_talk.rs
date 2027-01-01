@@ -225,11 +225,11 @@ impl Agent {
                 match said {
                     Ok(s) => {
                         log.ev("written_along", json!({"ms": s.ms, "seconds": s.seconds, "text": log.private(&s.text), "before": s.before.map(|b| log.private(&b))}));
-                        if s.text.is_empty() { Transcript::TryWhole } else { Transcript::Words(s.text) }
+                        if s.text.is_empty() { Transcript::TryWhole { retry: true } } else { Transcript::Words(s.text) }
                     }
                     Err(e) => {
                         log.ev("written_along", json!({"error": format!("{e:#}")}));
-                        Transcript::TryWhole
+                        Transcript::TryWhole { retry: true }
                     }
                 }
             };
@@ -238,7 +238,7 @@ impl Agent {
             let (r, words) = tokio::select! {
                 r = &mut recorded => {
                     let r = r?;
-                    let words = if r.is_ok() { words.await } else { Transcript::TryWhole };
+                    let words = if r.is_ok() { words.await } else { Transcript::TryWhole { retry: true } };
                     (r, words)
                 }
                 // it failed, so the whole recording is written down later
@@ -319,13 +319,13 @@ impl Agent {
                 Some(Err(e)) => (Err(e), again),
                 Some(Ok((_, Transcript::Words(words)))) => (Ok(words), None),
                 Some(Ok((sound, Transcript::Refused(e)))) => failed(e, Arc::new(sound)),
-                Some(Ok((sound, Transcript::TryWhole))) => {
+                Some(Ok((sound, Transcript::TryWhole { retry }))) => {
                     let (spoken, silent) = (transcriber::speaks(&sound), audio::peak(&sound) == 0.0);
                     match again.filter(|_| !spoken).or_else(|| spoken.then(|| Arc::new(sound))) {
                         None if since.elapsed() < TAP + TAIL => (Err(ui::t(format!("录音过短，请按住 {key} 说完再松开"), format!("Too short. Hold {key} while you speak"))), None),
                         None if silent => (Err(ui::t(NO_SOUND.0, NO_SOUND.1).into()), None),
                         None => (Err(ui::t(concat!("未检测到语音，可用 ", env!("CARGO_PKG_NAME"), " mic 检查麦克风"), concat!("Nothing heard. ", env!("CARGO_PKG_NAME"), " mic checks the microphone")).into()), None),
-                        Some(sound) => match transcriber.write_down(&sound, &ledger, &log).await {
+                        Some(sound) => match transcriber.write_down(&sound, &ledger, &log, retry).await {
                             Ok(t) if t.is_empty() => (Err(ui::t("未识别出文字", "No words recognized").into()), None),
                             Ok(t) => (Ok(t), None),
                             Err(e) => failed(e.to_string(), sound),

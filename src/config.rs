@@ -3,7 +3,7 @@ use crate::fast::Fast;
 use crate::key::Key;
 use crate::prompts::read_text;
 use crate::services::{Service, place};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -322,6 +322,14 @@ pub fn at(url: &str, path: &str) -> String {
 }
 
 impl Provider {
+    pub fn official_url(api: Api) -> Option<&'static str> {
+        match api {
+            Api::OpenAi => Some(OPENAI_URL),
+            Api::DeepSeek => Some(DEEPSEEK_URL),
+            Api::Custom => None,
+        }
+    }
+
     /// As the program is delivered.
     fn of(api: Api) -> Self {
         let s = String::from;
@@ -490,15 +498,19 @@ impl Config {
         }
     }
 
-    /// The key in this variable. One that was entered for a service goes to where that was then, and nowhere else.
-    pub fn key(&self, name: &str) -> Result<Key> {
-        if let Some(s) = self.services().into_iter().find(|s| s.key_env == name)
-            && let Some(only) = crate::key::Safe::usual().and_then(|safe| safe.only_for(name))
-            && place(&s.url).as_ref() != Some(&only)
-        {
-            bail!("{} 的地址换了，需要重新填写 API Key", s.name);
-        }
-        Key::load(name, &self.env_file)
+    /// The key for this request destination. A legacy key can only go to the official provider.
+    pub fn key(&self, name: &str, url: &str, api: Api) -> Result<Key> {
+        self.optional_key(name, url, api)?.with_context(|| format!("缺少 {name}：请在设置中填写 API Key"))
+    }
+
+    /// A service can run without a key, but a key bound elsewhere is an error.
+    pub fn optional_key(&self, name: &str, url: &str, api: Api) -> Result<Option<Key>> {
+        let origin = place(url).context("无法识别 API Key 的请求地址")?;
+        let api = [Api::OpenAi, Api::DeepSeek].into_iter()
+            .find(|a| Provider::of(*a).key_env.eq_ignore_ascii_case(name))
+            .unwrap_or(api);
+        let legacy = Provider::official_url(api).and_then(place);
+        Key::for_origin(name, &self.env_file, &origin, legacy.as_deref())
     }
 
     /// Under which names there may be a key.
@@ -1014,6 +1026,26 @@ mod tests {
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.
+    #[test]
+    fn legacy_and_bound_keys_respect_the_request_origin() {
+        let safe = crate::key::Safe::usual().unwrap();
+        let name = "SAYHAND_TEST_DESTINATION_KEY";
+        let c = Config::default();
+
+        safe.put(name, "unit-test-legacy").unwrap();
+        assert!(c.key(name, DEEPSEEK_URL, Api::DeepSeek).is_ok());
+        assert!(c.key(name, "http://api.deepseek.com", Api::DeepSeek).is_err());
+        assert!(c.key(name, "https://unrelated.example", Api::DeepSeek).is_err());
+        assert!(c.optional_key(name, "https://unrelated.example", Api::Custom).is_err());
+
+        safe.put_for(name, "unit-test-bound", "https://example.invalid").unwrap();
+        assert!(c.key(name, "wss://example.invalid:443/v1", Api::Custom).is_ok());
+        assert!(c.optional_key(name, "https://example.invalid:8443", Api::Custom).is_err());
+        assert!(c.key(name, DEEPSEEK_URL, Api::DeepSeek).is_err());
+
+        safe.put(name, "").unwrap();
+    }
+
     #[test]
     fn example_file_matches_defaults() {
         let text = include_str!("../defaults/settings.toml");

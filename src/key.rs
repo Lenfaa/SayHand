@@ -12,10 +12,22 @@ pub struct Key(String);
 impl Key {
     /// `name`: the variable it is in. `env_file`: where to look for it last; the file may be missing.
     pub fn load(name: &str, env_file: &Path) -> Result<Self> {
-        match Safe::usual().and_then(|s| s.get(name)) {
-            Some(v) if v.is_empty() => bail!("{name} 已在设置中断开"),
-            Some(v) => return Self::from(name, &v),
-            None => {}
+        Self::found(name, env_file)?.map(|(key, _)| key).with_context(|| format!("缺少 {name}：设置同名环境变量，或写入 {}", env_file.display()))
+    }
+
+    /// The origin and key must come from the same read of the protected file.
+    pub fn for_origin(name: &str, env_file: &Path, origin: &str, legacy: Option<&str>) -> Result<Option<Self>> {
+        let Some((key, bound)) = Self::found(name, env_file)? else { return Ok(None) };
+        if bound.as_deref().or(legacy) != Some(origin) {
+            bail!("{name} 的地址换了，或此 Key 未绑定地址，请在对应服务中重新填写 API Key");
+        }
+        Ok(Some(key))
+    }
+
+    fn found(name: &str, env_file: &Path) -> Result<Option<(Self, Option<String>)>> {
+        if let Some(text) = Safe::usual().and_then(|s| s.read(name)) {
+            let (key, origin) = text.split_once('\n').map_or((text.as_str(), None), |(key, origin)| (key, Some(origin.to_owned())));
+            return if key.is_empty() { Ok(None) } else { Ok(Some((Self::from(name, key)?, origin))) };
         }
         let set = |v: &String| !v.trim().is_empty();
         let found = match std::env::var(name).ok().filter(set).or_else(|| from_registry(name).filter(set)) {
@@ -23,7 +35,7 @@ impl Key {
             None if env_file.exists() => in_file(&crate::prompts::read_text(env_file)?, name).filter(set),
             None => None,
         };
-        Self::from(name, &found.with_context(|| format!("缺少 {name}：设置同名环境变量，或写入 {}", env_file.display()))?)
+        found.map(|key| Self::from(name, &key).map(|key| (key, None))).transpose()
     }
 
     pub fn from(name: &str, s: &str) -> Result<Self> {
@@ -100,6 +112,7 @@ impl Safe {
     }
 
     /// The only place this key may be sent to, if that was written down when it was entered.
+    #[cfg(test)]
     pub fn only_for(&self, name: &str) -> Option<String> {
         self.read(name)?.split_once('\n').map(|(_, place)| place.into())
     }

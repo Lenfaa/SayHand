@@ -3,8 +3,8 @@
 //! after a pause it is taken for what it is. That the key is still down says nothing about whether more is to come. Letting it go does: that was
 //! all, so nobody has to wait for a pause, and what had been decided without the last words is not begun any more.
 use super::*;
-use crate::listener::Listener;
 use super::open_mic::Transcript;
+use crate::listener::Listener;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
 use crate::voice::Gate;

@@ -233,7 +233,7 @@ async fn it_is_told_not_to_think_even_if_it_has_not() {
     .await;
     let f = w.found.unwrap();
     assert_eq!((f.manner.depth, f.manner.least.as_str(), f.manner.without.len()), (Depth::Effort, "none", 0));
-    assert_eq!(about_all(&w.asked), 3);
+    assert_eq!(w.asked.iter().filter(|a| a.path.ends_with("/chat/completions") && a.body.to_string().contains(TASK)).count(), 3);
     // it knows none of the words
     let w = tried("/v1", only_chat(move |q| match ["reasoning_effort", "thinking", "enable_thinking", "reasoning"].iter().find(|k| q.body.get(**k).is_some()) {
         Some(k) => no(400, &format!("Unknown parameter: {k}")),

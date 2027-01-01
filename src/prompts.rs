@@ -47,11 +47,8 @@ const LOOK_BACK: &str = "{look_back_s}";
 
 /// Lines of the TOML files that nobody reads any more. Whoever has edited a file of an earlier version still has them.
 const GONE: [&str; 15] = [
-    "picture", "watched", "hard", "think", "meant", "clear", "quick_open_app", "quick_open_app_name", "quick_wait", "quick_erase", "quick_erase_id", "quick_erase_only", "quick_show_again", "quick_show_again_id", "quick_show_again_only",
+    "long", "watched", "hard", "think", "meant", "clear", "quick_open_app", "quick_open_app_name", "quick_wait", "quick_erase", "quick_erase_id", "quick_erase_only", "quick_show_again", "quick_show_again_id", "quick_show_again_only",
 ];
-
-/// The same for the parts of the prompts: they are never sent.
-const GONE_PARTS: [&str; 1] = ["quarters"];
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
@@ -169,7 +166,7 @@ fn check_parts(file: &str, text: &str, known: &[&str]) -> Result<()> {
     for (n, l) in text.lines().enumerate().map(|(i, l)| (i + 1, l)).filter(|(_, l)| !l.trim_start().starts_with("//")) {
         match (marker(l), open) {
             (None, _) => {}
-            (Some((name, _)), _) if !known.contains(&name) && !GONE_PARTS.contains(&name) => bail!("{file}:{n}：未知标记 {{{{{name}}}}}，可用：{}", known.join("、")),
+            (Some((name, _)), _) if !known.contains(&name) => bail!("{file}:{n}：未知标记 {{{{{name}}}}}，可用：{}", known.join("、")),
             (Some((name, false)), None) => open = Some((name, n)),
             (Some((name, false)), Some((o, at))) => bail!("{file}:{n}：{{{{{name}}}}} 之前缺少 {{{{/{o}}}}}（第 {at} 行开始）"),
             (Some((name, true)), Some((o, _))) if o == name => open = None,
@@ -606,12 +603,10 @@ mod tests {
         assert!(wrong("deepseek/tools.toml", "click = \"a\"\ndrag = b\n").contains("line 2"));
         assert!(wrong("deepseek/notes.toml", "waiting = 5").contains("string"));
         // but a line that an earlier version had is no mistake
-        write_text(&h.0.join(PROMPTS).join("deepseek").join("notes.toml"), "watched = \"a\"\nmeant = \"a\"\nthink = \"a\"\nwaiting = \"b\"").unwrap();
+        write_text(&h.0.join(PROMPTS).join("deepseek").join("notes.toml"), "long = \"a\"\nwatched = \"a\"\nmeant = \"a\"\nwaiting = \"b\"").unwrap();
         assert_eq!(h.prompts_of("deepseek", Api::DeepSeek).unwrap().note("waiting", &[]), "b");
-        write_text(&h.0.join(PROMPTS).join("deepseek").join("tools.toml"), "picture = \"a\"\nclick = \"b\"").unwrap();
-        write_text(&h.0.join(PROMPTS).join("deepseek").join("system.md"), "a\n{{quarters}}\nfour\n{{/quarters}}\nb").unwrap();
-        let old = h.prompts_of("deepseek", Api::DeepSeek).unwrap();
-        assert_eq!((old.tool("click"), old.main(ALL)), ("b", "a\nb".into()));
+        write_text(&h.0.join(PROMPTS).join("deepseek").join("tools.toml"), "quick_wait = \"a\"\nclick = \"b\"").unwrap();
+        assert_eq!(h.prompts_of("deepseek", Api::DeepSeek).unwrap().tool("click"), "b");
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
         assert!(format!("{:#}", h.prompts_of("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();

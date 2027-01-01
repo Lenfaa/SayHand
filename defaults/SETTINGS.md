@@ -94,8 +94,6 @@ DeepSeek only:
 
 - `show_press` (true): after a click that changed nothing, attach an enlarged picture of that spot.
 
-`preset` from earlier versions means nothing any more and can be deleted.
-
 ### [hear]
 
 Who writes down what the user says. It has nothing to do with who does the work: a ChatGPT plan can work while DeepSeek listens.

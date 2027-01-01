@@ -1,14 +1,9 @@
-//! What is written on the screen, letter by letter, with where it stands: the text reader that is part of Windows, in a tenth of a second and
-//! without asking anybody. Only the picture is read; windows and programs are not asked. It misreads some letters and overlooks some words, so
-//! nobody may rely on something not being there.
+//! What is written on the screen, letter by letter, with where it stands. It takes a tenth of a second, and nobody is asked, see `reader`.
 use crate::frame::Frame;
-use anyhow::{Context, Result};
-use std::sync::{Mutex, OnceLock};
-use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
-use windows::core::HSTRING;
+use crate::reader::{Reader, meant};
+use anyhow::Result;
+
+static READER: Reader = Reader::new();
 
 /// Small letters are read far better when they are this large.
 const HEIGHT: u32 = 2160;
@@ -28,12 +23,7 @@ pub type Line = Vec<Letter>;
 
 /// Letters that the reader takes for each other count as the same, and so do large and small ones. Signs do not count.
 pub fn plain(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| match c {
-        '囗' => '口',
-        '層' => '层',
-        '庫' => '库',
-        c => c,
-    }.to_lowercase())
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| meant(c).to_lowercase())
 }
 
 /// In shares of what lies between two letters of a word: from here on it is another word.
@@ -106,37 +96,21 @@ fn on_white(px: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// The one for Chinese, which reads Latin letters as well, or else for a language of the user's. None: there is none.
-fn reader() -> Option<&'static Mutex<OcrEngine>> {
-    static READER: OnceLock<Option<Mutex<OcrEngine>>> = OnceLock::new();
-    READER
-        .get_or_init(|| {
-            let chinese = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN")).and_then(|l| OcrEngine::TryCreateFromLanguage(&l));
-            chinese.or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages()).ok().map(Mutex::new)
-        })
-        .as_ref()
-}
-
 /// Everything on the picture.
 pub fn read(f: &Frame) -> Result<Vec<Line>> {
-    let reader = reader().context("no text reader for this language")?;
+    anyhow::ensure!(READER.ready(), "no text reader for this language");
     let k = (HEIGHT as f64 / f.h as f64).max(1.0);
     let (w, h) = ((f.w as f64 * k).round() as u32, (f.h as f64 * k).round() as u32);
     let px = on_white(&f.part([0, 0, f.w, f.h], (w, h))?, w as usize, h as usize);
-    let store = DataWriter::new()?;
-    store.WriteBytes(&px)?;
-    let picture = SoftwareBitmap::CreateCopyFromBuffer(&store.DetachBuffer()?, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
-    let result = reader.lock().unwrap_or_else(|e| e.into_inner()).RecognizeAsync(&picture)?.join()?;
     let mut out = vec![];
-    for line in result.Lines()? {
+    for line in READER.read(&px, (w, h))? {
         let mut letters = vec![];
-        for word in line.Words()? {
-            let (text, r) = (word.Text()?.to_string_lossy(), word.BoundingRect()?);
-            let n = text.chars().count() as f64;
+        for word in line {
+            let ([x0, y0, x1, y1], n) = (word.at, word.text.chars().count() as f64);
             // words in Latin letters come in one piece and are divided evenly
-            for (i, c) in text.chars().enumerate() {
-                let at = ((r.X as f64 + r.Width as f64 * (i as f64 + 0.5) / n) / w as f64, (r.Y as f64 + r.Height as f64 / 2.0) / h as f64);
-                letters.extend(plain(&c.to_string()).map(|c| Letter { c, at, tall: r.Height as f64 / w as f64 }));
+            for (i, c) in word.text.chars().enumerate() {
+                let at = ((x0 + (x1 - x0) * (i as f64 + 0.5) / n) / w as f64, (y0 + y1) / 2.0 / h as f64);
+                letters.extend(plain(&c.to_string()).map(|c| Letter { c, at, tall: (y1 - y0) / w as f64 }));
             }
         }
         if !letters.is_empty() {

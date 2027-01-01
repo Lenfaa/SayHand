@@ -20,12 +20,19 @@ impl Agent {
         }
     }
 
-    /// One of the two says that everything is done: then nothing more is to come of the other one.
-    pub(super) fn settled_beside(&mut self, id: u64) {
-        if self.keeps_both() && self.flights.values().any(|f| f.why == Reason::Afresh) {
-            let t0 = self.flights.get(&id).map(|f| f.t0);
-            self.drop_for("another came first", |f| Some(f.t0) != t0 && matches!(f.why, Reason::Afresh | Reason::NextStep));
-        }
+    /// This answer is the last word for now: everything is done, or the user has to say yes. Then nothing more is to come of the other one of the
+    /// two, and after `done` nothing of any other question about this task that knows no more of what was said.
+    pub(super) fn voids_the_others(&mut self, id: u64, done: bool) {
+        let Some(f) = self.flights.get(&id) else { return };
+        let (t0, task, heard) = (f.t0, f.known.task, f.known.heard);
+        // the mere end of a sentence says nothing new
+        let heard = if self.task.nothing_new(self.task.since(heard)) { usize::MAX } else { heard };
+        let two = self.keeps_both() && self.flights.values().any(|f| f.why == Reason::Afresh);
+        self.drop_for("another came first", |f| {
+            let beside = two && f.t0 != t0 && matches!(f.why, Reason::Afresh | Reason::NextStep);
+            let as_late = done && !f.used && !f.looks() && f.between.is_none() && f.known.task == task && f.known.heard <= heard;
+            beside || as_late
+        });
     }
 
     /// Whoever has the picture from before the last step came to anything may take it for one that did not work, and do it once more: that would

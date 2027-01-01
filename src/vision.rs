@@ -868,7 +868,6 @@ impl Vision {
         let (near, quality) = (whole.near(at), self.quality);
         // what each answer says, and what went wrong
         let (mut votes, mut trouble) = (SecondLook::new(at), vec![]);
-        let looks_ = std::sync::Mutex::new(vec![]);
         let asking = async {
             let part = near.clone();
             let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| data_url(&j))).await {
@@ -879,17 +878,7 @@ impl Vision {
                 }
             };
             let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, what, h)).collect();
-            // test only: hear all of them, and write down each
-            let every = std::env::var_os("ALL_LOOKS").is_some();
-            let mut enough = false;
             while let Some(r) = all.next().await {
-                if every {
-                    let p = r.as_ref().ok().and_then(|p| p.map(|p| whole.on_whole(&near, p)));
-                    looks_.lock().unwrap().push(json!([p, t0.elapsed().as_millis() as u64, r.is_ok()]));
-                }
-                if enough {
-                    continue;
-                }
                 let found = match r {
                     Ok(p) => p.map(|p| whole.on_whole(&near, p)),
                     Err(e) => {
@@ -898,23 +887,15 @@ impl Vision {
                     }
                 };
                 if votes.take(found) {
-                    if !every {
-                        return true;
-                    }
-                    enough = true;
+                    return true;
                 }
             }
-            enough
+            false
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
         let to = votes.pick(agreed.as_ref().is_ok_and(|ok| *ok));
         let (over, failed) = (agreed.is_ok(), trouble.len());
         let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
-        let every = looks_.into_inner().unwrap();
-        if !every.is_empty() {
-            entry["every"] = json!(every);
-            entry["first"] = json!(at);
-        }
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);
         }

@@ -30,6 +30,9 @@ const GRAIN: usize = RATE as usize / 50;
 const WORDS: usize = 5;
 const AGAIN: Duration = Duration::from_millis(600);
 
+/// Quieter than this is always quiet, whatever the room is like.
+const QUIET: f32 = 0.015;
+
 /// Upload and reply share one deadline. At 128 kbit/s, one second of 24 kHz PCM takes three seconds to send.
 fn patience(samples: usize, retry: bool) -> Duration {
     const MAX_WAIT: Duration = Duration::from_secs(40);
@@ -45,9 +48,6 @@ struct Attempts {
     retry: bool,
     timed_out: AtomicBool,
 }
-
-/// Quieter than this is always quiet, whatever the room is like.
-const QUIET: f32 = 0.015;
 
 /// Something was said, and nobody has spoken for this long at the end.
 pub fn over(sound: &[i16], long: Duration) -> bool {

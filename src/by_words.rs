@@ -3,14 +3,9 @@
 //! the place it named, with the text reader that is part of Windows, and the press goes to the middle of them. Only what is in the picture
 //! counts; windows and programs are not asked. Whenever anything is not clear the place stays as the model said it: nothing is held up here.
 use crate::frame::Frame;
-use anyhow::{Context, Result};
-use std::sync::{Mutex, OnceLock};
+use crate::reader::{Lines, Reader, Word, meant};
+use anyhow::Result;
 use std::time::{Duration, Instant};
-use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
-use windows::core::HSTRING;
 
 /// So much of the screen to each side of the place is read, in pixels at 100 % scaling, and so many times larger than it is.
 const HALF: (f64, f64) = (300.0, 45.0);
@@ -25,14 +20,7 @@ pub const PATIENCE: Duration = Duration::from_millis(250);
 /// left, top, right, bottom
 type Area = [f64; 4];
 
-/// Words as the reader found them, with where they are.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Word {
-    pub text: String,
-    pub at: Area,
-}
-
-pub type Lines = Vec<Vec<Word>>;
+static READER: Reader = Reader::new();
 
 /// What came of it, for the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +61,11 @@ struct Letter {
 /// Letters that the reader takes for each other count as the same, and so do large and small ones.
 fn same(c: char) -> char {
     let c = match c {
-        '囗' => '口',
-        '層' => '层',
-        '晷' => '器',
         '×' | 'Ｘ' => 'x',
         '（' => '(',
         '）' => ')',
         '：' => ':',
-        c => c,
+        c => meant(c),
     };
     c.to_lowercase().next().unwrap_or(c)
 }
@@ -233,40 +218,9 @@ pub fn place(name: &str, what: &str, at: (f64, f64), read: &Lines, scale: f64) -
     (m, Why::Moved)
 }
 
-/// The one that is part of Windows: for Chinese, which reads Latin letters as well, or else for a language of the user's. None: there is none.
-fn reader() -> Option<&'static Mutex<OcrEngine>> {
-    static READER: OnceLock<Option<Mutex<OcrEngine>>> = OnceLock::new();
-    READER
-        .get_or_init(|| {
-            let chinese = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN")).and_then(|l| OcrEngine::TryCreateFromLanguage(&l));
-            chinese.or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages()).ok().map(Mutex::new)
-        })
-        .as_ref()
-}
-
 /// Make the reader ready, so that the first press does not wait for it. Whether there is one.
 pub fn ready() -> bool {
-    reader().is_some()
-}
-
-/// All words in a picture, in its own pixels.
-fn read(px: &[u8], (w, h): (u32, u32)) -> Result<Lines> {
-    let reader = reader().context("no text reader for this language")?;
-    let store = DataWriter::new()?;
-    store.WriteBytes(px)?;
-    let picture = SoftwareBitmap::CreateCopyFromBuffer(&store.DetachBuffer()?, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
-    let result = reader.lock().unwrap_or_else(|e| e.into_inner()).RecognizeAsync(&picture)?.join()?;
-    let mut out = vec![];
-    for line in result.Lines()? {
-        let mut words = vec![];
-        for word in line.Words()? {
-            let (text, r) = (word.Text()?.to_string_lossy(), word.BoundingRect()?);
-            let [x, y, w, h] = [r.X, r.Y, r.Width, r.Height].map(f64::from);
-            words.push(Word { text, at: [x, y, x + w, y + h] });
-        }
-        out.push(words);
-    }
-    Ok(out)
+    READER.ready()
 }
 
 /// The words around a place on the screen, in its pixels.
@@ -279,7 +233,7 @@ fn around(f: &Frame, at: (f64, f64), scale: f64) -> Result<Lines> {
     anyhow::ensure!(x0 < x1 && y0 < y1, "the place is not on the picture");
     let k = (LARGER / scale).max(1.0);
     let size = (((x1 - x0) as f64 * k).round() as u32, ((y1 - y0) as f64 * k).round() as u32);
-    let mut lines = read(&f.part([x0, y0, x1, y1], size)?, size)?;
+    let mut lines = READER.read(&f.part([x0, y0, x1, y1], size)?, size)?;
     for w in lines.iter_mut().flatten() {
         let [a, b, c, d] = w.at;
         w.at = [x0 as f64 + a / k, y0 as f64 + b / k, x0 as f64 + c / k, y0 as f64 + d / k];

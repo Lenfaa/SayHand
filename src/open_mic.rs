@@ -49,7 +49,7 @@ struct Piece {
 }
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
-/// said is written down to its end, otherwise nobody waits for the rest.
+/// said is written down to its end, otherwise nobody waits for the rest. Returns what is left to do if some of it could not be written down.
 pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) -> Option<Transcript> {
     let mut fallback = None;
     let (done, mut written) = mpsc::unbounded_channel();
@@ -146,9 +146,12 @@ pub struct SoFar {
     pub(super) more: bool,
 }
 
+/// What has become of what was said while the key was held.
 pub(super) enum Transcript {
     Words(String),
+    /// Not all of it is known, so the whole recording is to be written down. `retry`: more than once if need be.
     TryWhole { retry: bool },
+    /// The key or the money is not accepted, and would not be for the whole recording either.
     Refused(String),
 }
 

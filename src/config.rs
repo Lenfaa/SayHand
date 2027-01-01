@@ -126,20 +126,6 @@ section!(Model {
     provider: String = OPENAI.into(), session: bool = true, look_back_s: u64 = 20, look_back_per_s: u32 = 10, look_back_screens: usize = 8, stay_large: u32 = 2, max_parallel: usize = 1, hedge_ms: u64 = 2500,
     /// Not there: as fast or as calm as the provider is, see `Config::afresh`.
     afresh: Option<bool> = None,
-    /// Only in files of an earlier version. It means nothing any more: a mark in front of the rules that led to another machine.
-    #[allow(dead_code)]
-    way: String = String::new(),
-    /// The same: whether everything was done for the shortest time. It always is.
-    #[allow(dead_code)]
-    ultra: bool = true,
-    /// The same: it guessed what is wanted while the user was still talking, and also in the middle of a task.
-    #[allow(dead_code)]
-    guess: bool = false,
-    #[allow(dead_code)]
-    guess_on: bool = false,
-    /// The same: whether it may look back at all. Now that is `look_back_s`, where 0 means no.
-    #[allow(dead_code)]
-    film: bool = true,
 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
@@ -256,15 +242,6 @@ const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 lines!(ProviderLines {
     api: String,
-    /// Only in files of an earlier version. It means nothing any more.
-    #[allow(dead_code)]
-    preset: String,
-    /// The same: how long it thought before the first step of a task that needed a plan.
-    #[allow(dead_code)]
-    think: String,
-    /// The same: four clear parts of the screen went along with every picture.
-    #[allow(dead_code)]
-    quarters: bool,
     auth: AuthMode,
     model: String,
     effort: String,
@@ -1086,30 +1063,6 @@ mod tests {
             // the words on the screen count unless the user does not want it; OpenAI does not know them
             let of = |text: &str| read(&format!("[provider.{name}]\n{text}")).unwrap().named(name).unwrap().by_words;
             assert_eq!([of(""), of("by_words = false"), of("by_words = true")], [can, false, can], "{name}");
-        }
-        // the presets of an earlier version mean nothing any more
-        for old in ["fast", "normal"] {
-            assert_eq!(read(&format!("[provider.openai]\npreset = \"{old}\"")).unwrap().provider.tier, FAST);
-        }
-        // nor does it stop to make a plan any more, and a file that says how is no mistake
-        for service in ["openai", "deepseek", "custom"] {
-            Config::parse(&format!("[provider.{service}]\nthink = \"none\""), None).unwrap();
-        }
-    }
-
-    /// Three switches of the trial versions are gone. A file that has them opens as it is, whatever they say, and they change nothing.
-    #[test]
-    fn a_file_with_the_switches_of_a_trial_version_still_opens() {
-        let new = include_str!("../defaults/settings.toml");
-        for (guess_on, way, quarters) in [("false", "\"\"", "false"), ("true", "\"auto\"", "true"), ("true", "\"7\"", "true")] {
-            let old = ["openai", "deepseek", "custom"].iter().fold(with_line(&with_line(new, "model", "guess_on", guess_on).unwrap(), "model", "way", way).unwrap(), |t, name| {
-                with_line(&t, &format!("provider.{name}"), "quarters", quarters).unwrap()
-            });
-            assert!(old.contains("guess_on") && old.contains("way = ") && old.matches("quarters").count() == 3 && !new.contains("quarters"));
-            for name in [OPENAI, DEEPSEEK] {
-                let settled = |text: &str| format!("{:?}", Config::parse(text, Some(name)).unwrap().settle(None).unwrap().provider);
-                assert_eq!(settled(&old), settled(new), "{name}");
-            }
         }
     }
 

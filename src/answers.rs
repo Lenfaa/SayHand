@@ -57,7 +57,9 @@ impl Agent {
         let in_sight = matches!(&e, ModelEv::Call { action, .. } if self.in_sight(id, action, size));
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
         f.heard_of = Instant::now();
-        if f.accepted_done && !matches!(e, ModelEv::End { .. } | ModelEv::Failed(_)) && !matches!(&e, ModelEv::Call { action, .. } if aside(&action.name())) {
+        // it has said that everything is done: what it still notes counts, and nothing else
+        let notes = matches!(&e, ModelEv::Call { action, .. } if aside(&action.name()));
+        if f.accepted_done && !notes && !matches!(e, ModelEv::End { .. } | ModelEv::Failed(_)) {
             return;
         }
         if !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
@@ -264,17 +266,13 @@ impl Agent {
                     if !only_marks {
                         // like a click, done settles the race, but there is no step to start
                         (f.used, f.accepted_done) = (true, true);
-                        let task = f.known.task;
-                        // the end of a sentence may have started or queued another question
-                        if !newer {
-                            self.dirty = false;
-                        }
-                        self.drop_for("another came first", |o| !o.used && !o.looks() && o.between.is_none() && o.known.task == task && (!newer || o.known.heard <= words));
+                        // the mere end of a sentence may have queued another question
+                        self.dirty &= newer;
                     }
+                    self.voids_the_others(id, !only_marks);
                     // new words, and nothing more to do: they have ended it, and what comes next is not to stand there under its name
                     let ended = self.task.led < words;
                     self.task.led_to(words);
-                    self.settled_beside(id);
                     self.finish();
                     self.task.was.take_if(|_| ended);
                     self.task.more |= by_task && newer;
@@ -314,7 +312,7 @@ impl Agent {
                     let known = self.task.heard.get(f.known.heard..).is_some_and(|n| !n.contains(char::is_alphanumeric)) && f.basis.marks == self.ink.watch.rev();
                     let asked = Some(consent::Asked { t0: f.t0, task: self.task.id, heard: words, steps: 0, basis: f.basis.clone(), size }).filter(|_| known);
                     self.led_to(id, words, looks);
-                    self.settled_beside(id);
+                    self.voids_the_others(id, false);
                     // its end is not waited for, and who is asked something has been talking to us
                     self.was_for_us(id, (self.task.id, words), false, 0.0);
                     if self.has_lapsed(&what) {

@@ -52,6 +52,7 @@ mod pointer_lease;
 mod probe;
 mod prompts;
 mod proxy;
+mod reader;
 mod screen_text;
 mod services;
 mod settings_window;

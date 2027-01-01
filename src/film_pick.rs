@@ -6,6 +6,7 @@ use crate::film_sheet::{Layout, at_once};
 use crate::film_store::{Film, Still, WORTH};
 use crate::frame::{Frame, TILE, encode};
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -81,14 +82,25 @@ impl Shown {
     }
 
     /// What is said, each with the picture that follows it.
-    pub fn pictures(&self, quality: u8) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+    pub fn pictures(&self, quality: u8) -> Result<Vec<(String, Option<Cow<'_, [u8]>>)>> {
         Ok(match &self.form {
             None => vec![(self.text.clone(), None)],
-            Some(Form::Sheet { area, layout }) => vec![(self.text.clone(), Some(encode(&layout.draw(&self.stills, *area)?, layout.size, quality)?))],
+            Some(Form::Sheet { area, layout }) => vec![(self.text.clone(), Some(encode(&layout.draw(&self.stills, *area)?, layout.size, quality)?.into()))],
             Some(Form::Screens { size }) => {
-                let screens = at_once(&self.stills, |s| Frame::from_jpeg(&s.jpeg)?.jpeg_in(quality, *size));
+                let matches = |s: &Still| s.size == *size && s.quality == quality;
+                let screens = if self.stills.iter().all(matches) {
+                    self.stills.iter().map(|s| Cow::Borrowed(s.jpeg.as_ref())).collect()
+                } else {
+                    at_once(&self.stills, |s| {
+                        Ok(if matches(s) {
+                            Cow::Borrowed(s.jpeg.as_ref())
+                        } else {
+                            Cow::Owned(Frame::from_jpeg(&s.jpeg)?.jpeg_in(quality, *size)?)
+                        })
+                    }).into_iter().collect::<Result<Vec<_>>>()?
+                };
                 let words = |s: &Still| format!("{:.1} s ago:", self.asked.saturating_duration_since(s.at).as_secs_f64());
-                let mut all = self.stills.iter().zip(screens).map(|(s, j)| Ok((words(s), Some(j?)))).collect::<Result<Vec<_>>>()?;
+                let mut all: Vec<_> = self.stills.iter().zip(screens).map(|(s, j)| (words(s), Some(j))).collect();
                 if let Some(first) = all.first_mut() {
                     first.0 = format!("{}\n{}", self.text, first.0);
                 }
@@ -218,6 +230,36 @@ mod tests {
         assert!(all[0].0.starts_with("The part you wanted to watch has changed in many places.") && all[0].0.ends_with(" s ago:") && all[1].0.len() < 12, "{:?}", all[1].0);
         assert_eq!(image::load_from_memory(all[4].1.as_ref().unwrap()).unwrap().width(), 640);
         assert_eq!([1, 2, 3].map(|n| watched(&boxes, ALL, n).images()), [1, 2, 3], "as many as the settings say");
+    }
+
+    #[test]
+    fn whole_screens_reuse_jpeg_only_at_the_cached_size_and_quality() {
+        let (film, store, t0) = filmed(&[None, Some((0, 0, 1280, 960)), None]);
+        let full = Whole { sent: DESK.screen, ..DESK };
+        let mut shown = pick(&film, &store.latest().unwrap(), &full, [0, 0, 1280, 960], t0, 8);
+        assert_eq!(shown.form, Some(Form::Screens { size: DESK.screen }));
+        assert_eq!(shown.looks(), 2);
+
+        let pictures = shown.pictures(85).unwrap();
+        for ((_, jpeg), still) in pictures.iter().zip(&shown.stills) {
+            let jpeg = jpeg.as_deref().unwrap();
+            assert!(std::ptr::eq(jpeg, still.jpeg.as_ref()));
+        }
+
+        let pictures = shown.pictures(70).unwrap();
+        for ((_, jpeg), still) in pictures.iter().zip(&shown.stills) {
+            let expected = Frame::from_jpeg(&still.jpeg).unwrap().jpeg_in(70, DESK.screen).unwrap();
+            assert_eq!(jpeg.as_deref().unwrap(), expected);
+        }
+
+        shown.form = Some(Form::Screens { size: DESK.sent });
+        let pictures = shown.pictures(85).unwrap();
+        for (_, jpeg) in &pictures {
+            let jpeg = jpeg.as_ref().unwrap();
+            assert!(matches!(jpeg, Cow::Owned(_)));
+            let frame = Frame::from_jpeg(jpeg).unwrap();
+            assert_eq!((frame.w, frame.h), DESK.sent);
+        }
     }
 
     #[test]

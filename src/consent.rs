@@ -196,6 +196,10 @@ impl Agent {
     fn takes_over(&mut self, did: Option<Touched>) {
         let touch = did.map_or(Touch::Key, |d| d.0);
         self.touch = Instant::now();
+        // reading along with the wheel is nothing
+        if did.is_some_and(|d| d.0 != Touch::Wheel) {
+            (self.own_hand, self.at_rest) = (Some(self.touch), false);
+        }
         let going = !self.task.steps.is_empty() && self.task.finished.is_none() && !self.task.resting;
         // before the first step there is nothing to stop: the user may click where the command is meant to go
         let busy = self.acting.is_some() && self.marking.is_none() || going;

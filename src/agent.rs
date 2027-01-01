@@ -160,6 +160,8 @@ const DEAF: Duration = Duration::from_millis(1000);
 /// The result of a step that was written in a way the program does not know begins with this, and shows so much of it.
 const UNREAD: &str = "not carried out: the program cannot read it";
 const UNREAD_SHOWN: usize = 300;
+/// Whoever has pressed or typed something in another program so short a time ago is still at it.
+const OWN_HAND: Duration = Duration::from_secs(5);
 /// The place it is to go to does not exist. At the edge, where it was moved to at first, there may be something else to press.
 const BESIDE: &str = "not carried out: there is no such place on the picture";
 /// An enlarged look has not found there what it wanted to press: something else would be pressed.
@@ -1144,6 +1146,11 @@ pub struct Agent {
     last_voice: Instant,
     /// The microphone was opened with the button beside the line and not with the key: when there was last a voice, and whether there was one at all.
     by_hand: Option<(Instant, bool)>,
+    /// It is the user's turn; and when that began they were not doing anything with their own hand in another program, nor since then.
+    turn: bool,
+    at_rest: bool,
+    /// When they last did.
+    own_hand: Option<Instant>,
     /// The user has been told that something is wrong.
     troubled: bool,
     /// So often it was asked again because nothing came, since the service last gave a sign or the user said something new.
@@ -1291,6 +1298,9 @@ impl Agent {
             deaf_until: now,
             last_voice: now,
             by_hand: None,
+            turn: false,
+            at_rest: false,
+            own_hand: None,
             troubled: false,
             unheard: 0,
             reconnects: 0,
@@ -1579,10 +1589,22 @@ impl Agent {
             typed_only: matches!(self.hearing, Hearing::Held(None)),
             question: self.confirm.as_ref().map(|c| c.what.clone()),
             lost: self.reopen.is_some(),
+            yours: self.turn && self.at_rest,
         }
     }
 
+    /// It is done, or the model has said what it had to say. Nothing goes on, nothing is waited for, and there is no step the user is to do.
+    fn users_turn(&self) -> bool {
+        let t = &self.task;
+        (self.settled() || t.finished.is_none() && t.resting) && !t.step && t.waiting.is_none() && t.again.is_none() && !self.troubled
+            && self.paused.is_none() && self.confirm.is_none() && self.acting.is_none() && self.talks.is_empty() && self.flights.values().all(|f| f.looks())
+    }
+
     fn show_bar(&mut self) {
+        let turn = self.users_turn();
+        if turn != std::mem::replace(&mut self.turn, turn) {
+            self.at_rest = self.own_hand.is_none_or(|t| t.elapsed() > OWN_HAND);
+        }
         if ui::has_front() {
             let face = self.face();
             if face != self.face {

@@ -819,6 +819,10 @@ impl Executor {
 
     /// Nothing is begun while the user drags something or has only just done something, and nothing is typed in between their own letters.
     fn wait_for_hands(&mut self, gen_: u64, a: &Action) -> Result<(), Kind> {
+        // whoever is writing to us keeps the keyboard until they are done: neither do our keys go into their line, nor does a click close it
+        while !self.practice && crate::type_box::has_keys() {
+            self.pass(gen_, Instant::now() + Duration::from_millis(20))?;
+        }
         let (keys, t0) = (if matches!(a, Action::Type { .. }) { AFTER_A_KEY } else { AFTER_A_TOUCH }, Instant::now());
         // what we hold down ourselves is a step half done
         while !self.practice && !self.grip.holds() {

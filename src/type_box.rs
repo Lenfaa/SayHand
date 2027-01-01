@@ -12,6 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINESCROLL, EM_SETRECTNP};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -20,6 +21,21 @@ static OPEN: AtomicU32 = AtomicU32::new(0);
 
 pub fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed) > 0
+}
+
+/// What is typed now goes there.
+pub fn has_keys() -> bool {
+    is_open() && unsafe { GetForegroundWindow() }.0 as isize == WINDOW.load(Ordering::Relaxed)
+}
+
+/// Whether it may open without the user having asked for it at this moment: not over something that fills the screen, and not while a menu is open,
+/// which would close when it loses the focus.
+pub fn may_come() -> bool {
+    let mut g = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let menu = unsafe { GetGUIThreadInfo(0, &mut g) }.is_ok() && (g.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0;
+    // the desktops the tests run on count as busy
+    let full = !cfg!(test) && unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s));
+    !menu && !full
 }
 
 /// The window of the one that is open, and whether the menu of the ball has the focus at the moment.
@@ -117,6 +133,8 @@ impl Sizes {
 /// What is heard from it.
 pub enum Said {
     Room(Room),
+    /// The first letter is there.
+    Begun,
     /// Enter was pressed; or None: the user does not want it any more.
     Line(Option<String>),
 }
@@ -236,6 +254,9 @@ unsafe fn fit(i: &Inner) {
         let (now, was) = (text(i.edit), ROOM.get());
         if BLANK.replace(now.is_empty()) != now.is_empty() {
             let _ = InvalidateRect(Some(i.edit), None, true);
+            if !now.is_empty() {
+                (i.on)(Said::Begun);
+            }
         }
         let dc = GetDC(Some(i.edit));
         let before = SelectObject(dc, i.letters[0].0.into());

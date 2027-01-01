@@ -72,6 +72,8 @@ pub struct Face {
     pub question: Option<String>,
     /// The connection is gone, and it waits before it tries again.
     pub lost: bool,
+    /// What the user wanted is done or answered, and they are not busy with another program: it is their turn to say something.
+    pub yours: bool,
 }
 
 impl Face {

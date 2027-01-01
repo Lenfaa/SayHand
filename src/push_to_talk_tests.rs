@@ -547,6 +547,53 @@ async fn the_bar_is_there_from_the_last_word_until_it_is_done_and_something_in_i
     assert_eq!(bar(&mut r), None);
 }
 
+/// Then the box to type in may open again by itself, but not into the middle of what they do somewhere else.
+#[tokio::test]
+async fn it_is_the_users_turn_when_it_is_done_or_answered() {
+    let turn = |r: &mut Rig| {
+        r.a.show_bar();
+        r.a.face().yours
+    };
+    let mut r = held("your-turn", None);
+    assert!(!turn(&mut r));
+    for end in [Action::Done, Action::Wait { on: WaitFor::User }] {
+        r.type_in("点这个");
+        assert!(!turn(&mut r));
+        let id = r.flight();
+        r.reply(id, Action::Click { x: 100, y: 100 });
+        assert!(!turn(&mut r));
+        r.done(true);
+        assert!(!turn(&mut r), "between two steps");
+        let id = r.flight();
+        r.answers(id, vec![end]);
+        assert!(turn(&mut r));
+    }
+    // a step they are to do themselves needs their hands
+    r.type_in("教我点");
+    let id = r.flight();
+    r.answers(id, vec![Action::Wait { on: WaitFor::Step }]);
+    assert!(!turn(&mut r));
+    for (touch, may) in [(Touch::Wheel, true), (Touch::Button, false), (Touch::Key, false)] {
+        r.type_in("再点那个");
+        assert!(!turn(&mut r));
+        r.a.on_guard(GuardEv::Takeover(touch, None));
+        r.a.paused = None;
+        let id = r.flight();
+        r.answers(id, vec![Action::Done]);
+        assert_eq!(turn(&mut r), may, "{touch:?}");
+        r.a.own_hand = r.a.own_hand.map(|t| t - Duration::from_secs(60));
+        assert_eq!(turn(&mut r), may, "nor does it open later, when nobody expects it");
+    }
+    // it was theirs, and then they turn to something else
+    r.type_in("再点那个");
+    turn(&mut r);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(turn(&mut r));
+    r.a.on_guard(GuardEv::Takeover(Touch::Key, None));
+    assert!(!turn(&mut r));
+}
+
 fn click_by_typing(mut r: Rig) -> Rig {
     r.a.tip = crate::overlay::Tip::new(crate::overlay::NoPointer, Duration::ZERO);
     r.a.tip.at(100, 100);

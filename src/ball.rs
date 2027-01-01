@@ -90,6 +90,8 @@ const BEHIND: f32 = 11.0;
 /// So long it takes to its place when it is let go, and so long the mouse has to be on another screen before it goes there too.
 const GLIDES: f32 = 0.42;
 const MOVES_OVER: Duration = Duration::from_millis(200);
+/// So long it has to be the user's turn before the box opens again for whoever has typed: our pointer is on its way home by then.
+const YOUR_TURN: Duration = Duration::from_millis(350);
 /// How long the ball flies out of the window to its place.
 const ARRIVES: f32 = 0.9;
 
@@ -110,6 +112,8 @@ pub enum Wish {
     Press(Press),
     /// The button beside this was pressed.
     Mend(Trouble),
+    /// They have begun to type into the box that had opened by itself.
+    Writes,
     /// This was typed.
     Line(String),
     /// From now on the ball stays here.
@@ -218,6 +222,8 @@ struct State {
     hint: Option<(String, Instant)>,
     trouble: Option<(Trouble, Instant)>,
     typing: Option<Room>,
+    /// What is going on was typed, and whether it has begun. When it is over they may go on typing, without pressing the ball again.
+    typed: Option<bool>,
     /// When the user stopped it, and what was to be seen then.
     stopped: Option<(Instant, Look)>,
     /// The user does not want to see it as long as nothing goes on.
@@ -232,7 +238,7 @@ impl State {
         let mut look = match (&self.engine, &self.stopped) {
             (Engine::Off, _) => return None,
             (Engine::Trouble { text, button, why }, _) => return Some(Look { note: why.clone(), ..Look::words(text, Right::Mend(button.clone()), Pose::Off) }),
-            _ if self.typing.is_some() => return Some(Look { typing: self.typing, mic: !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) }),
+            _ if self.typing.is_some() => Look { typing: self.typing, mic: !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) },
             (_, Some((at, was))) if fresh(*at, PRESSED_FOR) => return Some(was.clone()),
             (_, Some((at, _))) if fresh(*at, STOPPED_STAYS) => return Some(Look::words(t("已停止", "Stopped"), Right::Nothing, Pose::Off)),
             (Engine::Starting, _) => Look::ball(Pose::Think),
@@ -293,6 +299,13 @@ impl State {
                 if face.hears && !old.hears || face.bar.is_some() && old.bar.is_none() {
                     // they try it again
                     self.trouble = None;
+                }
+                if face.hears && !old.hears {
+                    // and would rather talk
+                    self.typed = None;
+                }
+                if !face.yours && self.typed.is_some() {
+                    self.typed = Some(true);
                 }
                 self.face = face;
             }
@@ -363,9 +376,16 @@ struct Layout {
 /// `k`: pixels per unit; texts are measured as they will be drawn.
 fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     if let Some(r) = &l.typing {
-        let (w, h) = (WORDS + r.wide as f32 / k + SIDE, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
-        let mic = l.mic.then_some([w - 7.0 - MIC, h - 7.0 - MIC, MIC, MIC]);
-        return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: String::new(), note_at: [0.0; 4], mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
+        let (mut w, line) = (WORDS + r.wide as f32 / k + SIDE, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
+        // what they are told while they type, or was just before, stands below that
+        let (mut h, mut note_at) = (line, [0.0; 4]);
+        if !l.note.is_empty() {
+            let (nw, nh) = m.text(&l.note, FONT * k, NOTE_WIDE * k);
+            let (nw, nh) = (nw / k, (nh / k).min(NOTE_HIGH));
+            (w, h, note_at) = (w.max(WORDS + nw + 24.0), line + nh + 8.0, [WORDS, line - 3.0, nw + 1.0, nh]);
+        }
+        let mic = l.mic.then_some([w - 7.0 - MIC, line - 7.0 - MIC, MIC, MIC]);
+        return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: l.note.clone(), note_at, mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
     }
     let wide = |s: &str| m.text(s, FONT * k, 1e4).0 / k;
     let (mut text, mut note) = (l.text.clone(), l.note.clone());
@@ -441,11 +461,12 @@ fn sizes([w, h]: [i32; 2], k: f32) -> Sizes {
     Sizes { all, below: h - ((TOP + HIGH + GAP) * k) as i32 }
 }
 
-/// Where the text is to be seen, on the desktop, in a strip with its corner here (pixels) that is so large (units): between the ball and the
-/// microphone. `row`: height of a line in pixels.
-fn field((x, y): (f32, f32), (w, h): (f32, f32), row: i32, k: f32) -> [i32; 4] {
-    let edge = (HIGH * k - row as f32) / 2.0;
-    [x + WORDS * k, y + edge, x + (w - SIDE) * k, y + h * k - edge].map(|v| v.round() as i32)
+/// Where the text that needs so much room is to be seen, on the desktop, in a strip with its corner here (pixels) that is so large (units) at
+/// this moment: between the ball and the microphone.
+fn field((x, y): (f32, f32), (w, h): (f32, f32), r: Room, k: f32) -> [i32; 4] {
+    let edge = (HIGH * k - r.row as f32) / 2.0;
+    let (right, low) = ((WORDS * k + r.wide as f32).min((w - SIDE) * k), (edge + (r.rows as i32 * r.row) as f32).min(h * k - edge));
+    [x + WORDS * k, y + edge, x + right, y + low].map(|v| v.round() as i32)
 }
 
 // ---- movement ----
@@ -999,8 +1020,9 @@ enum Cmd {
     Pointer(u32, Duration),
     Hint(String),
     Pressed(Press),
-    /// What the user types needs so much room, and what they have typed.
+    /// What the user types needs so much room, the first letter is there, and what they have typed.
     Room(Room),
+    Begun,
     Typed(Option<String>),
     Hide(bool),
     /// It comes from here on the desktop, so large: middle and side of its picture.
@@ -1132,6 +1154,9 @@ struct Stage {
     /// The words as pictures: text, note, and those on the buttons.
     drawn: Vec<(Picture, [f32; 2])>,
     typing: Option<TypeBox>,
+    /// It has opened by itself, and nothing has been typed yet; and since when it could.
+    offered: bool,
+    turn: Option<Instant>,
     /// The mouse is on it, so the little cross is there; and how much of that is to be seen.
     over: bool,
     cross: Glide,
@@ -1147,7 +1172,7 @@ impl Stage {
     fn new(buttons: StopButton, slot: Slot, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let (screen, k) = at_home(cursor());
         let glide = || Glide::new(0.0, GLIDES, [0.2, 0.9, 0.3, 1.0]);
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1181,6 +1206,8 @@ impl Stage {
             strip: None,
             drawn: vec![],
             typing: None,
+            offered: false,
+            turn: None,
             over: false,
             cross: Glide::swinging(0.0),
             wobbled: None,
@@ -1221,6 +1248,7 @@ impl Stage {
                 }
             }
             self.follow();
+            self.offer();
             self.settle();
             self.hover();
             self.draw();
@@ -1301,6 +1329,7 @@ impl Stage {
                 }
             }
             Cmd::Pressed(Press::Stop) => {
+                self.state.typed = None;
                 self.stop_typing();
                 self.state.stop(now);
                 self.flight.stays = false;
@@ -1342,8 +1371,14 @@ impl Stage {
                     self.state.typing = None;
                 }
             }
+            Cmd::Begun => {
+                if std::mem::take(&mut self.offered) {
+                    (self.wish)(Wish::Writes);
+                }
+            }
             Cmd::Typed(line) => {
                 self.stop_typing();
+                self.state.typed = line.is_some().then_some(!self.state.face.yours);
                 if let Some(line) = line {
                     (self.wish)(Wish::Line(line));
                 }
@@ -1365,6 +1400,7 @@ impl Stage {
         let said = move |s| {
             let _ = own.send(match s {
                 Said::Room(r) => Cmd::Room(r),
+                Said::Begun => Cmd::Begun,
                 Said::Line(l) => Cmd::Typed(l),
             });
         };
@@ -1375,7 +1411,26 @@ impl Stage {
     }
 
     fn stop_typing(&mut self) {
-        (self.typing, self.state.typing) = (None, None);
+        (self.typing, self.state.typing, self.offered) = (None, None, false);
+    }
+
+    /// Whoever types goes on typing: once what they wanted is over the box opens again by itself, with the focus. It goes as soon as there is work
+    /// to do that did not come from there, for that needs the keyboard.
+    fn offer(&mut self) {
+        let (now, f) = (Instant::now(), &self.state.face);
+        if self.offered && (f.hears || f.question.is_some() || !f.yours && f.bar.as_ref().is_some_and(|b| b.stop)) {
+            return self.stop_typing();
+        }
+        if !(self.state.typed == Some(true) && f.yours && self.state.engine == Engine::On && self.state.typing.is_none() && self.drag.is_none() && self.comes.is_none()) {
+            self.turn = None;
+        } else if now - *self.turn.get_or_insert(now) >= YOUR_TURN {
+            // once for each time they have typed
+            (self.turn, self.state.typed) = (None, None);
+            if type_box::may_come() {
+                self.type_now();
+                self.offered = self.typing.is_some();
+            }
+        }
     }
 
     /// Where the user's own mouse is, whatever the work does with the pointer.
@@ -1551,7 +1606,7 @@ impl Stage {
         }
         if !l.note.is_empty() {
             let [x, y, w, h] = l.note_at;
-            all.push((words(&mut self.d2, &l.note, w, h, if l.text.is_empty() { INK } else { SUB }, k, false, WHITE)?, [x, y]));
+            all.push((words(&mut self.d2, &l.note, w, h, if y < HIGH / 2.0 { INK } else { SUB }, k, false, WHITE)?, [x, y]));
         }
         for (p, [x, y, w, h], text) in l.buttons.iter().filter(|b| !b.2.is_empty()) {
             let (color, on) = if *p == Press::No { (INK, SOFT) } else { (WHITE, DARK) };
@@ -1573,7 +1628,7 @@ impl Stage {
         let Some(look) = self.look.clone() else { return };
         if let (Some(b), Some(r)) = (&self.typing, &look.typing) {
             let (corner, size) = self.place(now);
-            b.show(field(corner, size, r.row, self.k));
+            b.show(field(corner, size, *r, self.k));
         }
         if rested && !moving && !back && was == self.out {
             return;
@@ -1734,7 +1789,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, typed: None, stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -1850,12 +1905,17 @@ mod tests {
         let listens = corner(&areas);
         // where the user types lies inside the strip, and beside the microphone, however much they have typed
         for (wide, rows) in [(112, 1), (290, 1), (290, 5), (820, 40)] {
-            let l = layout(&Look { typing: Some(Room { wide, rows, row: 19 }), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
+            let r = Room { wide, rows, row: 19 };
+            let l = layout(&Look { typing: Some(r), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
+            // what they are told meanwhile is below that, and nothing else moves
+            let told = layout(&Look { typing: Some(r), mic: true, note: "找到 3 个，都打开了。".into(), ..Look::ball(Pose::Rest) }, &Even, 1.0);
+            let (at, end) = (told.mic.unwrap(), field((0.0, 0.0), (told.w, told.h), r, 1.0));
+            assert!(at[1] == l.mic.unwrap()[1] && end == field((0.0, 0.0), (l.w, l.h), r, 1.0) && told.note_at[1] > end[3] as f32 && told.h > told.note_at[1] + told.note_at[3]);
             for slot in [Slot::Left, Slot::Middle, Slot::Right] {
                 let screen = [-1920, 40, 1920, 1040];
                 assert_eq!(corner(&l.areas(slot, screen, 1.0, true, true)), listens, "in the same place while they type");
                 let areas = l.areas(slot, screen, 1.0, true, false);
-                let f = field((slot.left(screen, 1.0, l.w), 40.0 + TOP), (l.w, l.h), 19, 1.0);
+                let f = field((slot.left(screen, 1.0, l.w), 40.0 + TOP), (l.w, l.h), r, 1.0);
                 assert!(areas[0].0 == Press::Mic && f[2] <= areas[0].1[0]);
                 assert!(areas[1].0 == Press::Field && f[0] > areas[1].1[0] && f[1] > areas[1].1[1] && f[3] < areas[1].1[3]);
                 assert!(areas[1].1[0] >= -1920 + 16 && areas[1].1[2] <= -16 && areas[1].1[1] == 52, "all of it is on the screen, below a taskbar at the top");
@@ -2153,6 +2213,73 @@ mod tests {
         send(e, WM_KEYDOWN, 0x1B);
         assert!(until(&|| (line().is_none() && !crate::type_box::is_open()).then(HWND::default)).is_some());
         assert!(rx.try_recv().is_err());
+        ball.quit();
+    }
+
+    /// Also with real windows on a desktop of its own: once what was typed is over, the next line can be typed at once.
+    #[test]
+    #[ignore]
+    fn whoever_types_goes_on_typing() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let mut name = [0u16; 64];
+        unsafe {
+            let d = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(name.as_mut_ptr().cast()), 128, None).unwrap();
+        }
+        assert!(!String::from_utf16_lossy(&name).starts_with("Default"), "not where the user is");
+        let (tx, rx) = channel();
+        let ball = Ball::start(StopButton::default(), Slot::Middle, move |w| drop(tx.send(w))).unwrap();
+        ball.engine(Engine::Starting);
+        let idle = Face { open: true, up: true, ..Default::default() };
+        let works = Face { bar: bar("执行中", true, true), ..idle.clone() };
+        let done = Face { yours: true, ..idle.clone() };
+        ball.told(Front::Face(done.clone()));
+        let edit = || unsafe { FindWindowExW(FindWindowW(w!("sayhand line"), None).ok(), None, w!("EDIT"), None) }.ok();
+        // it takes Windows two seconds to refuse the focus here
+        let wait = || std::thread::sleep(Duration::from_millis(2600));
+        let write = |text: &str, enter: bool| {
+            let e = edit().expect("it is open");
+            for c in text.encode_utf16() {
+                unsafe { PostMessageW(Some(e), WM_CHAR, WPARAM(c as usize), LPARAM(1)) }.unwrap();
+            }
+            if enter {
+                unsafe { PostMessageW(Some(e), WM_KEYDOWN, WPARAM(0x0D), LPARAM(1)) }.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        };
+        wait();
+        assert!(edit().is_none(), "nobody has typed anything yet");
+        ball.pressed(Press::Ball);
+        wait();
+        write("打开计算器", true);
+        assert_eq!(rx.try_recv(), Ok(Wish::Line("打开计算器".into())));
+        ball.told(Front::Face(works.clone()));
+        wait();
+        assert!(edit().is_none(), "the work has the keyboard");
+        ball.told(Front::Face(done.clone()));
+        wait();
+        // something is said instead, and that needs the keyboard
+        assert!(edit().is_some() && crate::type_box::is_open());
+        ball.told(Front::Face(works.clone()));
+        wait();
+        assert!(edit().is_none() && rx.try_recv().is_err());
+        ball.told(Front::Face(done.clone()));
+        wait();
+        assert!(edit().is_none(), "that was not typed");
+        ball.pressed(Press::Ball);
+        wait();
+        write("一加一", true);
+        ball.told(Front::Face(works.clone()));
+        std::thread::sleep(Duration::from_millis(300));
+        ball.told(Front::Face(done.clone()));
+        wait();
+        write("再加", false);
+        assert_eq!((rx.try_recv(), rx.try_recv()), (Ok(Wish::Line("一加一".into())), Ok(Wish::Writes)), "from the first letter on the work waits, as if they had pressed the ball");
+        ball.told(Front::Face(works.clone()));
+        wait();
+        write("二", true);
+        assert_eq!(rx.try_recv(), Ok(Wish::Line("再加二".into())), "and nothing takes away what they have begun to write");
         ball.quit();
     }
 

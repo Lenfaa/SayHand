@@ -269,6 +269,8 @@ impl App {
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
             Wish::Line(l) => self.send(Ev::Typed(Typed::Line(l))),
+            // the same as if they had pressed the ball for it
+            Wish::Writes => self.send(Ev::Guard(GuardEv::Front(Press::Ball))),
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),

@@ -1,5 +1,5 @@
-//! A program that needs a while until its window is there, with DeepSeek at the fast speed: the quick question opens it without having seen
-//! the screen, and everything after that is asked twice.
+//! A program that needs a while until its window is there, with DeepSeek: it is asked once more when the screen changes, and the question before
+//! that one is still under way.
 use super::*;
 
 /// What the model at work does: how long it thinks, and its answer. It gets the question, what the screen shows by then, and how many
@@ -10,9 +10,11 @@ fn chrome() -> (&'static str, Value) {
     ("open_app", json!({"name": "Google Chrome"}))
 }
 
-/// Everything that is in the question itself, without what came before.
+/// What is new in a question: everything after the last answer, and with it what became of the steps in that one.
 fn newest(q: &Value) -> String {
-    q["input"].as_str().map_or_else(|| q["input"].as_array().unwrap().last().unwrap().to_string(), String::from)
+    let all = q["input"].as_array().unwrap();
+    let from = all.iter().rposition(|i| i["type"] == "function_call" || i["role"] == "assistant").map_or(0, |i| i + 1);
+    all[from..].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")
 }
 
 /// Stands in for DeepSeek, on this computer: it sees the pretend desktop as it is when it is asked.
@@ -36,7 +38,7 @@ async fn looking_on(sim: Arc<Sim>, brain: Arc<Brain>) -> (String, Arc<std::sync:
                         break serde_json::from_slice::<Value>(&b[at + 4..]).unwrap_or_default();
                     }
                 };
-                let state = if body["input"].is_string() { "words".to_string() } else { sim.state() };
+                let state = sim.state();
                 let before = {
                     let mut all = all.lock().unwrap();
                     all.push((state.clone(), body.clone()));
@@ -77,24 +79,11 @@ impl Course {
 
 /// These sentences, each of them once the one before is done.
 async fn asked_for(name: &str, sentences: &[&str], brain: Arc<Brain>) -> Course {
-    asked_with(name, sentences, brain, None).await
-}
-
-/// `open`: the user has opened the browser before, and whether we can tell.
-async fn asked_with(name: &str, sentences: &[&str], brain: Arc<Brain>, open: Option<bool>) -> Course {
     let mut r = held(name, None);
     let sim = with_a_hand_on(&mut r, "slow", None);
     sim.watch(r.a.view.clone(), None);
-    if let Some(known) = open {
-        sim.apply(&Action::DoubleClick { x: 50, y: 250 });
-        while sim.state() != "browser" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        r.a.has_window = if known { |n| n == "Google Chrome" } else { |_| false };
-    }
     let (url, asked) = looking_on(sim.clone(), brain).await;
     deepseek(&mut r, url);
-    (r.a.cfg.model.quick, r.a.cfg.provider.twice) = (true, true);
     let mut first = None;
     for words in sentences {
         r.type_in(words);
@@ -125,7 +114,7 @@ async fn asked_with(name: &str, sentences: &[&str], brain: Arc<Brain>, open: Opt
 /// As in the log of 2026-12-27: of two answers about a screen without the browser one waits for it, and the other one opens it again.
 fn of_two_minds(_: &Value, state: &str, before: usize) -> (u64, Vec<(&'static str, Value)>) {
     match state {
-        "words" => (150, vec![chrome()]),
+        "desktop" => (150, vec![chrome()]),
         "browser" | "twice" => (300, vec![("done", json!({}))]),
         _ if before % 2 == 0 => (300, vec![("wait", json!({"for": "screen"}))]),
         _ => (450, vec![chrome()]),
@@ -138,14 +127,14 @@ async fn a_browser_that_takes_its_time_is_opened_once() {
     assert_eq!((c.opened(), c.state.as_str()), (1, "browser"), "{:?}", c.steps);
     assert!(c.looks("opening").is_empty(), "nobody looks before it is there");
     let after = c.looks("browser");
-    assert!(after.len() == 2 && after.iter().all(|q| q.contains(WINDOW_CAME)), "{after:?}");
+    assert!(after.len() == 1 && after[0].contains(WINDOW_CAME), "{after:?}");
 }
 
 /// Longer than anybody wants to stand still for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_that_takes_much_longer_is_waited_for_by_the_model() {
     let knows = |q: &Value, state: &str, before: usize| match state {
-        "words" => (150, vec![("open_app", json!({"name": "微信"}))]),
+        "desktop" => (150, vec![("open_app", json!({"name": "微信"}))]),
         "opening_slowly" if newest(q).contains(NO_WINDOW_YET) => (300, vec![("wait", json!({"for": "screen"}))]),
         _ => of_two_minds(q, state, before),
     };
@@ -154,33 +143,9 @@ async fn one_that_takes_much_longer_is_waited_for_by_the_model() {
     assert_eq!(c.looks("opening_slowly").len(), 1, "one that would open it again does not come before the one that waits");
 }
 
-/// The words alone do not say whether it is still there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_was_opened_before_is_opened_again_only_by_whoever_sees_the_screen() {
-    for (again, end) in [("打开浏览器看看", "browser"), ("再开一个浏览器窗口", "twice")] {
-        let sees = move |q: &Value, state: &str, before: usize| match state {
-            // it is on the screen; and one more is what the user wants
-            "browser" if end == "twice" && newest(q).contains(again) => (300, vec![chrome()]),
-            _ => of_two_minds(q, state, before),
-        };
-        let c = asked_for(&format!("opens-again-{end}"), &["打开浏览器", again], Arc::new(sees)).await;
-        assert_eq!((c.opened(), c.state.as_str()), (if end == "twice" { 2 } else { 1 }, end), "{:?}", c.steps);
-        assert_eq!(c.looks("words").len(), 2, "the words alone were asked about too");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_the_user_has_opened_is_not_opened_again_either() {
-    for (known, times, end) in [(true, 0, "browser"), (false, 1, "twice")] {
-        let c = asked_with(&format!("opens-own-{known}"), &["打开浏览器"], Arc::new(of_two_minds), Some(known)).await;
-        assert_eq!((c.opened(), c.state.as_str()), (times, end), "{:?}", c.steps);
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_windows_are_two_windows() {
     let both = |q: &Value, state: &str, before: usize| match state {
-        "words" => (150, vec![("wait", json!({"for": "user"}))]),
         "desktop" => (300, vec![chrome(), chrome()]),
         _ => of_two_minds(q, state, before),
     };

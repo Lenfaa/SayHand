@@ -35,11 +35,9 @@ mod ledger;
 mod laps;
 mod level_meter;
 mod listener;
-mod live_rtc;
 mod log;
 mod memory;
 mod offers;
-mod open_windows;
 mod overlay;
 mod phrases;
 mod pointer_lease;
@@ -47,6 +45,7 @@ mod probe;
 mod prompts;
 mod proxy;
 mod replay;
+mod screen_text;
 mod services;
 mod settings_window;
 mod sim;
@@ -59,6 +58,7 @@ mod trouble;
 mod type_box;
 mod ui;
 mod vision;
+mod ways;
 mod voice;
 mod wincrypt;
 mod wire;
@@ -107,7 +107,7 @@ run 的选项：
   --sim <文件>         用模拟桌面代替真实屏幕，如 testdata/sim/sim.json
   --state <名称>       模拟桌面的初始画面
   --wav <文件>         用 PCM16 WAV 代替麦克风
-  --say <文字>         模拟终端输入，可重复；仅限未使用 Live 时
+  --say <文字>         模拟终端输入，可重复；仅限按键说话或文字输入时
   --touch-at <时间>    模拟用户点击，如 9000:600,750;16000:80,20（毫秒:x,y）
   --shots <目录>       保存模拟桌面的每个画面
   --memory <目录>      从这里读写自定义指令和使用记录；测试时默认不读不写
@@ -293,11 +293,28 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
+/// Whoever writes along hears names better that it knows. Those the user has written down come first, then what is in the start menu.
+fn with_programs(mut to: config::Transcribe) -> config::Transcribe {
+    if to.streaming_model.is_empty() {
+        return to;
+    }
+    match start_menu::programs() {
+        Ok(all) => {
+            let new: Vec<_> = all.into_iter().filter(|n| !to.keywords.iter().any(|k| k.eq_ignore_ascii_case(n))).collect();
+            to.keywords.extend(new);
+            to.keywords.truncate(start_menu::MOST);
+        }
+        Err(e) => println!("开始菜单读取失败，听写将不使用程序名称：{e:#}"),
+    }
+    to
+}
+
 /// How the user's words get to the model. Only the keys that are needed are asked for.
 async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
+    let open = |by| Hearing::Open(agent::Ears::Writer(by));
     if let Some(live) = cfg.duplex() {
         let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [hear] always 设为 false", live.model))?;
-        return Ok(Hearing::Always { live, key, http: http.clone() });
+        return Ok(Hearing::Open(agent::Ears::Live(Arc::new(listener::Listener { model: live.model, url: live.url, key }))));
     }
     let Some(to) = cfg.transcriber().map_err(anyhow::Error::msg)? else {
         println!("没有选择由谁听写，仅支持文字输入");
@@ -307,11 +324,11 @@ async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing
         let key = cfg.key(&to.key_env).unwrap_or_else(|_| key::Key::none());
         let own = own_ears(&to, &key, http).await?;
         let by = Arc::new(transcriber::Transcriber::new(to, key)?.by(Some(own)));
-        return Ok(if cfg.hears_all() { Hearing::Open(by) } else { Hearing::Held(Some(by)) });
+        return Ok(if cfg.whole() { Hearing::Held(Some(by)) } else { open(by) });
     }
-    if cfg.hears_all() {
+    if !cfg.whole() {
         let key = cfg.key(&to.key_env).context("不按键说话需要转写服务的 key；也可以将 [hear] always 设为 false")?;
-        return Ok(Hearing::Open(Arc::new(transcriber::Transcriber::new(to, key)?)));
+        return Ok(open(Arc::new(transcriber::Transcriber::new(with_programs(to), key)?)));
     }
     Ok(Hearing::Held(match cfg.key(&to.key_env) {
         Ok(k) => Some(Arc::new(transcriber::Transcriber::new(to, k)?)),
@@ -331,9 +348,9 @@ fn check(cfg: &config::Config) -> Result<()> {
         println!("速度：{}", if cfg.provider.tier == config::STANDARD { "普通" } else { "快速" });
     }
     match (cfg.duplex(), cfg.transcriber()) {
-        (Some(l), _) => println!("语音：{}（{}），{}，{}", l.model, if l.watch { "音频和屏幕" } else { "仅音频" }, l.url, key(&l.key_env)),
+        (Some(l), _) => println!("语音：持续聆听，{}，{}，{}", l.model, l.url, key(&l.key_env)),
         (None, Ok(Some(t))) => {
-            let how = if cfg.hears_all() { "持续聆听".into() } else { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) };
+            let how = if cfg.whole() { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) } else { "持续聆听".into() };
             println!("语音：{how}，{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env))
         }
         (None, Ok(None)) => println!("语音：无，仅支持文字输入"),
@@ -451,21 +468,12 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let http = vision::client()?;
     let service = own_service(&cfg, &auth, &http).await?;
     if let Some(s) = &service {
-        // where it always thinks first, a quick question would be none
-        cfg.model.quick &= !s.thinks;
         if s.places == wire::Places::Thousandths {
             // it sees every picture as if it had the same size
             cfg.provider.small_height = 0;
         }
     }
-    let mut hearing = hearing(&cfg, &http).await?;
-    if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
-        let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
-        match names {
-            Ok(names) => live.apps = Arc::new(names),
-            Err(e) => println!("开始菜单读取失败，仍由文字请求判断要打开的程序：{e:#}"),
-        }
-    }
+    let hearing = hearing(&cfg, &http).await?;
     // only a key that is good for something is taken away from the other programs
     let talk = matches!(hearing, Hearing::Held(Some(_))).then_some(talk);
     let whole = matches!(hearing, Hearing::Held(_));
@@ -493,13 +501,15 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         config::Api::DeepSeek | config::Api::Custom => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(service),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api != config::Api::OpenAi, twice: cfg.provider.second_look, precise: cfg.provider.precise, words: cfg.provider.by_words, quarters: cfg.provider.quarters, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En, short_wait: cfg.looks_early(), wipe_step: cfg.wipes_along() };
+    let case = prompts::Case { screens, elevated, whole, ahead: whole && talk.is_some(), memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), ..prompts::Case::of(&cfg) };
+    if cfg.model.way != "auto" {
+        cfg.provider.ways.fix(&cfg.model.way);
+    }
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-    let body: Box<dyn input::InputSink> =
-        if execute { Box::new(input::RealInput::default()) } else { Box::new(input::DryInput { sim: sim.clone() }) };
+    let body: Box<dyn input::InputSink> = if execute { Box::new(input::RealInput::default()) } else { Box::new(input::DryInput { sim: sim.clone() }) };
     let ms = Duration::from_millis;
     let stop = face.as_ref().map(|a| a.buttons.clone()).unwrap_or_default();
     let tip = if sim.is_some() {
@@ -548,6 +558,11 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         speed: cfg.mouse.speed,
         paces: (&cfg.mouse).into(),
         letter: cfg.keyboard.letter_ms,
+        elsewhere: {
+            let (view, sim) = (view.clone(), sim.clone());
+            Box::new(move || view.keys_elsewhere(sim.as_ref().map_or_else(|| displays::front(&view.displays()), |s| s.in_front())).is_some())
+        },
+        half: false,
         settle: frame::Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) },
         stroke: ms(cfg.mouse.stroke_ms),
         generation: generation.clone(),
@@ -586,10 +601,10 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         println!("模型：{}", describe(&cfg.provider));
         price_hint(&cfg);
         match &hearing {
-            Hearing::Always { live, .. } => println!("语音：{}（{}）", live.model, if live.watch { "音频和屏幕持续传输" } else { "音频持续传输" }),
             Hearing::Held(Some(s)) => println!("语音：按住 {}，{}；也可在终端输入", keys::pretty(&cfg.hotkeys.talk), s.name()),
             Hearing::Held(None) => println!("语音：不可用，请在终端输入"),
-            Hearing::Open(s) => println!("语音：持续聆听，{}；没有人说话时不联网", s.name()),
+            Hearing::Open(agent::Ears::Live(l)) => println!("语音：持续聆听，{}", l.model),
+            Hearing::Open(agent::Ears::Writer(s)) => println!("语音：持续聆听，{}", s.name()),
         }
         println!("模式：{}", if execute { "执行" } else { "仅记录" });
         if execute && !input::we_are_elevated() {
@@ -626,7 +641,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let _terminal = (whole && face.is_none()).then(|| console_input::start(move |t| drop(typing.send(Ev::Typed(t)))));
     if let Some(a) = &face {
         a.up(tx.clone(), match &hearing {
-            Hearing::Always { .. } | Hearing::Open(_) => app::Heard::Always,
+            Hearing::Open(_) => app::Heard::Always,
             Hearing::Held(Some(_)) => app::Heard::Key(keys::pretty(&cfg.hotkeys.talk)),
             Hearing::Held(None) => app::Heard::Typing,
         });
@@ -641,6 +656,9 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
 fn main() -> Result<()> {
     let args = Args { rest: std::env::args().skip(1).collect() };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Before any other thread begins: the components of Windows that we call (the text reader) stay loaded for as long as somebody holds on to
+    // them. Otherwise that may be a thread which only read the start menu, and once it has left they are gone while we still call them.
+    let _ = windows::core::init_mta();
     let guide = args.rest == ["guide"];
     if guide || args.rest.is_empty() {
         // nobody would see it anywhere else
@@ -715,7 +733,7 @@ async fn command(mut args: Args) -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api != config::Api::OpenAi, twice: cfg.provider.second_look, precise: cfg.provider.precise, words: cfg.provider.by_words, quarters: cfg.provider.quarters, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En, short_wait: cfg.looks_early(), wipe_step: cfg.wipes_along() };
+            let case = prompts::Case { screens: displays::list().len() > 1, elevated: input::we_are_elevated(), ..prompts::Case::of(&cfg) };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }

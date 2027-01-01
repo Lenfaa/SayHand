@@ -1298,16 +1298,6 @@ impl Scene {
         self.wipe(How::Closed, now, |m| out.contains(&m.id))
     }
 
-    /// Put a text back that is gone.
-    pub fn again(&mut self, id: &str, now: Instant) -> Effect {
-        let Some(i) = self.past.iter().rposition(|(_, m)| m.id == id) else { return Effect::Missing };
-        let (_, old) = self.past.remove(i).expect("just found");
-        let look = Look { color: Some(old.color), plate: Some(old.plate), size: Some(old.size) };
-        let mut m = Mark::new(&old.id, old.shape, &old.text, look, old.place, now);
-        (m.stay, m.answer) = (Stay::Long, old.answer);
-        self.put(m, now)
-    }
-
     /// Let everything fade away slowly at `at`, unless it goes earlier anyway.
     pub fn fade_at(&mut self, at: Instant, now: Instant) {
         for m in self.marks.iter_mut().filter(|m| m.live(now)) {
@@ -1566,8 +1556,6 @@ pub enum Cmd {
     Discard { id: String },
     /// The user closes a text.
     Close { id: String },
-    /// Put a text back that is gone.
-    Again { id: String },
     /// Everything fades away after this long.
     Fade { after: Duration },
 }
@@ -1596,7 +1584,6 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
             sc.erase(&Which::One(id), now)
         }
         Cmd::Close { id } => sc.close(&id, now),
-        Cmd::Again { id } => sc.again(&id, now),
         Cmd::Fade { after } => {
             sc.fade_at(now + after, now);
             Effect::Same
@@ -1992,12 +1979,9 @@ pub mod tests {
         sc.erase(&"c".into(), now + s(20));
         let past = sc.seen(now + s(20), &Mono, 0).past;
         assert_eq!(past.iter().map(|p| (p.id.as_str(), p.text.as_str(), p.how)).collect::<Vec<_>>(), [("r1", "便宜的是飞白", How::Faded)], "only texts");
-        // "what did you just say?"
-        assert_eq!(sc.again("r1", now + s(30)), Effect::Changed);
-        let m = sc.get("r1", now + s(30)).unwrap();
-        assert_eq!((m.text.as_str(), &m.shape, m.size, m.color), ("便宜的是飞白", &at, 1.45, color("red").unwrap()), "as it was");
-        assert!(sc.seen(now + s(30), &Mono, 0).past.is_empty(), "what can be read needs no remembering");
-        assert_eq!(sc.again("r9", now + s(30)), Effect::Missing);
+        // what can be read needs no remembering
+        put(&mut sc, "r1", at.clone(), "便宜的是飞白", now + s(30));
+        assert!(sc.seen(now + s(30), &Mono, 0).past.is_empty());
         // written over with something else
         put(&mut sc, "r1", at.clone(), "贵的是山海", now + s(31));
         assert_eq!(sc.seen(now + s(31), &Mono, 0).past[0].how, How::Replaced);

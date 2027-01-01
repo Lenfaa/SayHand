@@ -33,9 +33,6 @@ struct RuleFile {
     delay_ms: u64,
 }
 
-/// What is in the pretend start menu.
-pub const PROGRAMS: [&str; 12] = ["记事本", "计算器", "Google Chrome", "Microsoft Edge", "画图", "设置", "照片", "媒体播放器", "时钟", "日历", "微信", "Microsoft Store"];
-
 fn default_delay() -> u64 {
     80
 }
@@ -280,6 +277,11 @@ impl Sim {
             v.follow(self.foreground(), Some(self.states[to].front));
         }
         self.show();
+    }
+
+    pub fn in_front(&self) -> crate::displays::Front {
+        let on = self.states[&self.state()].front;
+        crate::displays::Front { window: self.foreground(), on: Some(on), ..Default::default() }
     }
 
     pub fn foreground(&self) -> u64 {

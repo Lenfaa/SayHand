@@ -244,6 +244,11 @@ impl Agent {
         format!("The user's own preferences, for everything you do:\n{}", self.kept.list())
     }
 
+    /// The same for whoever guesses, who is told everything in Chinese and with every picture.
+    pub(super) fn preferences_for_a_guess(&self) -> String {
+        if self.kept.any() { format!("他自己定的习惯，一直算数：\n{}", self.kept.list()) } else { String::new() }
+    }
+
     /// For somebody who has been told these.
     pub(super) fn preferences_news(&self, known: &str) -> String {
         match &*self.kept.preferences {

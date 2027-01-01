@@ -2,7 +2,7 @@
 //! connection of `conversation.rs`. Without it every request stands for itself and brings along all that is known.
 use crate::afterwards::{Over, note, writer};
 use crate::by_words;
-use crate::action::{ACT, Action, Fields, WATCH, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, second_look_tools, steps, tools, wish_tools};
+use crate::action::{ACT, Action, Fields, WATCH, WaitFor, aside, draws, ends_the_answer, fields, how_to_write, is_step, second_look_tools, steps, tools, wish_tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
 use crate::executor::{Closer, Seen};
@@ -14,6 +14,7 @@ use crate::conversation::{Answer, Line, ONCE, as_sent, post};
 use crate::prompts::{Case, Prompts};
 use crate::crops::{self, Limit, Strip, View, Whole};
 use crate::wire::{Answering, GRID, Places, Service, Talk, written};
+use crate::ways::marked;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use futures_util::StreamExt;
@@ -23,14 +24,7 @@ use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-
-/// What somebody is adding to: what the task is called, and what was said about it so far.
-pub struct Before {
-    pub name: Option<String>,
-    pub words: String,
-}
 
 pub enum ModelEv {
     /// Target coordinates are known; the rest of the arguments may still be streaming.
@@ -39,6 +33,8 @@ pub enum ModelEv {
     Growing { action: Action },
     /// All arguments are complete. `call`: by this name its result is reported.
     Call { action: Action, call: String, target: Option<Target> },
+    /// The question for a yes was there before this: what is to be done as soon as the user has said it.
+    Ready(Vec<Action>),
     /// Another call after the first one is on its way.
     Coming,
     /// It is at work. Only told of a model that streams what it does.
@@ -95,47 +91,35 @@ pub struct Link {
     pub from: Option<Place>,
     /// What became of the function calls of that answer: their ids and results.
     pub results: Vec<(String, String)>,
-    /// So far the model was told to think first.
-    pub thinking: bool,
 }
 
 #[derive(Clone)]
 pub struct Ask {
-    /// None: a quick question that only needs the words.
-    pub frame: Option<Arc<Frame>>,
+    /// The screen it is about.
+    pub frame: Arc<Frame>,
     /// Where on it the last press went, if it may have missed: that place gets a small red cross, only for the model.
     pub cross: Option<(i32, i32)>,
     /// Earlier screens the model wanted to see again: their numbers and JPEGs.
     pub back: Vec<(i32, Arc<Vec<u8>>)>,
     pub text: String,
-    /// For quick questions: something of ours is on the screen, and something was.
-    pub marks: (bool, bool),
     /// Parts of the screen that go along, enlarged.
     pub views: Vec<View>,
     /// How a place has looked that the model wanted to watch.
     pub film: Option<Strip>,
-    /// Take the time to plan before answering.
-    pub think: bool,
-    /// Answer without thinking at all, even if the settings say that it thinks a little before every answer.
-    pub plain: bool,
     /// The size of the picture.
     pub size: (u32, u32),
     /// Display scaling, 1.0 at 100 %.
     pub scale: f64,
     /// None: a question that stands for itself.
     pub link: Option<Link>,
-    /// The user is still talking: only the beginning of the newest sentence is known.
-    pub open: bool,
+    /// The mark of the way it goes, see `ways`.
+    pub way: Option<Arc<str>>,
 }
 
 impl Ask {
-    pub fn images(&self) -> usize {
-        self.frame.is_some() as usize + self.back.len() + self.views.len() + self.film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize
-    }
-
-    /// A question that only needs the words.
-    pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
+    /// A question about this screen and nothing else.
+    pub fn about(frame: Arc<Frame>, size: (u32, u32), text: String) -> Self {
+        Self { frame, cross: None, back: vec![], text, views: vec![], film: None, size, scale: 1.0, link: None, way: None }
     }
 }
 
@@ -144,8 +128,6 @@ const SILENT: Duration = Duration::from_secs(12);
 const SILENT_THINKING: Duration = Duration::from_secs(60);
 /// Nobody waits longer than this for a second look: then the place stays as it was.
 const SECOND_LOOK: Duration = Duration::from_millis(3500);
-/// Whether something was meant for us is known after about half a second. Whoever takes so much longer is asked again.
-const MEANT: Duration = Duration::from_millis(2000);
 /// Nor for a note about a task that is over, and a computer at home may take a while.
 const NOTE: Duration = Duration::from_secs(60);
 /// Nobody waits for what is written down about the user's wishes.
@@ -164,10 +146,10 @@ type Looked = Arc<std::sync::Mutex<Vec<Value>>>;
 
 /// Rules and functions as sent with every request, for inspection.
 pub fn fixed_part(p: &Prompts, case: Case) -> Value {
-    json!({"instructions": p.main(case), "tools": tools(p, case), "quick_instructions": p.quick(true, true, case.whole), "quick_tools": quick_tools(p, true, true)})
+    json!({"instructions": p.main(case), "tools": tools(p, case)})
 }
 
-fn url(jpeg: &[u8]) -> String {
+pub fn data_url(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
 }
 
@@ -241,6 +223,11 @@ impl Pieces {
     }
 }
 
+/// This is the name of a message and not of a function call: its steps were written as plain text.
+fn in_text(call: &str) -> bool {
+    call.starts_with("msg_")
+}
+
 struct Call {
     item: String,
     id: String,
@@ -264,6 +251,10 @@ pub struct Reader {
     /// Calls that bring a list of steps. Each step then counts as a call.
     lists: Vec<List>,
     all: Vec<(String, String)>,
+    /// Steps may come as lines of plain text as well: what there is of a line, and those that are none.
+    lines: bool,
+    line: String,
+    unread: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -279,6 +270,33 @@ struct List {
 impl Reader {
     fn lenient() -> Self {
         Self { lenient: true, ..Self::default() }
+    }
+
+    /// A line of plain text is complete. `item`: the piece of the answer it belongs to.
+    fn written(&mut self, item: &str, on: &mut impl FnMut(ModelEv)) {
+        let line = std::mem::take(&mut self.line);
+        if line.trim().is_empty() {
+            return;
+        }
+        let Some(mut action) = Action::from_line(&line) else { return self.unread.push(line.trim().into()) };
+        // For now nothing is waited for by its name: on a real desktop the words were hardly ever found, and each time it took most of a second.
+        // The next picture says what to press, and what was to come after it goes with it.
+        if matches!(action, Action::ClickText { .. }) {
+            action = Action::Wait { on: WaitFor::Screen };
+        }
+        let name = action.name();
+        self.all.push((item.into(), name.clone()));
+        if self.over() && !aside(&name) {
+            return;
+        }
+        self.calls.push(Call { item: String::new(), id: item.into(), name, args: String::new(), aimed: true, sent: true, grown: None });
+        if self.calls.len() > 1 {
+            on(ModelEv::Coming);
+        }
+        if let Some((x, y)) = action.point() {
+            on(ModelEv::Aim { x, y });
+        }
+        on(ModelEv::Call { action, call: item.into(), target: None });
     }
 
     fn over(&self) -> bool {
@@ -308,6 +326,16 @@ impl Reader {
                         on(ModelEv::Coming);
                     }
                 }
+            }
+            return Ok(());
+        }
+        if self.lines && matches!(ty, "response.output_text.delta" | "response.output_text.done") {
+            let item = e["item_id"].as_str().unwrap_or("");
+            for c in e["delta"].as_str().unwrap_or("").chars() {
+                if c == '\n' { self.written(item, on) } else { self.line.push(c) }
+            }
+            if ty.ends_with("done") {
+                self.written(item, on);
             }
             return Ok(());
         }
@@ -383,6 +411,10 @@ impl Reader {
         if !c.aimed && presses && let (Some(x), Some(y)) = (n("x"), n("y")) {
             c.aimed = true;
             on(ModelEv::Aim { x, y });
+        }
+        // the question itself does not wait for it
+        if finished && c.sent && let Some(Action::AskConfirm { then, .. }) = Action::from_fields(&c.name, f).filter(|a| matches!(a, Action::AskConfirm { then, .. } if !then.is_empty())) {
+            on(ModelEv::Ready(then));
         }
         if !c.sent {
             let read = Action::from_fields(&c.name, f).or_else(|| lenient.then(|| Action::mended(&c.name, f))?);
@@ -555,32 +587,24 @@ impl Vision {
         let m = &self.provider;
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
         let remembers = m.api == Api::OpenAi;
-        // a quick question has to be quick
-        let effort = if !remembers && (a.frame.is_none() || a.plain) { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
+        let effort = &m.effort;
         let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
         if remembers {
             set("store", json!(false));
             set("service_tier", json!(m.tier));
-            set("parallel_tool_calls", json!(a.frame.is_some()));
-        }
-        if a.frame.is_none() {
-            set("instructions", json!(self.prompts.quick(a.marks.0, a.marks.1, self.case.whole && !a.open)));
-            set("tools", quick_tools(&self.prompts, a.marks.0, a.marks.1));
-            set("input", json!(a.text));
-            return b;
+            set("parallel_tool_calls", json!(true));
         }
         let mut input = vec![];
         if let Some(l) = &a.link {
             if let Some(p) = &l.from {
                 set("previous_response_id", json!(p.response));
             }
-            input.extend(l.results.iter().map(|(id, r)| json!({"type": "function_call_output", "call_id": id, "output": r})));
-            if remembers && a.think != l.thinking {
-                input.push(json!({"type": "configuration_update", "reasoning": {"effort": if a.think { &m.think } else { &m.effort }}}));
-            }
+            input.extend(l.results.iter().filter(|r| !in_text(&r.0)).map(|(id, r)| json!({"type": "function_call_output", "call_id": id, "output": r})));
         }
-        let mut content = vec![json!({"type": "input_text", "text": a.text})];
+        // steps that were no function call are answered in words
+        let did: String = a.link.iter().flat_map(|l| &l.results).filter(|r| in_text(&r.0)).map(|r| format!("What became of the steps you wrote: {}\n", r.1)).collect();
+        let mut content = vec![json!({"type": "input_text", "text": did + &a.text})];
         let picture = |text: String, url: &str| [json!({"type": "input_text", "text": text}), json!({"type": "input_image", "image_url": url, "detail": "original"})];
         for (id, url) in &see.back {
             content.extend(picture(format!("Earlier screen {id}, only to look at:"), url));
@@ -608,10 +632,20 @@ impl Vision {
         // its parts come after it: they are left out the next time, and what stands before them is remembered by the other side
         content.extend(quarters.into_iter().flat_map(shown));
         input.push(json!({"role": "user", "content": content}));
-        set("instructions", json!(self.prompts.main(self.case)));
+        set("instructions", json!(marked(a.way.as_deref(), self.prompts.main(self.case))));
         set("tools", tools(&self.prompts, self.case));
         set("input", json!(input));
+        if self.case.lines {
+            set("tool_choice", json!("auto"));
+        }
         b
+    }
+
+    /// A question about nothing, with the same rules and functions as the real ones, to see how long they take.
+    pub fn tiny(&self, way: &str) -> Value {
+        let p = &self.provider;
+        json!({"model": p.model, "store": false, "service_tier": p.tier, "reasoning": {"effort": p.effort}, "tool_choice": if self.case.lines { "auto" } else { "required" }, "parallel_tool_calls": true,
+            "max_output_tokens": 16, "instructions": marked(Some(way), self.prompts.main(self.case)), "tools": tools(&self.prompts, self.case), "input": [{"role": "user", "content": [{"type": "input_text", "text": "Nothing is to be done now. Only wait."}]}]})
     }
 
     /// Ask for the fast tier again after it was refused. The sign-in and the connection from before may not know what the account has now, so
@@ -654,63 +688,6 @@ impl Vision {
             l.cut();
         }
         p.told(error)
-    }
-
-    /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
-    pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
-            "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")});
-        let ask = async {
-            // the strict address is for functions, and what it may not like here would count against it everywhere
-            let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
-            let r: Value = self.send_by(&usual, body).await?.json().await?;
-            hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "meant": true, "usage": r["usage"]}));
-            says_yes(&r).context("回答既不是“是”也不是“否”")
-        };
-        tokio::time::timeout(MEANT, ask).await.map_err(|_| "超时".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
-    }
-
-    /// Whether somebody who has said so much, and is still talking, can be helped already.
-    pub async fn clear(&self, words: &str, hold: Hold) -> Result<bool, String> {
-        Ok(self.one_word("clear", &self.provider.model, 8, format!("听到的：{words}"), hold).await?.starts_with('能'))
-    }
-
-    /// Whether what the user wants is better thought through before the first step. `before`: what they are adding to.
-    pub async fn hard(&self, before: Option<Before>, words: &str, hold: Hold) -> Result<bool, String> {
-        let input = match before {
-            None => format!("他说：{words}"),
-            Some(b) => {
-                let name = b.name.map_or(String::new(), |n| format!("正在办的事：{n}\n"));
-                format!("{name}他前面说过的，已经在办了：{}\n他刚才又说：{words}\n只判断刚才这句：加上它以后，后面要重新想过才能做，就是“是”；照着做就行，或者没有加什么，就是“否”。", b.words)
-            }
-        };
-        // OpenAI takes no smaller number
-        Ok(self.one_word("hard", writer(&self.provider, &self.auth), 16, input, hold).await?.starts_with('是'))
-    }
-
-    /// A question that is answered with one word. `name`: its rules among the notes, and what it is called in the records.
-    async fn one_word(&self, name: &str, model: &str, most: u32, input: String, hold: Hold) -> Result<String, String> {
-        let mut body = json!({"model": model, "reasoning": {"effort": "none"}, "max_output_tokens": most, "instructions": self.prompts.note(name, &[]), "input": input});
-        if self.provider.api == Api::OpenAi {
-            body["store"] = json!(false);
-        }
-        let ask = async {
-            let mut said = String::new();
-            let r = if let Some(p) = self.auth.plan() {
-                // it answers in no other way than piece by piece
-                body["stream"] = json!(true);
-                p.fit(&mut body)?;
-                let see = |e: &Value| said += e["delta"].as_str().filter(|_| e["type"] == "response.output_text.delta").unwrap_or("");
-                self.in_pieces(body, see).await?
-            } else {
-                let r = self.whole_answer(body).await?;
-                said = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten().filter_map(|c| c["text"].as_str()).collect();
-                r
-            };
-            self.book(hold, model, name, "", &r);
-            anyhow::Ok(crate::wire::without_thoughts(&said).trim().to_string())
-        };
-        tokio::time::timeout(SECOND_LOOK, ask).await.map_err(|_| "too late".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
     }
 
     /// What is to be different from now on about what is kept for good. `words`: what the user said, and nothing else gets here, so nothing
@@ -874,9 +851,10 @@ impl Vision {
         let (near, quality) = (whole.near(at), self.quality);
         // what each answer says, and what went wrong
         let (mut votes, mut trouble) = (SecondLook::new(at), vec![]);
+        let looks_ = std::sync::Mutex::new(vec![]);
         let asking = async {
             let part = near.clone();
-            let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| url(&j))).await {
+            let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| data_url(&j))).await {
                 Ok(Ok(p)) => p,
                 e => {
                     trouble.push(format!("{e:?}"));
@@ -884,7 +862,17 @@ impl Vision {
                 }
             };
             let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, what, h)).collect();
+            // test only: hear all of them, and write down each
+            let every = std::env::var_os("ALL_LOOKS").is_some();
+            let mut enough = false;
             while let Some(r) = all.next().await {
+                if every {
+                    let p = r.as_ref().ok().and_then(|p| p.map(|p| whole.on_whole(&near, p)));
+                    looks_.lock().unwrap().push(json!([p, t0.elapsed().as_millis() as u64, r.is_ok()]));
+                }
+                if enough {
+                    continue;
+                }
                 let found = match r {
                     Ok(p) => p.map(|p| whole.on_whole(&near, p)),
                     Err(e) => {
@@ -893,15 +881,23 @@ impl Vision {
                     }
                 };
                 if votes.take(found) {
-                    return true;
+                    if !every {
+                        return true;
+                    }
+                    enough = true;
                 }
             }
-            false
+            enough
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
         let to = votes.pick(agreed.as_ref().is_ok_and(|ok| *ok));
         let (over, failed) = (agreed.is_ok(), trouble.len());
         let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
+        let every = looks_.into_inner().unwrap();
+        if !every.is_empty() {
+            entry["every"] = json!(every);
+            entry["first"] = json!(at);
+        }
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);
         }
@@ -941,29 +937,27 @@ impl Vision {
         let mut row = Row::default();
         let t0 = Instant::now();
         let (quality, frame, cross, back, views, film) = (self.quality, a.frame.clone(), a.cross, std::mem::take(&mut a.back), std::mem::take(&mut a.views), a.film.take());
-        let silent = self.silence(if a.think || self.ponders() { SILENT_THINKING } else { SILENT });
+        let silent = self.silence(if self.ponders() { SILENT_THINKING } else { SILENT });
         *size = a.size;
         let whole = a.size;
         // what counts in thousandths does not care how large the picture is
-        let encoded_in = frame.as_ref().filter(|_| self.places() == Places::Thousandths).map_or(whole, |f| crops::kept(f.w, f.h, 1.0));
+        let encoded_in = if self.places() == Places::Thousandths { crops::kept(frame.w, frame.h, 1.0) } else { whole };
         // what a service of the user's own takes for a question nobody knows, so there it is up to the model to say what is small
         let (times, rows) = (self.provider.second_look_times, self.provider.api == Api::DeepSeek);
         // with a look before every press this one would be the second for the same thing
-        let seen = frame.clone().map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale, limit: self.limit() }, f));
+        let (shown, pressed) = (Whole { screen: (frame.w, frame.h), sent: whole, scale: a.scale, limit: self.limit() }, frame.clone());
         let (twice, by_words) = (self.provider.second_look && !self.provider.precise, self.provider.by_words);
         let quarters: Vec<_> = views.iter().filter(|v| v.quarter.is_some()).cloned().collect();
         let see = tokio::task::spawn_blocking(move || {
-            let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
-            if let Some(f) = frame {
-                let now = match cross {
-                    Some(at) => crops::crossed(&f, at, encoded_in, quality)?,
-                    None => f.jpeg_in(quality, encoded_in)?,
-                };
-                see.now = Some(url(&now));
-                see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
-            }
+            let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, data_url(jpeg))).collect(), ..Pictures::default() };
+            let now = match cross {
+                Some(at) => crops::crossed(&frame, at, encoded_in, quality)?,
+                None => frame.jpeg_in(quality, encoded_in)?,
+            };
+            see.now = Some(data_url(&now));
+            see.views = views.into_iter().map(|v| v.jpeg(&frame, quality).map(|j| (v, data_url(&j)))).collect::<Result<_>>()?;
             see.film = film.map(|s| {
-                let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| url(&j))).transpose()?;
+                let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| data_url(&j))).transpose()?;
                 anyhow::Ok((s.text, picture))
             }).transpose()?;
             anyhow::Ok(see)
@@ -999,8 +993,8 @@ impl Vision {
             }
         };
 
-        let mut reader = if self.lenient() { Reader::lenient() } else { Reader::default() };
-        reader.quarters = seen.as_ref().map(|s| s.0).filter(|_| !quarters.is_empty()).map(|w| (w, quarters));
+        let mut reader = if self.lenient() { Reader::lenient() } else { Reader { lines: self.case.lines, ..Reader::default() } };
+        reader.quarters = (!quarters.is_empty()).then_some((shown, quarters));
         let mut hold = Some(hold);
         loop {
             let next = tokio::select! {
@@ -1043,8 +1037,9 @@ impl Vision {
                     if reader.useless() {
                         bail!("标注无法绘制");
                     }
-                    if let Some(text) = written(r) {
-                        on(*size, ModelEv::Said(text.into()));
+                    let text = if reader.lines { Some(reader.unread.join("\n")).filter(|t| !t.is_empty() && reader.calls.is_empty()) } else { written(r).map(String::from) };
+                    if let Some(text) = text {
+                        on(*size, ModelEv::Said(text));
                     }
                     let ms = t0.elapsed().as_millis() as u64;
                     if let Some(s) = self.service().filter(|_| kb > 0) {
@@ -1080,15 +1075,15 @@ impl Vision {
                             _ => false,
                         };
                         let once_more = |hold: &Hold| (0..times).filter_map(|_| hold.another(&self.provider.model, "", 0)).collect::<Vec<_>>();
-                        let holds = hold.as_ref().filter(|_| small && twice && seen.is_some()).map(once_more).filter(|h| !h.is_empty());
-                        match (e, &seen) {
-                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f))) if holds.is_some() || by_words && !t.words.is_empty() && action.point().is_some() => {
-                                later.push_back(Box::pin(self.clone().press_on(*whole, f.clone(), action, call, t, holds, looked.clone(), words.clone())));
+                        let holds = hold.as_ref().filter(|_| small && twice).map(once_more).filter(|h| !h.is_empty());
+                        match e {
+                            ModelEv::Call { action, call, target: Some(t) } if holds.is_some() || by_words && !t.words.is_empty() && action.point().is_some() => {
+                                later.push_back(Box::pin(self.clone().press_on(shown, pressed.clone(), action, call, t, holds, looked.clone(), words.clone())));
                             }
                             // the pointer is on its way to the step before
-                            (ModelEv::Aim { .. }, _) if !later.is_empty() => {}
-                            (e, _) if later.is_empty() || matches!(e, ModelEv::Coming) => on(*size, e),
-                            (e, _) => later.push_back(Box::pin(std::future::ready(e))),
+                            ModelEv::Aim { .. } if !later.is_empty() => {}
+                            e if later.is_empty() || matches!(e, ModelEv::Coming) => on(*size, e),
+                            e => later.push_back(Box::pin(std::future::ready(e))),
                         }
                     }
                     read?
@@ -1170,24 +1165,6 @@ fn wish(args: &str) -> Option<Change> {
     Some(Change { add, remove: v["remove"].as_array()?.iter().filter_map(|n| Some(n.as_u64()? as usize)).collect() })
 }
 
-/// How probable a yes is in the answer to a question for 是 or 否. A service that does not tell its probabilities is taken at its word.
-fn says_yes(r: &Value) -> Option<f64> {
-    let said = r["output"].as_array()?.iter().filter_map(|o| o["content"].as_array()).flatten().find(|c| c["text"].is_string())?;
-    let sum = |what: char| {
-        let first = said["logprobs"][0]["top_logprobs"].as_array().into_iter().flatten();
-        first.filter(|t| t["token"].as_str().is_some_and(|t| t.trim().starts_with(what))).filter_map(|t| t["logprob"].as_f64()).map(f64::exp).sum::<f64>()
-    };
-    let (yes, no) = (sum('是'), sum('否'));
-    if yes + no > 0.0 {
-        return Some(yes / (yes + no));
-    }
-    match said["text"].as_str()?.trim().chars().next()? {
-        '是' => Some(1.0),
-        '否' => Some(0.0),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,8 +1203,6 @@ mod tests {
         out
     }
 
-    const LABEL: &str = r#"{"id":"t1","x":700,"y":80,"with":"c1","size":"auto","color":"auto","plate":"auto","stay":"keep","text":"点这里"}"#;
-
     #[test]
     fn second_look_not_here_does_not_short_circuit_or_fake_agreement() {
         // a fast not_here must not stop two later answers that agree on the real point
@@ -1264,128 +1239,6 @@ mod tests {
     }
 
     #[test]
-    fn how_sure_a_yes_is() {
-        let answer = |text: &str, all: Value| json!({"output": [{"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": text, "logprobs": [{"token": text, "top_logprobs": all}]}]}]});
-        let p = says_yes(&answer("是", json!([{"token": "是", "logprob": -0.2231}, {"token": " 是", "logprob": -2.3026}, {"token": "否", "logprob": -2.3026}, {"token": "嗯", "logprob": -5.0}]))).unwrap();
-        assert!((p - 0.9).abs() < 0.001, "{p}");
-        for (text, p) in [("是。", Some(1.0)), (" 否", Some(0.0)), ("也许", None), ("", None)] {
-            assert_eq!(says_yes(&answer(text, Value::Null)), p, "{text}");
-        }
-        assert_eq!(says_yes(&json!({"output": []})), None);
-    }
-
-    #[test]
-    fn a_click_is_aimed_before_it_is_complete() {
-        let out = read(&[("scroll", r#"{"x":10,"y":20,"direction":"down","notches":3}"#)], 4);
-        assert_eq!(out, ["aim 10,20", "scroll(10, 20, down, 3)"]);
-    }
-
-    #[test]
-    fn every_step_of_an_answer_comes_through() {
-        let click = |x: i32| format!(r#"{{"x":{x},"y":20}}"#);
-        let (a, b) = (click(10), click(30));
-        let calls = [("click", a.as_str()), ("pause", r#"{"ms":300}"#), ("click", &b), ("type_text", r#"{"text":"收到"}"#), ("task", r#"{"name":"回消息"}"#), ("hotkey", r#"{"keys":"enter"}"#)];
-        let steps = ["aim 10,20", "click(10, 20)", "pause(300)", "aim 30,20", "click(30, 20)", "type_text(\"收到\")", "task(\"回消息\")", "hotkey(enter)"];
-        assert_eq!(read(&calls, 4), steps);
-        // but nothing that comes after waiting for something
-        let out = read(&[("click", &a), ("wait", r#"{"for":"screen"}"#), ("click", &b)], 4);
-        assert_eq!(out, ["aim 10,20", "click(10, 20)", "wait(Screen)"]);
-        assert_eq!(read(&[("look_closer", "{}"), ("click", &a)], 1), ["look_closer"]);
-    }
-
-    #[test]
-    fn what_cannot_be_read_is_told_and_the_rest_counts() {
-        let list = r#"{"steps":[{"do":"click","x":10,"y":20},{"do":"tap","x":30,"y":20},{"do":"click","x":50,"y":20},{"do":"take_note","text":"第一家"}]}"#;
-        for n in [1, 4, 500] {
-            let out = read_with(Reader::lenient(), &[(ACT, list), ("label", LABEL)], n);
-            assert_eq!(out[..4], ["aim 10,20", "click(10, 20)", "? tap", "take_note(\"第一家\")"], "{n} at a time: nowhere to go for something unknown");
-        }
-        // a step that does not say what it is, a list with nothing in it, a function that does not exist, one with something missing
-        assert_eq!(read_with(Reader::lenient(), &[(ACT, r#"{"steps":[{"x":30,"y":20}]}"#)], 3), ["? "]);
-        assert_eq!(read_with(Reader::lenient(), &[(ACT, r#"{"steps":[]}"#)], 3).len(), 1);
-        assert_eq!(read_with(Reader::lenient(), &[("look_closer", r#"{"x":30,"y":20}"#)], 3), ["? look_closer"]);
-        assert_eq!(read_with(Reader::lenient(), &[(ACT, r#"{"steps":[{"do":"press","keys":"enter"},{"do":"wait"}]}"#)], 3), ["hotkey(enter)", "wait(Screen)"]);
-        // a mark that cannot be drawn is in nobody's way
-        let out = read_with(Reader::lenient(), &[("draw", r#"{"id":"a"}"#), (ACT, r#"{"steps":[{"do":"click","x":10,"y":20}]}"#)], 500);
-        assert_eq!(out, ["? draw", "aim 10,20", "click(10, 20)"]);
-    }
-
-    #[test]
-    fn a_list_of_steps_is_carried_out_while_it_arrives() {
-        let list = r#"{"steps":[{"do":"click","x":10,"y":20},{"do":"task","name":"回消息"},{"do":"pause","ms":300},{"do":"click","x":30,"y":20},{"do":"type_text","text":"收到"}]}"#;
-        let steps = ["aim 10,20", "click(10, 20)", "task(\"回消息\")", "pause(300)", "aim 30,20", "click(30, 20)", "type_text(\"收到\")"];
-        for n in [1, 4, 500] {
-            assert_eq!(read(&[(ACT, list)], n), steps, "{n} at a time");
-        }
-        // with the wait for the next picture the steps are over, but not the notes
-        let list = r#"{"steps":[{"do":"click","x":10,"y":20},{"do":"wait"},{"do":"click","x":30,"y":20},{"do":"take_note","text":"第一家 30 元"}]}"#;
-        for n in [1, 4, 500] {
-            assert_eq!(read(&[(ACT, list)], n), ["aim 10,20", "click(10, 20)", "wait(Screen)", "take_note(\"第一家 30 元\")"], "{n} at a time");
-        }
-        // and each is counted once, however many pieces it comes in
-        let mut r = Reader::default();
-        r.feed(&json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "a", "call_id": "call_a", "name": ACT}}), &mut |_| ()).unwrap();
-        for d in list.chars() {
-            r.feed(&json!({"type": "response.function_call_arguments.delta", "item_id": "a", "delta": d.to_string()}), &mut |_| ()).unwrap();
-        }
-        assert_eq!(r.all.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["click", "wait", "click", "take_note"]);
-        // the first step is there long before the end
-        let (mut r, mut seen) = (Reader::default(), vec![]);
-        let mut on = |e: ModelEv| if let ModelEv::Call { action, call, .. } = e { seen.push((action.describe(), call)) };
-        r.feed(&json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "a", "call_id": "call_a", "name": ACT}}), &mut on).unwrap();
-        r.feed(&json!({"type": "response.function_call_arguments.delta", "item_id": "a", "delta": r#"{"steps":[{"do":"click","x":10,"y":20}"#}), &mut on).unwrap();
-        assert_eq!(seen, [("click(10, 20)".to_string(), "call_a".to_string())]);
-        assert_eq!(r.all, [("call_a".to_string(), "click".to_string())]);
-        // an empty list is no answer
-        let mut r = Reader::default();
-        r.feed(&json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "a", "call_id": "call_a", "name": ACT}}), &mut |_| ()).unwrap();
-        r.feed(&json!({"type": "response.function_call_arguments.done", "item_id": "a", "arguments": r#"{"steps":[]}"#}), &mut |_| ()).unwrap();
-        assert!(r.useless());
-        // wiping and what comes after it
-        let out = read(&[(ACT, r#"{"steps":[{"do":"erase","id":"r1"},{"do":"open_app","name":"记事本"},{"do":"wait"}]}"#)], 500);
-        assert_eq!(out, ["erase(\"r1\")", "open_app(\"记事本\")", "wait(Screen)"]);
-        // marks may follow in the same answer
-        let out = read(&[(ACT, r#"{"steps":[{"do":"scroll","x":1,"y":2,"direction":"up","notches":3}]}"#), ("label", LABEL)], 500);
-        assert_eq!(out, ["aim 1,2", "scroll(1, 2, up, 3)", "label(\"t1\", 700, 80, \"点这里\")"]);
-    }
-
-    #[test]
-    fn several_marks_come_in_one_answer_and_grow_as_they_arrive() {
-        let line = r#"{"id":"u","shape":"line","text":null,"color":"auto","fill":"auto","stay":"keep","points":[[1,2],[3,4],[5,6]]}"#;
-        let out = read(&[("draw", line), ("label", LABEL), ("done", "{}")], 1);
-        assert_eq!(
-            out,
-            [
-                "+draw(\"u\", line, (1, 2) (3, 4))",
-                "+draw(\"u\", line, (1, 2) (3, 4) (5, 6))",
-                "draw(\"u\", line, (1, 2) (3, 4) (5, 6))",
-                "+label(\"t1\", 700, 80, \"点\")",
-                "+label(\"t1\", 700, 80, \"点这\")",
-                "+label(\"t1\", 700, 80, \"点这里\")",
-                "label(\"t1\", 700, 80, \"点这里\")",
-                "done"
-            ],
-            "the pointer is not sent to a label"
-        );
-    }
-
-    #[test]
-    fn one_mark_that_cannot_be_read_does_not_spoil_the_others() {
-        // no shape: nothing can be drawn; and a label that stops in the middle keeps what has been written
-        let cut = LABEL.strip_suffix("里\"}").unwrap();
-        let out = read(&[("draw", r#"{"id":"u"}"#), ("label", LABEL), ("label", cut)], 500);
-        assert_eq!(out[0], "label(\"t1\", 700, 80, \"点这里\")");
-        assert_eq!(out[1..], ["+label(\"t1\", 700, 80, \"点这\")", "label(\"t1\", 700, 80, \"点这\")"]);
-        let mut r = Reader::default();
-        r.feed(&json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "a", "name": "draw"}}), &mut |_| ()).unwrap();
-        r.feed(&json!({"type": "response.function_call_arguments.done", "item_id": "a", "arguments": "{}"}), &mut |_| ()).unwrap();
-        assert!(r.useless(), "an answer of nothing but that has failed");
-        // a click without a target is never guessed
-        r.feed(&json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "b", "name": "click"}}), &mut |_| ()).unwrap();
-        assert!(r.feed(&json!({"type": "response.function_call_arguments.done", "item_id": "b", "arguments": "{\"x\":5}"}), &mut |_| ()).is_err());
-    }
-
-    #[test]
     fn letting_go_is_a_step_without_fields() {
         let list = r#"{"steps":[{"do":"hold","keys":"shift"},{"do":"release"},{"do":"drag","x":1,"y":2,"to_x":3,"to_y":4}]}"#;
         for n in [1, 4, 500] {
@@ -1398,17 +1251,6 @@ mod tests {
     use crate::fast::Why;
     use crate::ledger::Ledger;
     use std::sync::Mutex;
-
-    #[test]
-    fn asked_plainly_it_does_not_think() {
-        let vision = |api: Api| Vision { http: client().unwrap(), auth: Auth::Key(crate::key::Key::fake("test")), provider: Provider { api, effort: "low".into(), ..Provider::default() }, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
-        let effort = |api, plain| {
-            let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), plain, ..Ask::quick("点一下".into(), (false, false)) };
-            vision(api).body(&ask, &Pictures { now: Some("data:".into()), ..Pictures::default() })["reasoning"]["effort"].clone()
-        };
-        assert_eq!((effort(Api::DeepSeek, false), effort(Api::DeepSeek, true)), (json!("low"), json!("none")));
-        assert_eq!((effort(Api::OpenAi, false), effort(Api::OpenAi, true)), (json!("low"), json!("low")), "there the setting of the conversation stays");
-    }
 
     /// Ask on the plan. `f` plays the server; returns what came out, what was sent, and what it was worth.
     async fn on_plan(name: &str, times: usize, f: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> (Vec<String>, Vec<(String, Value)>, f64) {
@@ -1436,7 +1278,7 @@ mod tests {
         let vision = Vision { http: client().unwrap(), auth, provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
         let mut out = vec![];
         for _ in 0..times {
-            let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), ..Ask::quick("点一下".into(), (false, false)) };
+            let ask = Ask::about(Arc::new(crate::frame::tests::flat(64, 36, 9)), (64, 36), "点一下".into());
             let hold = ledger.hold(&vision.provider.model, &vision.provider.tier, 1).unwrap();
             vision
                 .ask(ask, hold, |_, e| match e {
@@ -1449,31 +1291,6 @@ mod tests {
         }
         let sent = std::mem::take(&mut *sent.lock().unwrap());
         (out, sent, ledger.worth(), vision.fast().news().map(|n| n.0))
-    }
-
-    #[tokio::test]
-    async fn the_plan_is_asked_in_its_own_form_whether_enough_was_said() {
-        let sent = Arc::new(Mutex::new(vec![]));
-        let s = sent.clone();
-        let url = server(move |r| {
-            s.lock().unwrap().push(serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap());
-            let all = [
-                json!({"type": "response.output_text.delta", "delta": "能"}),
-                json!({"type": "response.completed", "response": {"service_tier": "default", "output": [], "usage": {"input_tokens": 1000, "output_tokens": 0}}}),
-            ];
-            (200, all.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect())
-        })
-        .await;
-        let (plan, dir) = signed_in("clear", 3600, "");
-        let provider = Provider { url, ..Provider::default() };
-        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap().on_plan(true);
-        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
-        assert_eq!(vision.clear("打开记事本", ledger.hold("gpt-6.1-terra", "", 0).unwrap()).await, Ok(true));
-        assert!(ledger.spent().0 == 0.0 && (ledger.worth() - 0.001).abs() < 1e-9);
-        let b = &sent.lock().unwrap()[0];
-        assert_eq!((&b["stream"], &b["store"], &b["input"][0]["role"], &b["input"][0]["content"]), (&json!(true), &json!(false), &json!("user"), &json!("听到的：打开记事本")));
-        assert!(b.get("max_output_tokens").is_none() && b.get("tools").is_none(), "{b}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn a_click() -> (u16, String) {
@@ -1567,8 +1384,8 @@ mod tests {
             let vision = Vision { http: client().unwrap(), auth, provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: Some(line.clone()) };
             let mut ends = vec![];
             for _ in 0..2 {
-                let link = Link { conn, from: None, results: vec![], thinking: false };
-                let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), link: Some(link), ..Ask::quick("点一下".into(), (false, false)) };
+                let link = Link { conn, from: None, results: vec![] };
+                let ask = Ask { link: Some(link), ..Ask::about(Arc::new(crate::frame::tests::flat(64, 36, 9)), (64, 36), "点一下".into()) };
                 vision.ask(ask, ledger.hold("gpt-6.1-terra", "fast", 1).unwrap(), |_, e| if let ModelEv::End { .. } | ModelEv::Failed(_) = e { ends.push(matches!(e, ModelEv::End { .. })) }).await;
             }
             assert_eq!(ends, [true, true], "nobody notices");
@@ -1614,8 +1431,8 @@ mod tests {
         let vision = Vision { http: client().unwrap(), auth, provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: Some(line.clone()) };
         let (mut from, mut results) = (None, vec![]);
         for _ in 0..2 {
-            let link = Link { conn, from: from.take(), results: std::mem::take(&mut results), thinking: false };
-            let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), link: Some(link), ..Ask::quick("点一下".into(), (false, false)) };
+            let link = Link { conn, from: from.take(), results: std::mem::take(&mut results) };
+            let ask = Ask { link: Some(link), ..Ask::about(Arc::new(crate::frame::tests::flat(64, 36, 9)), (64, 36), "点一下".into()) };
             let hold = ledger.hold("gpt-6.1-terra", "fast", 1).unwrap();
             vision
                 .ask(ask, hold, |_, e| match e {

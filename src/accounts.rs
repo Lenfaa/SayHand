@@ -1,6 +1,6 @@
 //! What the settings window shows and changes: whose hand works and whose ear listens, the accounts behind them, and how the user is heard.
 //! Everything else is in the settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FAST, Lang, OPENAI, Pace, Provider, STANDARD, Speed, with_line, without};
+use crate::config::{Api, AuthMode, CUSTOM, CUSTOM_EAR, Config, DEEPSEEK, Ear, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line, without};
 use crate::fast::{self, Why, is_fast};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
@@ -285,14 +285,13 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("work", _) => use_it(Who::named(value)?),
         ("hear", _) => hear_with(Some(Who::named(value).filter(|w| w.ear().is_some())?)),
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
-        // the others are asked in another way
-        (SPEED_DEEPSEEK, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::DeepSeek)), "speed", value),
-        (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
         (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
         (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
+        (EAR, "live") => line("live", "model", GPT_LIVE),
+        (EAR, "letters") => line("live", "model", ""),
         ("mode", "key" | "open") => vec![("hear".into(), "always", (value == "open").to_string())],
         ("key", _) if keys::to_hold(value).is_some() => line("hotkeys", "talk", value),
         _ => return None,
@@ -318,12 +317,11 @@ fn try_fast_again(cfg: &Config) {
     }
 }
 
-/// Their switches for the speed; the one of GPT is only called "speed".
-const SPEED_DEEPSEEK: &str = "speed-deepseek";
-const SPEED_CUSTOM: &str = "speed-custom";
-/// And those for a look at every place before it is pressed. GPT has none.
+/// The switches of the others for a look at every place before it is pressed. GPT has none.
 const PRECISE_DEEPSEEK: &str = "precise-deepseek";
 const PRECISE_CUSTOM: &str = "precise-custom";
+/// Who of OpenAI hears the user when no key is held: the model that also tells whom it was for, or the one that only writes down.
+const EAR: &str = "ear";
 
 /// The provider that is meant by "GPT", "DeepSeek" or the user's own services: one the user has named counts while it is in use.
 fn used_as(cfg: &Config, api: Api) -> &str {
@@ -395,15 +393,13 @@ impl Accounts {
         let why = without_fast(&cfg).filter(|_| is_fast(&tier));
         let mut speed = gives("speed", "speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
         speed["why"] = why.unwrap_or("").into();
-        let other = |id: &str, api: Api| gives(id, "speed", if cfg.pace_of(used_as(&cfg, api), api) == Pace::Fast { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
         let precise = |id: &str, api: Api| gives(id, "precise", if cfg.precise(used_as(&cfg, api), api) { "on" } else { "off" }, [["off", "off"], ["on", "on"]]);
         let rows = [
             speed,
             gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]),
-            other(SPEED_DEEPSEEK, Api::DeepSeek),
-            other(SPEED_CUSTOM, Api::Custom),
             precise(PRECISE_DEEPSEEK, Api::DeepSeek),
             precise(PRECISE_CUSTOM, Api::Custom),
+            gives(EAR, EAR, if cfg.live.model.trim().is_empty() { "letters" } else { "live" }, [["live", "live"], ["letters", "letters"]]),
         ];
         let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
@@ -707,21 +703,12 @@ mod tests {
         a.set("speed", "normal").unwrap();
         assert_eq!(speed(&a), ("normal".into(), String::new()), "nobody asks for it");
         a.write(vec![("provider.openai".into(), "auth", text("api_key")), ("provider.openai".into(), "tier", text(FAST)), ("provider.openai".into(), "model", text("gpt-6.1-terra"))]).unwrap();
-        // the others have their own, also while nobody uses them
-        let speeds = |a: &Accounts| {
-            let s = a.state(&[]);
-            [2, 3].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
-        };
-        assert_eq!(speeds(&a), ["speed-deepseek speed fast", "speed-custom speed normal"]);
-        a.set("speed-deepseek", "normal").unwrap();
-        a.set("speed-custom", "fast").unwrap();
-        assert_eq!(speeds(&a), ["speed-deepseek speed normal", "speed-custom speed fast"]);
-        assert_eq!((a.config().named(DEEPSEEK).unwrap().pace, speed(&a).0.as_str()), (Pace::Normal, "fast"), "and that of GPT stays");
-        assert!(a.set("speed-custom", "slow").is_err());
+        // nobody else has such a tier
+        assert!(["speed-deepseek", "speed-custom"].iter().all(|id| a.set(id, "fast").is_err()));
         // a look before every press: off until somebody wants it, each for itself, and GPT has none
         let precise = |a: &Accounts| {
             let s = a.state(&[]);
-            [4, 5].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
+            [2, 3].map(|i| format!("{} {} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["name"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap()))
         };
         assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise off"]);
         a.set("precise-deepseek", "on").unwrap();
@@ -730,6 +717,14 @@ mod tests {
         a.set("precise-deepseek", "off").unwrap();
         assert_eq!(precise(&a), ["precise-deepseek precise off", "precise-custom precise on"]);
         assert!(!a.config().provider.precise && a.set("precise-custom", "maybe").is_err() && a.set("precise", "on").is_err());
+        // whoever hears all the time can be changed as well, and with a key held it makes no difference
+        let row = |a: &Accounts| a.state(&[])["rows"].as_array().unwrap().iter().find(|r| r["id"] == "ear").unwrap()["value"].clone();
+        assert_eq!(row(&a), "live");
+        a.set("ear", "letters").unwrap();
+        assert_eq!((row(&a), a.config().live.model.as_str()), (json!("letters"), ""));
+        a.set("ear", "live").unwrap();
+        assert_eq!((row(&a), a.config().live.model.as_str()), (json!("live"), GPT_LIVE));
+        assert!(a.set("ear", "x").is_err());
         a.set("mic", "realtek").unwrap();
         a.set("mode", "open").unwrap();
         // a service of one's own shows where it is, and whether there is a key for it, but not the key
@@ -738,7 +733,6 @@ mod tests {
         let s = a.state(&mics);
         assert_eq!((&s["work"], &s["talk"]["mode"], &s["talk"]["mic"]), (&json!("custom"), &json!("open"), &json!(mics[0])));
         assert!(a.config().provider.precise && precise(&a)[1] == "precise-custom precise on");
-        assert!(a.config().provider.pace == Pace::Fast && speeds(&a)[1] == "speed-custom speed fast", "chosen before there was one");
         let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
         assert_eq!((&s["services"], &s["service"]), (&shown, &json!({"work": "mine", "hear": ""})));
         assert!(a.ready(), "whether it wants a key is its own business");

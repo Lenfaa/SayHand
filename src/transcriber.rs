@@ -9,7 +9,7 @@ use crate::ledger::Ledger;
 use crate::log::Log;
 use crate::level_meter::VOICE;
 use crate::hearing::Heard;
-use crate::write_along::Along;
+use crate::write_along::{Along, Writer};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -155,13 +155,20 @@ impl Transcriber {
 
     /// The line on which the words come while they are being said, if there is one.
     fn line(&self, ledger: &Ledger) -> Option<&Along> {
-        let open = self.own.as_ref().and_then(|h| h.open(&self.to.model));
-        (open.is_some() || !self.to.streaming_model.is_empty()).then(|| {
-            self.along.get_or_init(|| match open {
-                Some(o) => Along::over(o, json!({}), self.to.usd_per_hour, self.key.clone(), ledger.clone()),
-                None => Along::new(self.to.clone(), self.key.clone(), ledger.clone()),
-            })
-        })
+        let by = self.writer(ledger)?;
+        Some(self.along.get_or_init(|| Along::new(by)))
+    }
+
+    fn writer(&self, ledger: &Ledger) -> Option<Writer> {
+        match self.own.as_ref().and_then(|h| h.open(&self.to.model)) {
+            Some(line) => Some(Writer { line, more: json!({}), usd_per_hour: self.to.usd_per_hour, key: self.key.clone(), ledger: ledger.clone() }),
+            None => (!self.to.streaming_model.is_empty()).then(|| Writer::new(self.to.clone(), self.key.clone(), ledger.clone())),
+        }
+    }
+
+    /// Whoever takes the sound as it comes, one sentence after another over the same line, and sends the words back while they are being said.
+    pub fn word_by_word(&self, ledger: &Ledger) -> Option<Writer> {
+        self.writer(ledger).filter(|w| !w.line.once() && self.failures.load(Ordering::Relaxed) < HOPELESS)
     }
 
     pub fn api(&self) -> crate::config::Api {
@@ -248,7 +255,7 @@ impl Transcriber {
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
             if let Some(h) = &self.own {
                 let key = self.key.bearer();
-                let asked = crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), sound);
+                let asked = crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), &self.to.languages, sound);
                 return tokio::time::timeout(PATIENCE, asked).await.context("请求超时")?;
             }
             let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body.clone()).send();
@@ -418,6 +425,45 @@ pub mod tests {
         let asked = asked.lock().unwrap();
         assert!(asked.len() == 3 && asked.iter().all(|a| a.path == "/v1/chat/completions" && a.body["model"] == "m1"), "{}", asked.len());
         assert!(asked[0].body["messages"].to_string().contains("input_audio"));
+    }
+
+    #[tokio::test]
+    async fn the_token_plan_hears_in_its_own_way() {
+        use crate::hearing::Way;
+        use crate::wire::tests::service;
+        let (url, asked) = service(|_| (200, "application/json", json!({"output": {"text": "请帮我打开记事本。"}, "usage": {"duration": 1}}).to_string())).await;
+        let d = desk("qwen");
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
+        assert!(t.along(&d.ledger).is_none(), "it writes nothing down before all of it is there");
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "请帮我打开记事本。");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].path, "/api/v1/services/aigc/multimodal-generation/generation");
+        assert!(asked[0].head.contains("content-type: application/json"), "{}", asked[0].head);
+        assert_eq!(asked[0].body["parameters"]["language_hints"], json!(["zh", "en"]), "what is set as likely spoken goes along");
+        assert!(asked[0].body["input"]["messages"][0]["content"][0]["input_audio"]["data"].as_str().unwrap().starts_with("data:audio/wav;base64,"));
+    }
+
+    #[tokio::test]
+    async fn the_token_plan_gets_a_second_chance_and_a_refusal_is_told_without_the_key() {
+        use crate::hearing::Way;
+        use crate::wire::tests::service;
+        let d = desk("qwen-busy");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (url, asked) = service(move |_| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { (503, "text/plain", "busy".into()) } else { (200, "application/json", json!({"output": {"text": "好"}}).to_string()) }
+        })
+        .await;
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &format!("{url}/compatible-mode/v1")), Key::fake("k")).unwrap().by(Some(own));
+        assert_eq!(t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "好");
+        assert_eq!(asked.lock().unwrap().len(), 2, "asked again after the busy answer");
+        let (url, _) = service(|_| (401, "application/json", json!({"error": {"message": "bad key secret-key"}}).to_string())).await;
+        let own = Heard { address: format!("{url}/api/v1/services/aigc/multimodal-generation/generation"), way: Way::QwenNative, ms: 300 };
+        let t = Transcriber::new(to(Api::Custom, &url), Key::fake("secret-key")).unwrap().by(Some(own));
+        let e = format!("{:#}", t.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap_err());
+        assert!(e.contains("401") && e.contains("[key]") && !e.contains("secret-key"), "{e}");
     }
 
     #[tokio::test]

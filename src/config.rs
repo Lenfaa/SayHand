@@ -1,6 +1,7 @@
 use crate::fast::Fast;
+use crate::ways::Ways;
 use crate::key::Key;
-use crate::prompts::{LIVE, read_text};
+use crate::prompts::read_text;
 use crate::services::{Service, place};
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -42,22 +43,6 @@ pub enum Speed {
 
 /// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
 pub type Way = [f64; 3];
-
-/// What the program does differently where one question is asked after the other.
-const ONE_BY_ONE: &str = include_str!("../defaults/one-by-one.toml");
-
-/// How a service that remembers nothing is asked. OpenAI is always asked one question after the other; what is fast there is `tier`.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Pace {
-    /// One question with a picture at a time: before the next one is asked, the one before is given up.
-    Normal,
-    /// Each goes out twice, and a new picture is asked about while the question about the old one is still open. The quickest answer counts.
-    Fast,
-}
-
-/// Without a question at the side that makes up for having looked too early, it is better to wait a little longer after a step.
-const FIRST_LOOK: Duration = Duration::from_millis(800);
 
 /// The two values of `tier` that OpenAI's window offers.
 pub const FAST: &str = "fast";
@@ -118,7 +103,7 @@ section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String 
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), session: bool = true, film: bool = true, ultra: bool = false, guess: bool = true, guess_on: bool = false, stay_large: u32 = 2, afresh: bool = true, way: String = String::new(), max_parallel: usize = 1, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -203,14 +188,14 @@ lines!(ProviderLines {
     /// Only in files of an earlier version. It means nothing any more.
     #[allow(dead_code)]
     preset: String,
+    /// The same: how long it thought before the first step of a task that needed a plan.
+    #[allow(dead_code)]
+    think: String,
     auth: AuthMode,
     model: String,
     effort: String,
-    think: String,
     tier: String,
-    speed: Pace,
     small_height: u32,
-    halves: bool,
     quarters: bool,
     by_words: bool,
     show_press: bool,
@@ -218,9 +203,6 @@ lines!(ProviderLines {
     second_look_times: usize,
     precise: bool,
     red_cross: bool,
-    ahead: bool,
-    twice: bool,
-    plain_after_ms: u64,
     keep_tokens: u64,
     url: String,
     key_env: String,
@@ -249,13 +231,9 @@ pub struct Provider {
     pub auth: AuthMode,
     pub model: String,
     pub effort: String,
-    pub think: String,
     /// Empty: there is nothing to choose.
     pub tier: String,
-    pub pace: Pace,
     pub small_height: u32,
-    /// Both halves of the screen go along with every picture, larger.
-    pub halves: bool,
     /// Four parts of the screen that overlap go along with every picture, as clear as the screen is, and a press may be told on one of them.
     /// Not where the whole picture is as clear. Never with OpenAI.
     pub quarters: bool,
@@ -272,27 +250,22 @@ pub struct Provider {
     pub precise: bool,
     /// On the picture for the model a small red cross marks the last press if that may have missed. Never with OpenAI.
     pub red_cross: bool,
-    /// Think about the first step while somebody still has to say whether the words are enough to begin with, or were meant for us.
-    pub ahead: bool,
-    /// Every question about the screen is asked twice at the same time, and the quicker answer counts. Never with OpenAI.
-    pub twice: bool,
-    /// If nothing has come of a question after so long, because it thinks, it is asked again without thinking; 0: never. Only with DeepSeek:
-    /// OpenAI would have to read the conversation anew.
-    pub plain_after_ms: u64,
     pub keep_tokens: u64,
     pub url: String,
     /// The environment variable the key is in.
     pub key_env: String,
-    /// The model that listens all the time. Empty: the microphone is only open while the user holds a key. The name of an ear: it is always
-    /// open, but without such a model, see `hears_all`. This and the next one follow from `Config::ear`.
+    /// Who writes down what an open microphone hears: the name of an ear, or the model of GPT Live. Empty: the microphone is only open while the
+    /// user holds a key. This and the next one follow from `Config::ear`.
     pub live: String,
-    /// Who writes down what is said, unless `live` is a model that listens by itself.
+    /// Who writes down what is said, unless GPT Live does.
     pub transcribe: String,
     pub price: Price,
     /// The strict address has turned us down, and the usual one has not.
     pub loose: Arc<AtomicBool>,
     /// Whether the fast tier can be had with this key. A plan has its own.
     pub fast: Arc<Fast>,
+    /// Which way to the model is a quick one.
+    pub ways: Arc<Ways>,
 }
 
 /// Where a part of an API is, whether the address was written with a slash at its end or not.
@@ -306,17 +279,17 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, quarters: false, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
-                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), tier: s("fast"), small_height: 600, quarters: false, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, keep_tokens: 32_000,
+                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, quarters: false, by_words: true, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
-                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), tier: String::new(), small_height: 0, quarters: false, by_words: true, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 48_000,
+                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
             },
             // where it is and what it is called has to be entered
             Api::Custom => Self {
-                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, quarters: false, by_words: true, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
-                url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
+                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), tier: String::new(), small_height: 0, quarters: false, by_words: true, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 24_000,
+                url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
             },
         }
     }
@@ -325,9 +298,9 @@ impl Provider {
         at(&self.url, path)
     }
 
-    /// Every question is paid for with the whole conversation, and the user wants no more than one of them at a time.
-    pub fn one_by_one(&self) -> bool {
-        self.api != Api::OpenAi && self.pace == Pace::Normal
+    /// Whether the service keeps the conversation as long as the connection lives. Any other gets all of it with every question.
+    pub fn remembers(&self) -> bool {
+        self.api == Api::OpenAi
     }
 
     /// The address at which DeepSeek keeps to the functions as they are described; at the usual one it is free to write something else. There is
@@ -354,18 +327,14 @@ impl Default for Provider {
     }
 }
 
-section!(LiveLines { model: String = GPT_LIVE.into(), watch: bool = false, decide: String = "gpt-6-luna".into(), gate: f64 = 0.6, deepseek_gate: f64 = 0.5, act_gate: f64 = 0.3, open_apps: bool = false, open_gate: f64 = 0.8, ask_every_ms: u64 = 1000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
+section!(LiveLines { model: String = GPT_LIVE.into(), ask_every_ms: u64 = 2000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
 
-/// How the model that listens is reached, and what it does.
-#[derive(Clone, Debug, Default)]
+/// How GPT Live is reached, which writes along.
+#[derive(Clone, Debug)]
 pub struct Live {
     pub model: String,
-    pub watch: bool,
-    pub decide: String,
     pub url: String,
     pub key_env: String,
-    /// The programs it is asked about after every piece of speech: which of them is to be opened now? Empty: it is not asked.
-    pub apps: std::sync::Arc<Vec<String>>,
 }
 
 lines!(TranscribeLines { model: String, streaming_model: String, streaming_delay: String, url: String, key_env: String, languages: Vec<String>, keywords: Vec<String>, usd_per_hour: f64, streaming_usd_per_hour: f64, service: String });
@@ -528,22 +497,11 @@ impl Config {
         c.or_else(|e| bail!("{}\n{}", path.display(), e.trim_end()))
     }
 
-    /// What the file leaves open is as the program is delivered, which is not in everything the same for every provider.
     fn parse(text: &str, provider: Option<&str>) -> Result<Self, String> {
-        // on its own first: only then a mistake is reported with its line
         let mut c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         if let Some(p) = provider {
             c.model.provider = p.into();
         }
-        // a provider that does not exist is reported later
-        if !c.named(&c.model.provider).is_ok_and(|p| p.pace == Pace::Normal) {
-            return Ok(c);
-        }
-        let (mut all, more): (Table, Table) = (toml::from_str(text).map_err(|e| e.to_string())?, toml::from_str(ONE_BY_ONE).map_err(|e| e.to_string())?);
-        fill(&mut all, &more);
-        let name = std::mem::take(&mut c.model.provider);
-        c = all.try_into().map_err(|e: toml::de::Error| e.to_string())?;
-        c.model.provider = name;
         Ok(c)
     }
 
@@ -553,6 +511,7 @@ impl Config {
         self.gather();
         self.provider = self.named(&self.model.provider)?;
         self.provider.auth = auth.unwrap_or(self.provider.auth);
+        self.hurry();
         let p = &self.provider;
         let ear = match self.hear.by.as_deref().map(str::trim) {
             Some(by) if by.eq_ignore_ascii_case(NOBODY) => None,
@@ -575,6 +534,8 @@ impl Config {
         self.ear = ear;
         let p = &mut self.provider;
         p.live = match ear {
+            // without GPT Live the other one writes along
+            Some(e @ Ear::OpenAi) if always && self.live.model.trim().is_empty() => e.name().into(),
             Some(Ear::OpenAi) if always && (p.live.is_empty() || Ear::named(&p.live).is_some()) => self.live.model.clone(),
             Some(Ear::OpenAi) if always => std::mem::take(&mut p.live),
             Some(e) if always => e.name().into(),
@@ -593,12 +554,7 @@ impl Config {
         self.hear.always.unwrap_or(!self.provider.live.is_empty())
     }
 
-    /// The speed that is written down for one of these, or else the usual one, whether it can be used yet or not.
-    pub fn pace_of(&self, name: &str, api: Api) -> Pace {
-        self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).and_then(|(_, l)| l.speed).unwrap_or(Provider::of(api).pace)
-    }
-
-    /// Whether every press is to be checked with it, in the same way.
+    /// Whether every press is to be checked with one of these, or else as it is delivered, whether it can be used yet or not.
     pub fn precise(&self, name: &str, api: Api) -> bool {
         self.providers.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).and_then(|(_, l)| l.precise).unwrap_or(Provider::of(api).precise)
     }
@@ -622,14 +578,9 @@ impl Config {
         if let Some(s) = self.service(&format!("provider.{name}"), l.service.as_deref().filter(|_| api == Api::Custom))? {
             (l.url, l.model, l.key_env) = (Some(s.url), Some(s.model), Some(s.key_env));
         }
-        if api == Api::OpenAi && l.speed.is_some() {
-            return Err(format!("[provider.{name}] speed 不用于 {OPENAI}，快慢用 tier = \"{FAST}\" 或 \"{STANDARD}\""));
-        }
-        let pace = l.speed.unwrap_or(base.pace);
-        let fast = pace == Pace::Fast;
         // somebody may have called theirs "custom" before there was one here
         let own = Api::named(name).is_none_or(|a| a == Api::Custom);
-        if own && (name.eq_ignore_ascii_case(LIVE) || name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '.'])) {
+        if own && (name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '.'])) {
             return Err(format!("[provider.{name}]：名称不能用作文件夹名（对应 prompts/<name>/）"));
         }
         Ok(Provider {
@@ -638,11 +589,8 @@ impl Config {
             auth: l.auth.unwrap_or(base.auth),
             model: l.model.unwrap_or(base.model),
             effort: l.effort.unwrap_or(base.effort),
-            think: l.think.unwrap_or(base.think),
             tier: l.tier.unwrap_or(base.tier),
-            pace,
             small_height: l.small_height.unwrap_or(base.small_height),
-            halves: l.halves.unwrap_or(base.halves),
             quarters: l.quarters.unwrap_or(base.quarters) && api != Api::OpenAi,
             by_words: l.by_words.unwrap_or(base.by_words) && api != Api::OpenAi,
             show_press: l.show_press.unwrap_or(base.show_press),
@@ -650,9 +598,6 @@ impl Config {
             second_look_times: l.second_look_times.unwrap_or(base.second_look_times),
             precise: l.precise.unwrap_or(base.precise) && api != Api::OpenAi,
             red_cross: l.red_cross.unwrap_or(base.red_cross) && api != Api::OpenAi,
-            ahead: l.ahead.unwrap_or(fast) && api == Api::DeepSeek,
-            twice: l.twice.unwrap_or(fast) && api != Api::OpenAi,
-            plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(if fast { base.plain_after_ms } else { 0 }) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -661,6 +606,7 @@ impl Config {
             price: l.price.unwrap_or(base.price),
             loose: base.loose,
             fast: base.fast,
+            ways: base.ways,
         })
     }
 
@@ -671,6 +617,39 @@ impl Config {
         self.provider.api == Api::OpenAi
     }
 
+    /// Everything is done for the shortest time, see `guessing`.
+    pub fn ultra(&self) -> bool {
+        self.model.ultra && self.provider.api == Api::OpenAi
+    }
+
+    /// After a picture in full size the model has asked for, so many more are sent like that without being asked for.
+    pub fn stays_large(&self) -> u32 {
+        if self.ultra() { self.model.stay_large } else { 0 }
+    }
+
+    /// With `ultra` whatever has been left as the program is delivered becomes quicker; what the user has chosen stays.
+    fn hurry(&mut self) {
+        if !self.ultra() {
+            return;
+        }
+        fn instead<T: PartialEq>(now: &mut T, delivered: T, quick: T) {
+            if *now == delivered {
+                *now = quick;
+            }
+        }
+        let (mouse, screen) = (Mouse::default(), Screen::default());
+        instead(&mut self.mouse.fast_ms, mouse.fast_ms, [80.0, 110.0, 200.0]);
+        instead(&mut self.mouse.in_a_row_ms, mouse.in_a_row_ms, [60.0, 90.0, 160.0]);
+        instead(&mut self.screen.quiet_ms, screen.quiet_ms, 100);
+        // every answer takes longer with a longer conversation; with 9000 it forgets what it has read
+        instead(&mut self.provider.keep_tokens, 32000, 20000);
+    }
+
+    /// The quickest way to the model is looked for, see `ways`.
+    pub fn looks_for_a_way(&self) -> bool {
+        self.ultra() && self.model.way == "auto"
+    }
+
     /// What a step opens or loads is looked at early. DeepSeek waits in a way of its own.
     pub fn looks_early(&self) -> bool {
         self.provider.api == Api::OpenAi
@@ -679,38 +658,22 @@ impl Config {
     /// So long it may take after a step that opens or loads something until the first change is to be seen. What comes later than that is noticed
     /// all the same, and asked about anew. None: as long as the model has been told.
     pub fn first_look(&self) -> Option<Duration> {
-        let soon = Duration::from_millis(self.screen.first_change_ms);
-        match self.provider.api {
-            Api::OpenAi => None,
-            _ if self.provider.one_by_one() => Some(soon.max(FIRST_LOOK)),
-            _ => Some(soon),
-        }
+        (!self.looks_early()).then(|| Duration::from_millis(self.screen.first_change_ms))
     }
 
-    /// The microphone is always open, and what is said is written down by the transcription service at every pause.
-    pub fn hears_all(&self) -> bool {
-        Ear::named(&self.provider.live).is_some_and(|e| e != Ear::OpenAi)
-    }
-
-    /// Every sentence comes as a whole and is meant for us: with a key held, or typed.
+    /// Every sentence comes as a whole and is meant for us: with a key held, or typed. Otherwise the microphone is always open.
     pub fn whole(&self) -> bool {
         self.provider.live.is_empty()
     }
 
-    /// The always-on speech model, if there is to be one. It is OpenAI's, whoever the provider is.
+    /// GPT Live, if it is what writes down all that an open microphone hears. It is OpenAI's, whoever the provider is.
     pub fn duplex(&self) -> Option<Live> {
-        if self.hears_all() {
-            return None;
-        }
-        let l = &self.live;
+        let (l, by) = (&self.live, &self.provider.live);
         let home = if self.provider.api == Api::OpenAi { self.provider.clone() } else { self.named(OPENAI).unwrap_or_default() };
-        (!self.provider.live.is_empty()).then(|| Live {
-            model: self.provider.live.clone(),
-            watch: l.watch,
-            decide: l.decide.clone(),
+        (!by.is_empty() && Ear::named(by).is_none()).then(|| Live {
+            model: by.clone(),
             url: l.url.clone().unwrap_or(home.url),
             key_env: l.key_env.clone().unwrap_or(home.key_env),
-            apps: Default::default(),
         })
     }
 
@@ -794,8 +757,8 @@ impl Config {
         if b.api == Api::DeepSeek && !b.tier.is_empty() {
             return Err(format!("{section} tier 只用于 {OPENAI}"));
         }
-        if b.api == Api::OpenAi && (b.halves || b.show_press) {
-            return Err(format!("{section} halves 和 show_press 只用于 {DEEPSEEK}"));
+        if b.api == Api::OpenAi && b.show_press {
+            return Err(format!("{section} show_press 只用于 {DEEPSEEK}"));
         }
         if !(1..=5).contains(&b.second_look_times) {
             return Err(format!("{section} second_look_times 取值范围为 1–5，当前为 {}", b.second_look_times));
@@ -832,11 +795,6 @@ impl Config {
         if b.small_height != 0 && !(300..=1080).contains(&b.small_height) {
             return Err(format!("{section} small_height 应为 0 或 300–1080，当前为 {}", b.small_height));
         }
-        for (name, v) in [("gate", self.live.gate), ("deepseek_gate", self.live.deepseek_gate), ("act_gate", self.live.act_gate)] {
-            if !(0.0..=1.0).contains(&v) {
-                return Err(format!("[live] {name} 取值范围为 0–1，当前为 {v}"));
-            }
-        }
         if self.live.ask_every_ms != 0 && !(500..=60_000).contains(&self.live.ask_every_ms) {
             return Err(format!("[live] ask_every_ms 应为 0 或 500–60000，当前为 {}", self.live.ask_every_ms));
         }
@@ -855,17 +813,6 @@ impl Config {
             return Err(format!("[hotkeys] talk = \"{}\" 不可用：需为不产生输入的单个键，例如 \"f8\"、\"right_ctrl\"、\"mouse4\"", k.talk));
         }
         Ok(())
-    }
-}
-
-/// Take from `more` what `own` does not say.
-fn fill(own: &mut Table, more: &Table) {
-    for (k, v) in more {
-        match (own.get_mut(k), v) {
-            (Some(Value::Table(o)), Value::Table(m)) => fill(o, m),
-            (Some(_), _) => {}
-            (None, _) => drop(own.insert(k.clone(), v.clone())),
-        }
     }
 }
 
@@ -934,10 +881,12 @@ fn own_lines(text: &str) -> serde_json::Map<String, serde_json::Value> {
 pub fn renew(own: &str, old: &str, new: &str) -> String {
     let (before, now, lines) = (entries(old), entries(new), new.lines().collect::<Vec<_>>());
     let mut text: Vec<String> = own.lines().map(String::from).collect();
+    // the providers the user has named themselves are in no delivered file, so what is known about one of them is known about all
+    let knows = |all: &[Entry], e: &Entry| e.path.len() == 3 && e.path[0] == "provider" && all.iter().any(|a| a.path.len() == 3 && a.path[0] == "provider" && a.path[2] == e.path[2]);
     for e in entries(own).into_iter().filter(|e| e.on) {
         let to = now.iter().find(|n| n.path == e.path);
         let untouched = before.iter().any(|b| b.on && b.path == e.path && b.value == e.value);
-        let gone = to.is_none() && before.iter().any(|b| b.path == e.path);
+        let gone = to.is_none() && (before.iter().any(|b| b.path == e.path) || knows(&before, &e) && !knows(&now, &e));
         if (untouched || gone) && !to.is_some_and(|n| n.on && n.value == e.value) {
             text[e.line] = to.map_or_else(|| format!("# {}", text[e.line]), |n| lines[n.line].into());
         }
@@ -1042,7 +991,7 @@ mod tests {
         for provider in [OPENAI, DEEPSEEK] {
             let file = Config::parse(text, Some(provider)).unwrap().settle(None).unwrap();
             let bare = read(&format!("[model]\nprovider = \"{provider}\"")).unwrap();
-            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", (&c.app, &c.memory), (c.ear, c.always(), &c.live.model), c.provider, c.duplex(), (c.live.gate, c.live.deepseek_gate, c.live.act_gate, c.live.ask_every_ms, c.live.pause_ms, c.live.open_task, c.live.task_talk_s, c.live.task_quiet_s), c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
+            let all = |c: &Config| format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", (&c.app, &c.memory), (c.ear, c.always(), &c.live.model), c.provider, c.duplex(), (c.live.ask_every_ms, c.live.pause_ms, c.live.open_task, c.live.task_talk_s, c.live.task_quiet_s), c.model, c.hotkeys, c.mouse, c.screen, c.session, c.audio, (&c.budget, &c.log));
             assert_eq!(all(&file), all(&bare));
             let (mut a, b) = (file.transcriber().unwrap().unwrap(), bare.transcriber().unwrap().unwrap());
             if provider == OPENAI {
@@ -1053,22 +1002,24 @@ mod tests {
         assert_eq!(format!("{:?}", read("").unwrap().provider), format!("{:?}", Config::default().provider));
     }
 
+    /// How often, how many at a time and how early is the same for everybody. What differs between them is what they are, or makes them hit.
     #[test]
-    fn openai_is_asked_less_often_and_what_the_user_wrote_wins() {
-        let values = |c: &Config| (c.model.quick, c.model.film, c.model.max_parallel, c.live.act_gate, c.live.ask_every_ms);
-        let (often, seldom) = ((true, true, 3, 0.3, 1000), (false, true, 1, 0.6, 2000));
-        let c = read("").unwrap();
-        assert_eq!((values(&c), c.provider.tier.as_str(), c.live.pause_ms), (seldom, FAST, 700), "and nothing else");
-        let c = read("[model]\nprovider = \"deepseek\"").unwrap();
-        assert!(values(&c) == often && c.provider.twice && c.provider.effort == "none");
-        // the others have two speeds, and the calm one asks as OpenAI is asked
-        let of = |c: &Config| (c.provider.pace, c.provider.twice, c.provider.ahead, c.provider.plain_after_ms, c.first_look().map(|d| d.as_millis()));
-        let (fast, normal) = ((Pace::Fast, true, true, 4000, Some(350)), (Pace::Normal, false, false, 0, Some(800)));
-        assert_eq!(of(&c), fast);
-        let calm = "[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nspeed = \"normal\"";
-        let c = read(calm).unwrap();
-        assert_eq!((values(&c), of(&c)), (seldom, normal));
-        assert!(c.provider.second_look && c.provider.show_press && c.provider.one_by_one(), "what makes it more exact stays");
+    fn everybody_is_asked_in_the_same_way() {
+        let values = |c: &Config| (c.model.film, c.model.max_parallel, c.model.afresh, c.live.ask_every_ms, c.live.pause_ms, c.screen.quiet_ms);
+        let all = [
+            "",
+            "[model]\nprovider = \"deepseek\"",
+            "[model]\nprovider = \"custom\"\n[provider.custom]\nurl = \"https://example.com/v1\"\nmodel = \"m\"",
+            "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"",
+        ]
+        .map(|t| read(t).unwrap());
+        assert!(all.iter().all(|c| values(c) == (true, 1, true, 2000, 700, 150) && c.provider.effort == "none"));
+        assert_eq!(all.each_ref().map(|c| c.provider.remembers()), [true, false, false, true]);
+        assert_eq!(all.each_ref().map(|c| c.first_look().map(|d| d.as_millis())), [None, Some(350), Some(350), None], "whoever is told how long to wait has a longer patience of its own");
+        assert_eq!((all[0].provider.tier.as_str(), all[3].provider.name.as_str()), (FAST, "cheap"));
+        // the command line may name another
+        let cheap = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"";
+        assert_eq!(Config::parse(cheap, Some("openai")).unwrap().settle(None).unwrap().provider.name, "openai");
         for (name, can) in [(OPENAI, false), (DEEPSEEK, true), (CUSTOM, true)] {
             let c = read(&format!("[provider.{name}]\nprecise = true")).unwrap();
             assert!(!Provider::of(Api::named(name).unwrap()).precise && c.named(name).unwrap().precise == can, "{name}");
@@ -1076,61 +1027,36 @@ mod tests {
             let of = |text: &str| read(&format!("[provider.{name}]\n{text}")).unwrap().named(name).map(|p| (p.by_words, p.quarters)).unwrap();
             assert_eq!([of(""), of("by_words = false"), of("by_words = true\nquarters = true")], [(can, false), (false, false), (can, can)], "{name}");
         }
-        let c = read(&format!("{calm}\ntwice = true\nplain_after_ms = 3000\n[live]\nask_every_ms = 1500")).unwrap();
-        assert_eq!((c.provider.twice, c.provider.plain_after_ms, c.live.ask_every_ms, c.model.max_parallel), (true, 3000, 1500, 1), "what is written down wins");
-        let c = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntwice = false").unwrap();
-        assert_eq!((values(&c), of(&c)), (often, (Pace::Fast, false, true, 4000, Some(350))), "as somebody has it who wanted to save");
-        let own = |more: &str| read(&format!("[model]\nprovider = \"custom\"\n[provider.custom]\nurl = \"https://example.com/v1\"\nmodel = \"m\"\n{more}")).unwrap();
-        // nobody knows what a service of the user's own takes for a question, or how many it answers at a time
-        let c = own("");
-        assert_eq!((values(&c), of(&c)), (seldom, normal));
-        let c = own("speed = \"fast\"");
-        assert_eq!((values(&c), of(&c)), (often, (Pace::Fast, true, false, 0, Some(350))), "there is nobody who could judge ahead of time");
-        let c = read("").unwrap();
-        assert!(c.first_look().is_none() && !c.provider.one_by_one() && !c.provider.twice);
-        // also when it says what the others have
-        let own = read("[model]\nmax_parallel = 3\n[live]\nact_gate = 0.45").unwrap();
-        assert_eq!(values(&own), (false, true, 3, 0.45, 2000));
-        // one that speaks the same protocol is asked in the same way, and the command line may name another
-        let cheap = "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"";
-        let c = read(cheap).unwrap();
-        assert_eq!((values(&c), c.provider.name.as_str()), (seldom, "cheap"));
-        assert_eq!(Config::parse(cheap, Some("openai")).unwrap().settle(None).unwrap().provider.name, "openai");
-        // the presets of an earlier version mean nothing any more: with either of them it is asked as it is now
+        // the presets of an earlier version mean nothing any more
         for old in ["fast", "normal"] {
-            let c = read(&format!("[provider.openai]\npreset = \"{old}\"")).unwrap();
-            assert_eq!((values(&c), c.provider.tier.as_str()), (seldom, FAST));
+            assert_eq!(read(&format!("[provider.openai]\npreset = \"{old}\"")).unwrap().provider.tier, FAST);
+        }
+        // nor does it stop to make a plan any more, and a file that says how is no mistake
+        for service in ["openai", "deepseek", "custom"] {
+            Config::parse(&format!("[provider.{service}]\nthink = \"none\""), None).unwrap();
         }
     }
 
-    /// What depends on the speed must not be on in the delivered file, or it would not; and the file says both values.
+    /// Whoever comes from v0.2.0 has lines in the file that nobody reads any more, whether they had changed them or not.
     #[test]
-    fn the_delivered_file_leaves_open_what_depends_on_the_speed() {
-        let text = include_str!("../defaults/settings.toml");
-        let (all, lines) = (entries(text), text.lines().collect::<Vec<_>>());
-        let made = |text: &str| format!("{:?}", read(&with_line(text, "model", "provider", "\"deepseek\"").unwrap()).unwrap());
-        let mut n = 0;
-        for e in entries(ONE_BY_ONE) {
-            let there = all.iter().find(|a| a.path == e.path).unwrap_or_else(|| panic!("{:?} is not in the file", e.path));
-            assert!(!there.on && there.value != e.value, "{:?}", e.path);
-            assert!(lines[there.line].contains(&format!("openai: {}.", e.value)), "{}", lines[there.line]);
-            // and without the "# " it is what the others have
-            let on = text.replace(lines[there.line], &lines[there.line][2..]);
-            assert_eq!(made(&on), made(text));
-            n += 1;
+    fn what_is_gone_does_not_stand_in_the_way() {
+        let new = include_str!("../defaults/settings.toml");
+        let put = |text: &str, lines: &[(&str, &str, &str)]| lines.iter().fold(text.to_string(), |t, (section, key, value)| with_line(&t, section, key, value).unwrap());
+        for (old, lines) in [
+            (include_str!("../testdata/settings-v0.2.0.toml"), [("provider.deepseek", "twice", "false"), ("model", "quick", "false"), ("model", "provider", "\"deepseek\"")]),
+            // the settings window has written it for a service of the user's own, and somebody may have a provider the program does not know
+            (include_str!("../testdata/settings-v0.3.0.toml"), [("provider.custom", "speed", "\"fast\""), ("provider.cheap", "twice", "true"), ("live", "deepseek_gate", "0.7")]),
+        ] {
+            let own = put(old, &lines);
+            assert!(read(old).is_err() && read(&own).is_err(), "or this shows nothing");
+            for own in [old, &own] {
+                read(&renew(own, old, new)).unwrap();
+            }
         }
-        assert!(n >= 4, "{n}");
-        for (key, calm) in [("twice", "false"), ("ahead", "false"), ("plain_after_ms", "0")] {
-            let there = all.iter().find(|a| a.path == ["provider", DEEPSEEK, key]).unwrap();
-            assert!(!there.on && lines[there.line].contains(&format!("normal: {calm}.")), "{}", lines[there.line]);
-            let works = |text: &str| format!("{:?}", read(&with_line(text, "model", "provider", "\"deepseek\"").unwrap()).unwrap().provider);
-            assert_eq!(works(&text.replace(lines[there.line], &lines[there.line][2..])), works(text));
-        }
-        // whoever has the file of v0.2.0 and never touched these lines has both speeds to choose from
-        let old = include_str!("../testdata/settings-v0.2.0.toml");
-        let now = with_line(&renew(old, old, text), "model", "provider", "\"deepseek\"").unwrap();
-        let calm = read(&with_line(&now, "provider.deepseek", "speed", "\"normal\"").unwrap()).unwrap();
-        assert!(!calm.provider.twice && !calm.provider.ahead && calm.model.max_parallel == 1);
+        // what is still known stays, whoever it belongs to
+        let old = include_str!("../testdata/settings-v0.3.0.toml");
+        let own = put(old, &[("provider.cheap", "effort", "\"low\""), ("provider.cheap", "api", "\"deepseek\"")]);
+        assert_eq!(read(&renew(&own, old, new)).unwrap().named("cheap").unwrap().effort, "low");
     }
 
     #[test]
@@ -1264,14 +1190,14 @@ mod tests {
     #[test]
     fn deepseek_listens_with_or_without_a_key_held() {
         let with = |live: &str| read(&format!("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nlive = \"{live}\""));
-        let how = |c: Config| (c.whole(), c.hears_all(), c.duplex().map(|l| l.model));
-        assert_eq!(how(read("[model]\nprovider = \"deepseek\"").unwrap()), (true, false, None), "as delivered");
-        assert_eq!(how(with("").unwrap()), (true, false, None));
+        let how = |c: Config| (c.whole(), c.duplex().map(|l| l.model));
+        assert_eq!(how(read("[model]\nprovider = \"deepseek\"").unwrap()), (true, None), "as delivered");
+        assert_eq!(how(with("").unwrap()), (true, None));
         for name in ["deepseek", " DeepSeek "] {
-            assert_eq!(how(with(name).unwrap()), (false, true, None), "nothing of OpenAI is needed");
+            assert_eq!(how(with(name).unwrap()), (false, None), "nothing of OpenAI is needed");
         }
-        assert_eq!(how(with("gpt-live-1.2").unwrap()), (false, false, Some("gpt-live-1.2".into())));
-        assert_eq!(how(read("[provider.openai]\nlive = \"deepseek\"").unwrap()), (false, true, None), "whoever does the work");
+        assert_eq!(how(with("gpt-live-1.2").unwrap()), (false, Some("gpt-live-1.2".into())));
+        assert_eq!(how(read("[provider.openai]\nlive = \"deepseek\"").unwrap()), (false, None), "whoever does the work");
     }
 
     #[test]
@@ -1329,7 +1255,6 @@ mod tests {
             ("[provider.openai]\nkey_env = \"sk-abc\"", "key_env"),
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntier = \"fast\"", "tier"),
             ("[provider.openai]\nspeed = \"fast\"", "tier"),
-            ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nspeed = \"slow\"", "normal"),
             ("[transcribe.other]\nmodel = \"a\"", "other"),
             ("[hear]\nby = \"gpt\"", "gpt"),
             ("[mouse]\nsize = 500", "12–64"),
@@ -1353,6 +1278,23 @@ mod tests {
         assert_eq!(Config::load(&path, None, Some(AuthMode::Chatgpt)).unwrap().provider.auth, AuthMode::Chatgpt);
         assert!(Config::load(&path, Some("deepseek"), Some(AuthMode::Chatgpt)).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ultra_hurries_where_the_user_has_chosen_nothing() {
+        let with = |text: &str| Config::parse(text, None).and_then(|c| c.settle(None)).unwrap();
+        let is = |c: &Config| (c.mouse.fast_ms, c.mouse.in_a_row_ms, c.screen.quiet_ms, c.provider.keep_tokens);
+        let (calm, quick) = (([180.0, 260.0, 520.0], [110.0, 170.0, 320.0], 150, 32000), ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0], 100, 20000));
+        assert_eq!((is(&with("")), is(&Config::delivered())), (calm, calm));
+        assert_eq!(is(&with("[model]\nultra = true")), quick);
+        // the file that comes with the program has every value in it
+        assert_eq!(is(&with(&include_str!("../defaults/settings.toml").replace("ultra = false", "ultra = true"))), quick);
+        let own = with("[model]\nultra = true\n[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
+        assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
+        assert!(!with("[model]\nultra = true").looks_for_a_way());
+        // others are not touched
+        let other = "[model]\nprovider = \"deepseek\"\n";
+        assert_eq!(is(&with(&format!("{other}ultra = true"))), is(&with(other)));
     }
 
     #[test]

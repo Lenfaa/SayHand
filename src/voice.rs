@@ -9,6 +9,8 @@ use std::time::Duration;
 pub const LENGTH: Duration = Duration::from_millis(1000 * CHUNK as u64 / RATE as u64);
 /// So long a quiet place may be the end already. What was said is worth writing down then; if it was not the end, little is lost.
 const TRY: usize = 4;
+/// The same for whoever writes along: a fifth of a second. If it was no pause, what follows is only a sentence of its own.
+const TRY_ALONG: usize = 5;
 /// From this length on it is a pause.
 const PAUSE: usize = 9;
 /// The same where it is not quiet, because keys are pressed or somebody breathes: only no voice is heard any more. An "s" is shorter.
@@ -66,6 +68,8 @@ struct Talk {
 pub struct Gate {
     /// The user holds a key, so all of it is for us: nothing is left out as noise.
     held: bool,
+    /// All of it is sent on while it is being said.
+    along: bool,
     recent: VecDeque<f32>,
     measured: usize,
     room: f32,
@@ -101,6 +105,21 @@ impl Gate {
     /// For what is said while a key is held.
     pub fn held() -> Self {
         Self { held: true, ..Self::default() }
+    }
+
+    /// For whoever writes down what is said while it is being said.
+    pub fn along() -> Self {
+        Self { along: true, ..Self::default() }
+    }
+
+    /// What is being said, with a little from before.
+    pub fn sound(&self) -> &[i16] {
+        &self.sound
+    }
+
+    /// So many pieces ago it became quiet.
+    pub fn quiet(&self) -> usize {
+        self.talk.as_ref().map_or(0, |t| t.quiet)
     }
 
     /// The next 40 ms.
@@ -152,9 +171,10 @@ impl Gate {
             t.long = 0;
         }
         let over = over && (spoken || !self.held);
-        if spoken && !t.tried && (quiet >= TRY || mute >= TRY_NOISY || over) {
+        let first = if self.along { TRY_ALONG } else { TRY };
+        if spoken && !t.tried && (quiet >= first || mute >= TRY_NOISY || over) {
             t.tried = true;
-            out.push(Cut::Try(self.sound.clone(), if quiet >= TRY { quiet } else { mute }));
+            out.push(Cut::Try(self.sound.clone(), if quiet >= first { quiet } else { mute }));
         }
         if over {
             if spoken {

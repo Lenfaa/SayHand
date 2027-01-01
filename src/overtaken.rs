@@ -24,7 +24,7 @@ impl Agent {
 
     /// There is only one lane, and somebody is still being answered on it.
     pub(super) fn lane_taken(&self) -> bool {
-        self.one_lane() && (!self.tails.is_empty() || self.flights.values().any(|f| !f.quick && f.abort.is_none()))
+        self.one_lane() && (!self.tails.is_empty() || self.flights.values().any(|f| f.abort.is_none()))
     }
 
     /// Nobody waits for this answer any more, but the conversation may go on from it. `why`: for the log.
@@ -35,7 +35,7 @@ impl Agent {
             self.log.ev("called_off", json!({"id": id, "for": why, "ms": f.t0.elapsed().as_millis() as u64}));
             return;
         }
-        if f.abort.is_some() || f.quick {
+        if f.abort.is_some() {
             return;
         }
         self.gone.insert(id, why);
@@ -46,8 +46,7 @@ impl Agent {
 
     /// The answers that are waited for can still be given up: nothing has come of any of them yet.
     fn nothing_yet(&self) -> bool {
-        let mut open = self.flights.values().filter(|f| !f.quick).peekable();
-        open.peek().is_some() && open.all(|f| !(f.got || f.used || f.won || f.ahead.is_some() || f.unsure.is_some()))
+        !self.flights.is_empty() && self.flights.values().all(|f| !(f.got || f.used || f.won))
     }
 
     /// A look at our own marks is nothing the user is waiting for. The next question brings the marks along, so it takes the place of the look.
@@ -59,7 +58,7 @@ impl Agent {
     /// Something is to be asked while the answer to another question is still on its way. True: that one was only about our marks, and it was
     /// given up.
     pub(super) fn give_way(&mut self, why: &'static str) -> bool {
-        let only_looks = self.nothing_yet() && self.flights.values().all(|f| f.quick || self.can_wait(f.why));
+        let only_looks = self.nothing_yet() && self.flights.values().all(|f| self.can_wait(f.why));
         if !only_looks || self.acting.is_some() || after_marks(why) || self.picture().is_none() {
             return false;
         }
@@ -67,7 +66,7 @@ impl Agent {
             // nobody has looked, so there is one look more left
             self.tidy.0 = (self.tidy.0 + 1).min(TIDY_AFTER.len());
         }
-        self.drop_for(CHECK, |f| !f.quick);
+        self.drop_for(CHECK, |_| true);
         true
     }
 
@@ -97,6 +96,7 @@ impl Agent {
                     self.line_failed();
                 }
             }
+            ModelEv::Ready(then) => self.is_ready(id, then),
             _ => {}
         }
     }

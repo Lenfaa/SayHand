@@ -11,18 +11,14 @@ pub const GUIDES: [Text; 2] = [("设置说明.md", include_str!("../defaults/设
 const PROMPTS: &str = "prompts";
 const ORIGINALS: &str = "defaults";
 
-/// The folder with what the model that listens is told. Every provider has one of its own name.
-pub const LIVE: &str = "live";
-
 type Text = (&'static str, &'static str);
 
 macro_rules! originals {
     ($folder:literal: $($name:literal),*) => { [$(($name, include_str!(concat!("../defaults/prompts/", $folder, "/", $name)))),*] };
 }
 
-const FOR_OPENAI: [Text; 4] = originals!["openai": "system.md", "quick.md", "tools.toml", "notes.toml"];
-const FOR_DEEPSEEK: [Text; 4] = originals!["deepseek": "system.md", "quick.md", "tools.toml", "notes.toml"];
-const FOR_LIVE: [Text; 3] = originals!["live": "watch.md", "listen.md", "questions.toml"];
+const FOR_OPENAI: [Text; 3] = originals!["openai": "system.md", "tools.toml", "notes.toml"];
+const FOR_DEEPSEEK: [Text; 3] = originals!["deepseek": "system.md", "tools.toml", "notes.toml"];
 const SETTINGS_TEXT: &str = include_str!("../defaults/settings.toml");
 
 /// Parts of the prompts that are sent only in certain cases, by the names they have in the files.
@@ -36,9 +32,7 @@ const AHEAD: &str = "ahead";
 const FILM: &str = "film";
 const ASK_FIRST: &str = "ask_first";
 const NOT_ADMIN: &str = "not_admin";
-const MARKS_NOW: &str = "has_marks";
-const MARKS_PAST: &str = "had_marks";
-const STREAMED: &str = "streaming";
+pub const STREAMED: &str = "streaming";
 const WHOLE: &str = "push_to_talk";
 const OPEN_TASK: &str = "open_task";
 const NO_OPEN_TASK: &str = "no_open_task";
@@ -46,6 +40,13 @@ const MEMORY: &str = "memory";
 const CHINESE: &str = "chinese";
 const ENGLISH: &str = "english";
 const WIPE_ALONG: &str = "erase_along";
+const LINES: &str = "lines";
+const ASK_ONCE: &str = "ask_once";
+
+/// Lines of the TOML files that nobody reads any more. Whoever has edited a file of an earlier version still has them.
+const GONE: [&str; 14] = [
+    "watched", "hard", "think", "meant", "clear", "quick_open_app", "quick_open_app_name", "quick_wait", "quick_erase", "quick_erase_id", "quick_erase_only", "quick_show_again", "quick_show_again_id", "quick_show_again_only",
+];
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
@@ -96,6 +97,35 @@ pub struct Case {
     pub short_wait: bool,
     /// Wiping marks is one of the steps `act` takes, and no function of its own: so it comes in one answer with the steps after it.
     pub wipe_step: bool,
+    /// Steps are written as plain text, a line for each, and are no function.
+    pub lines: bool,
+}
+
+impl Case {
+    /// As the settings say. What only the running program knows is added there.
+    pub fn of(cfg: &crate::config::Config) -> Self {
+        let p = &cfg.provider;
+        Self {
+            small: p.small_height > 0,
+            parts: p.api != Api::OpenAi,
+            twice: p.second_look,
+            precise: p.precise,
+            words: p.by_words,
+            quarters: p.quarters,
+            ask_first: cfg.session.ask_first,
+            whole: cfg.whole(),
+            ahead: cfg.whole(),
+            film: cfg.model.film,
+            open_task: cfg.live.open_task,
+            memory: true,
+            records: cfg.memory.keep_days > 0,
+            english: cfg.lang() == crate::config::Lang::En,
+            short_wait: cfg.looks_early(),
+            wipe_step: cfg.wipes_along(),
+            lines: cfg.ultra() && std::env::var_os("SAYHAND_FUNCTIONS").is_none(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Texts by name, from one TOML file.
@@ -105,12 +135,8 @@ struct Named(BTreeMap<String, String>);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prompts {
     main: String,
-    quick: String,
-    watch: String,
-    listen: String,
     tools: Named,
     notes: Named,
-    questions: Named,
 }
 
 /// Without the lines that are only for the reader, and without the gaps they leave.
@@ -151,7 +177,7 @@ fn check_parts(file: &str, text: &str, known: &[&str]) -> Result<()> {
 }
 
 /// The text with those of its parts that apply.
-fn pick(text: &str, applies: &[(&str, bool)]) -> String {
+pub fn pick(text: &str, applies: &[(&str, bool)]) -> String {
     let (mut out, mut hidden) = (String::new(), false);
     for l in text.lines() {
         match marker(l) {
@@ -172,7 +198,7 @@ impl Named {
     fn read(file: &str, text: &str, original: &str) -> Result<Self> {
         let all: BTreeMap<String, String> = toml::from_str(text).with_context(|| file.to_string())?;
         let mut out: BTreeMap<String, String> = toml::from_str(original).expect("the original is right");
-        for (k, v) in all {
+        for (k, v) in all.into_iter().filter(|(k, _)| !GONE.contains(&k.as_str())) {
             let Some(old) = out.get_mut(&k) else { bail!("{file}：未知键 {k}，可用：{}", out.keys().cloned().collect::<Vec<_>>().join("、")) };
             *old = v;
         }
@@ -209,34 +235,15 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, WORDS, NO_WORDS, QUARTERS, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG])?,
-            quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
-            watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
-            listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
+            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, WORDS, NO_WORDS, QUARTERS, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG, LINES, ASK_ONCE])?,
             tools: named(provider, own, "tools.toml")?,
             notes: named(provider, own, "notes.toml")?,
-            questions: named(LIVE, &FOR_LIVE, "questions.toml")?,
         })
     }
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (QUARTERS, c.quarters), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)])
-    }
-
-    /// `marks`: something of ours is on the screen. `past`: something was.
-    pub fn quick(&self, marks: bool, past: bool, whole: bool) -> String {
-        pick(&self.quick, &[(MARKS_NOW, marks), (MARKS_PAST, past), (STREAMED, !whole), (WHOLE, whole)])
-    }
-
-    /// For Live. `sees`: it gets the screen as well.
-    pub fn live(&self, sees: bool) -> &str {
-        if sees { &self.watch } else { &self.listen }
-    }
-
-    /// What Live is asked about what it has just heard.
-    pub fn question(&self, name: &str) -> &str {
-        self.questions.get(name)
+        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (QUARTERS, c.quarters), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step), (LINES, c.lines), (ASK_ONCE, c.lines && c.ask_first)])
     }
 
     /// What the model reads about one of its functions, or about a field of one.
@@ -268,7 +275,7 @@ impl Home {
     /// do the lines of the settings that were never changed. Returns what was done, for the user.
     pub fn prepare(&self) -> Result<Vec<String>> {
         let mut back = self.put(SETTINGS, SETTINGS_TEXT)?;
-        for (folder, all) in [(Api::OpenAi.name(), &FOR_OPENAI[..]), (Api::DeepSeek.name(), &FOR_DEEPSEEK), (LIVE, &FOR_LIVE)] {
+        for (folder, all) in [(Api::OpenAi.name(), &FOR_OPENAI[..]), (Api::DeepSeek.name(), &FOR_DEEPSEEK)] {
             back.extend(self.put_all(folder, all)?);
         }
         for (name, text) in GUIDES {
@@ -375,7 +382,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, words: false, quarters: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, words: false, quarters: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true, lines: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));
@@ -391,13 +398,10 @@ mod tests {
         let all = p.main(ALL);
         assert!(!none.contains("ask_confirm") && !none.contains("look_closer") && !none.contains("管理员"));
         assert!(all.contains("ask_confirm") && all.contains("look_closer") && all.contains("管理员"));
-        for t in [&none, &all, &p.quick(true, false, false), &p.quick(true, false, true), &p.live(true).to_string(), &p.live(false).to_string()] {
+        for t in [&none, &all] {
             assert!(!t.contains("{{") && !t.contains("//") && !t.contains("\n\n\n"), "{t}");
         }
-        assert!(!p.quick(false, false, false).contains("erase") && p.quick(true, false, false).contains("erase"));
-        assert!(!p.quick(true, false, true).contains("show_again") && p.quick(false, true, true).contains("show_again"));
-        assert_eq!(p.note("waiting", &[("seconds", 12)]), "你已经等屏幕 12 秒了。");
-        assert!(p.question("live_actionable").contains("clearly asked"));
+        assert_eq!(p.note("waiting", &[("seconds", 12)]), "你已经等屏幕 12 秒了。再写 wait，很久才会看下一眼；还要盯着，就写 look_again。");
     }
 
     /// Nobody who holds a key is told about what other people in the room may say, and the other way round.
@@ -406,15 +410,12 @@ mod tests {
         for api in [Api::OpenAi, Api::DeepSeek] {
             let p = Prompts::of(api);
             let (streamed, whole) = (p.main(ALL), p.main(Case { whole: true, ..ALL }));
-            for t in [&streamed, &p.quick(true, true, false)] {
-                assert!(t.contains("实时听写") && t.contains("不用等") && !t.contains("说完了"), "{t}");
-            }
-            for t in [&whole, &p.quick(true, true, true)] {
-                assert!(!["实时听写", "0.6 秒", "另一位助手"].iter().any(|w| t.contains(w)), "{t}");
-            }
+            assert!(streamed.contains("实时听写") && streamed.contains("不用等") && !streamed.contains("说完了"), "{streamed}");
+            assert!(!["实时听写", "0.6 秒", "另一位助手"].iter().any(|w| whole.contains(w)), "{whole}");
             assert!(whole.contains("按住一个键") && !streamed.contains("按住一个键"));
             let ahead = p.main(Case { whole: true, ahead: true, ..ALL });
-            assert!(ahead.contains("退") && ahead.len() > whole.len(), "and that the beginning of a sentence may be enough");
+            // GPT is told so in any case
+            assert!(ahead.contains("退") && (api == Api::OpenAi || ahead.len() > whole.len()), "and that the beginning of a sentence may be enough");
         }
     }
 
@@ -424,7 +425,7 @@ mod tests {
         for api in [Api::OpenAi, Api::DeepSeek] {
             let p = Prompts::of(api);
             let on = Case { open_task: true, ..ALL };
-            assert!(p.main(on).contains("# 一件事还没完的时候") && !p.main(ALL).contains("没有人替你筛过"));
+            assert!(p.main(on).contains("lasting=true") && !p.main(ALL).contains("lasting=true"));
             // what was put off is over, or everybody in the room would still be heard
             assert!(p.main(ALL).contains("没有别的要做就 wait for=user") && !p.main(on).contains("没有别的要做就 wait for=user") && p.main(on).contains("没有别的要做就 done"));
             assert_eq!(p.main(Case { whole: true, ..on }), p.main(Case { whole: true, ..ALL }));
@@ -473,7 +474,7 @@ mod tests {
             all += 1;
         }
         kinds.extend(["double_click", "right_click", "move"].into_iter().filter(|n| t.contains(n)).map(String::from));
-        assert_eq!((kinds.len(), all > 20), (16, true), "{kinds:?}");
+        assert_eq!((kinds.len(), all > 20), (17, true), "{kinds:?}");
         // what is not named there is as good as forbidden
         let named = format!("{}{}", p.tool("act"), p.tool("act_film"));
         assert!(kinds.iter().all(|k| named.contains(k.as_str())));
@@ -497,7 +498,7 @@ mod tests {
     #[test]
     fn files_are_put_there_and_what_the_user_wrote_is_kept() {
         let h = folder("home");
-        assert_eq!(h.prepare().unwrap().len(), 12);
+        assert_eq!(h.prepare().unwrap().len(), 7);
         let read = |b: &str| h.prompts(b, Api::named(b).unwrap()).unwrap();
         assert_eq!((read("openai"), read("deepseek")), (Prompts::default(), Prompts::of(Api::DeepSeek)), "as they are delivered, line ends and all");
         let main = h.0.join(PROMPTS).join("deepseek").join("system.md");
@@ -511,7 +512,7 @@ mod tests {
         std::fs::remove_file(&main).unwrap();
         assert_eq!(h.prepare().unwrap(), ["已创建 prompts/deepseek/system.md"]);
         // a custom provider
-        assert_eq!(h.prepare_for("cheap", Api::OpenAi).unwrap().len(), 4);
+        assert_eq!(h.prepare_for("cheap", Api::OpenAi).unwrap().len(), 3);
         assert!(h.prepare_for("cheap", Api::OpenAi).unwrap().is_empty() && h.prompts("cheap", Api::OpenAi).unwrap() == Prompts::default());
         // and all of them at once, with the old ones put aside
         std::fs::write(&main, "edited").unwrap();
@@ -527,7 +528,9 @@ mod tests {
         let h = folder("update");
         h.prepare().unwrap();
         let at = |name: &str| h.0.join(name);
-        let old = SETTINGS_TEXT.replace("\r\n", "\n").replace("# quick = true ", "quick = true ").replace("watch = false", "watch = true ");
+        let old = SETTINGS_TEXT.replace("\r\n", "\n").replace("[live] ", "[live] # with the model that watches");
+        // with a line that is gone by now
+        let old = old.replace("\nfilm = true ", "\nquick = true\nfilm = true ");
         assert!(old.contains("\nquick = true"));
         let earlier = |own: &str| {
             write_text(&at("defaults/settings.toml"), &old).unwrap();
@@ -539,22 +542,22 @@ mod tests {
         assert_eq!(read_text(&at(SETTINGS)).unwrap(), SETTINGS_TEXT.replace("\r\n", "\n"));
         assert!(h.prepare().unwrap().is_empty());
         // edited: what the user chose stays, the rest is new, and the file as it was is kept
-        earlier(&old.replace("gate = 0.6 ", "gate = 0.75"));
+        earlier(&old.replace("pause_ms = 700 ", "pause_ms = 900 "));
         let said = h.prepare().unwrap();
         assert!(said.len() == 1 && said[0].contains("backup-"), "{said:?}");
         let c = crate::config::Config::load(&at(SETTINGS), None, None).unwrap();
-        assert_eq!((c.live.gate, c.live.watch, c.model.quick), (0.75, false, false));
-        let kept = std::fs::read_dir(&h.0).unwrap().filter_map(|e| read_text(&e.ok()?.path().join(SETTINGS)).ok()).filter(|t| t.contains("gate = 0.75") && t.contains("\nquick = true")).count();
+        assert_eq!((c.live.pause_ms, c.model.film), (900, true));
+        let kept = std::fs::read_dir(&h.0).unwrap().filter_map(|e| read_text(&e.ok()?.path().join(SETTINGS)).ok()).filter(|t| t.contains("pause_ms = 900") && t.contains("\nquick = true")).count();
         assert_eq!(kept, 1);
         assert!(h.prepare().unwrap().is_empty());
         assert_ne!(h.aside().unwrap(), h.aside().unwrap(), "within the same second");
         // prompts: an edited one is left alone, and where the new one is is said
         for own in ["old", "mine"] {
-            write_text(&at("defaults/prompts/openai/quick.md"), "old").unwrap();
-            write_text(&at("prompts/openai/quick.md"), own).unwrap();
+            write_text(&at("defaults/prompts/openai/system.md"), "old").unwrap();
+            write_text(&at("prompts/openai/system.md"), own).unwrap();
             let said = h.prepare().unwrap();
             assert!(said.len() == 1 && said[0].starts_with("已更新") == (own == "old"), "{said:?}");
-            assert_eq!(read_text(&at("prompts/openai/quick.md")).unwrap() == "mine", own == "mine");
+            assert_eq!(read_text(&at("prompts/openai/system.md")).unwrap() == "mine", own == "mine");
         }
         std::fs::remove_dir_all(&h.0).unwrap();
     }
@@ -574,11 +577,13 @@ mod tests {
         assert!(wrong("deepseek/system.md", "a\n{{large_image}}\nb\n{{/large_image}}").contains(":2"));
         assert!(wrong("deepseek/system.md", "a\n{{small_image}}\nb").contains("{{/small_image}}"));
         assert!(wrong("deepseek/system.md", "a\n{{/small_image}}").contains(":2"));
-        assert!(wrong("deepseek/quick.md", "// nothing left\n").contains("//"));
+        assert!(wrong("deepseek/system.md", "// nothing left\n").contains("//"));
         assert!(wrong("deepseek/tools.toml", "clik = \"a\"").contains("clik"));
         assert!(wrong("deepseek/tools.toml", "click = \"a\"\ndrag = b\n").contains("line 2"));
-        assert!(wrong("deepseek/notes.toml", "think = 5").contains("string"));
-        assert!(wrong("live/questions.toml", "live_who = \"a\"").contains("live_who"));
+        assert!(wrong("deepseek/notes.toml", "waiting = 5").contains("string"));
+        // but a line that an earlier version had is no mistake
+        write_text(&h.0.join(PROMPTS).join("deepseek").join("notes.toml"), "watched = \"a\"\nmeant = \"a\"\nthink = \"a\"\nwaiting = \"b\"").unwrap();
+        assert_eq!(h.prompts("deepseek", Api::DeepSeek).unwrap().note("waiting", &[]), "b");
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
         assert!(format!("{:#}", h.prompts("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();

@@ -43,7 +43,23 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
                 break 'all;
             };
             let instr = t["instr"].as_str().unwrap_or("");
-            let text = format!("What the user has said in this task: {instr}\nSilence since the last word: 900 ms\nSteps so far: none");
+            let mut text = format!("What the user has said in this task: {instr}\nSilence since the last word: 900 ms\nSteps so far: none");
+            // test only: as if it had just pressed a little beside it. 1: only told, 2: and marked
+            let miss = std::env::var("MISS").ok().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+            let mut cross = None;
+            if miss > 0 {
+                let b: Vec<f64> = t["box"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+                let (cx, cy, dx, dy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, (b[2] - b[0]) / 2.0 + 14.0, (b[3] - b[1]) / 2.0 + 14.0);
+                let (x, y) = [(cx, cy - dy), (cx + dx, cy), (cx, cy + dy), (cx - dx, cy)][n % 4];
+                let at = (x.clamp(2.0, frame.w as f64 - 3.0), y.clamp(2.0, frame.h as f64 - 3.0));
+                let s = vision.size(&frame, vision.case.small);
+                let on = ((at.0 * s.0 as f64 / frame.w as f64).round(), (at.1 * s.1 as f64 / frame.h as f64).round());
+                text = format!("What the user has said in this task: {instr}\nThat was said completely, 4200 ms ago\nSteps so far:\n1. click({}, {}) on \"{}\" -> done", on.0, on.1, instr.trim_start_matches("打开").trim_start_matches("点一下").trim_start_matches("点"));
+                if miss == 2 {
+                    cross = Some((at.0 as i32, at.1 as i32));
+                    text += &format!("\n{}", vision.prompts.note("crossed", &[]));
+                }
+            }
             let (t0, mut aimed, mut first, mut got, mut error) = (Instant::now(), None, None, None, None);
             let (mut used, mut what) = (Value::Null, None);
             let native = (frame.w, frame.h);
@@ -63,7 +79,7 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
                 ModelEv::Failed(e) => error = Some(e),
                 _ => {}
             };
-            vision.ask(Ask { frame: Some(frame.clone()), size: sent, ..Ask::quick(text, (false, false)) }, hold, on).await;
+            vision.ask(Ask { cross, ..Ask::about(frame.clone(), sent, text) }, hold, on).await;
             n += 1;
             let b: Vec<f64> = t["box"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
             let hit = matches!(got, Some(Action::Click { .. }))
@@ -76,7 +92,7 @@ pub async fn run(cfg: Config, auth: Auth, service: Option<Arc<Service>>, prompts
             log.ev("bench", json!({"page": page, "key": t["key"], "ms": first.map(|f| f.0), "point": first.map(|f| f.1), "aimed": aimed, "box": b, "hit": hit, "target": what,
                 "action": got.as_ref().map(Action::describe), "error": error, "usage": used}));
             if !hit {
-                println!("未命中：{page}/{} {instr} -> {:?} {:?} 目标 {b:?} {}", t["key"], got.map(|g| g.describe()), first, error.unwrap_or_default());
+                println!("miss: {page}/{} {instr} -> {:?} {:?} 目标 {b:?} {}", t["key"], got.map(|g| g.describe()), first, error.unwrap_or_default());
             }
         }
     }

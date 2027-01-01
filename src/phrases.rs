@@ -26,19 +26,6 @@ pub fn is_refusal(utterance: &str) -> bool {
     ["不确认", "别", "不要", "不用", "取消", "算了", "不行", "先不", "不发", "不删", "停"].iter().any(|p| c.contains(p)) || words(utterance).iter().any(|w| ["no", "nope", "not", "dont", "cancel", "stop"].contains(&w.as_str()))
 }
 
-/// The whole utterance only says stop.
-pub fn is_stop(utterance: &str) -> bool {
-    let c = clean(utterance);
-    let c = c.trim_end_matches(['吧', '啊', '了']);
-    matches!(c, "停" | "停停" | "停下" | "停下来" | "停止" | "停一下" | "别动" | "取消" | "快停" | "住手" | "先停" | "先停一下" | "stop" | "stopit" | "stopthat" | "stopnow" | "pleasestop" | "stopplease" | "stopstop" | "cancel" | "cancelthat")
-}
-
-/// The last sentence of it only says stop.
-pub fn ends_in_stop(words: &str) -> bool {
-    let end = |c: char| "。！？.!?\n".contains(c);
-    is_stop(words.trim_end().trim_end_matches(end).rsplit(end).next().unwrap_or(""))
-}
-
 /// The whole utterance only says the task is over.
 pub fn is_finished(utterance: &str) -> bool {
     let c = clean(utterance);
@@ -61,17 +48,43 @@ pub fn is_tail(words: &str) -> bool {
 /// About as long as "刚才说的啥，再给我看一下" and no longer: whoever says so little hardly asks for two things at once. A character counts one,
 /// a word in letters two.
 pub fn is_short(words: &str) -> bool {
+    length(words, 2) <= 12
+}
+
+/// How many characters, a word in letters counting as `word` of them.
+fn length(words: &str, word: usize) -> usize {
     let (mut n, mut in_word) = (0, false);
     for c in words.chars() {
         let letter = c.is_alphanumeric() && c < '\u{2e80}';
-        n += if letter { 2 * !in_word as usize } else { c.is_alphanumeric() as usize };
+        n += if letter { word * !in_word as usize } else { c.is_alphanumeric() as usize };
         in_word = letter;
     }
-    n <= 12
+    n
 }
 
-const CUES: [&str; 15] =
-    ["不对", "不是", "错了", "算了", "等等", "等一下", "等下", "先别", "别点", "别动", "停一下", "停下", "取消", "不要", "说错"];
+const CUES: [&str; 17] =
+    ["不对", "不是", "哦不", "啊不", "错了", "算了", "等等", "等一下", "等下", "先别", "别点", "别动", "停一下", "停下", "取消", "不要", "说错"];
+
+/// These say no only where nothing else is said in the same breath: 不，看那个. In 不错 or 不用管它 they mean something else.
+const ALONE: [&str; 6] = ["不", "不行", "不用", CALLED_OFF, "不了", "别"];
+/// Of these the only one that needs no more letters to be understood.
+const CALLED_OFF: &str = "不用了";
+
+/// What was said since the last comma.
+fn last_clause(heard: &str) -> &str {
+    heard.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("")
+}
+
+/// Nothing but a no, however often: 哦不不不.
+fn says_no(clause: &str) -> bool {
+    let c = clause.trim_start_matches(|c| "哦噢喔啊哎诶唉呃嗯".contains(c));
+    !c.is_empty() && ALONE.iter().any(|a| c.len() % a.len() == 0 && c == a.repeat(c.len() / a.len()))
+}
+
+/// It ends with a no, and nothing has come after it.
+pub fn ends_in_no(heard: &str) -> bool {
+    says_no(last_clause(heard))
+}
 
 /// The cue that stands there is only part of a question: 是不是, 对不对, 要不要, or 不是……吗.
 fn only_asks(heard: &str, at: usize, cue: &str) -> bool {
@@ -83,7 +96,10 @@ fn only_asks(heard: &str, at: usize, cue: &str) -> bool {
 /// Did the newest `added` bytes of `heard` complete a phrase that may turn the request around?
 pub fn turned_around(heard: &str, added: usize) -> bool {
     let old = heard.len() - added;
-    CUES.iter().any(|c| heard.match_indices(c).any(|(p, _)| p + c.len() > old && !only_asks(heard, p, c)))
+    let called_off = |clause: &str| says_no(clause) && clause.ends_with(CALLED_OFF);
+    let ends = heard.char_indices().filter(|(p, c)| p + c.len_utf8() > old && !c.is_alphanumeric()).map(|(p, _)| p);
+    let no = || ends.clone().any(|p| says_no(last_clause(&heard[..p])) && !(p <= old && called_off(last_clause(&heard[..p])))) || added > 0 && called_off(last_clause(heard));
+    CUES.iter().any(|c| heard.match_indices(c).any(|(p, _)| p + c.len() > old && !only_asks(heard, p, c))) || no()
 }
 
 #[cfg(test)]
@@ -129,11 +145,8 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_finish_need_the_whole_utterance() {
-        assert!(is_stop("停！") && is_stop("停下来吧。") && !is_stop("停车场在哪") && !is_stop("把音乐停了再打开"));
-        assert!(ends_in_stop("停。") && ends_in_stop("打开记事本。停下！") && ends_in_stop("算出来。\n停") && ends_in_stop("Open the mail. Stop!"));
-        assert!(!ends_in_stop("") && !ends_in_stop("停。打开记事本。") && !ends_in_stop("把音乐停一下。"));
-        assert!(is_stop("Stop!") && is_stop("Stop it.") && !is_stop("Stop the music") && is_finished("Thanks.") && is_finished("That's all") && !is_finished("Thanks, now open the mail"));
+    fn finished_needs_the_whole_utterance() {
+        assert!(is_finished("Thanks.") && is_finished("That's all") && !is_finished("Thanks, now open the mail"));
         assert!(is_finished("好了，谢谢。") && !is_finished("好了然后打开计算器"));
     }
 
@@ -157,5 +170,20 @@ mod tests {
             assert!(all(s), "{s}");
         }
         assert!(!turned_around("这个是不是", "是".len()), "it arrives in pieces");
+    }
+
+    /// 先看远澜 V27，不，看鸿图 H24: the old one was pressed 0.8 s after the 不.
+    #[test]
+    fn a_no_of_its_own_turns_around_and_the_same_letter_in_a_word_does_not() {
+        for (h, new) in [("先看远兰V二十七。不，看", "，看"), ("放大再看一眼。 不,缩小", ",缩小"), ("看那个，不不不，看这个", "，看这个"), ("打开它。哦不行，关掉", "，关掉"), ("把它删了，不用了。", "了。")] {
+            assert!(turned_around(h, new.len()), "{h}");
+        }
+        assert!(!turned_around("先看远兰V二十七。不，看鸿图", "鸿图".len()), "already handled");
+        assert!(turned_around("打开它，不用了", "用了".len()) && !turned_around("打开它，不用了。", "。".len()), "that much is clear at once");
+        assert!(!turned_around("我早就不用了", "用了".len()));
+        for h in ["打开记事本，不错，再写一行", "点那个，不用管弹窗，然后保存", "顺便把发票也下载了，", "打开不背单词，", "去看看这个行不行，", "再打开画图，然后截图，", "它不，"] {
+            assert!(!turned_around(h, h.len()), "{h}");
+        }
+        assert!(ends_in_no("先看远兰V二十七。不") && !ends_in_no("他哪天不开门不") && !ends_in_no("打开记事本，等"));
     }
 }

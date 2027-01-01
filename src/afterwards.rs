@@ -48,6 +48,7 @@ pub fn step(a: &Action, pressed: Option<&str>) -> Option<String> {
         Action::DoubleClick { .. } => on("double click"),
         Action::RightClick { .. } => on("right click"),
         Action::Drag { .. } => on("drag"),
+        Action::ClickText { .. } => "click".into(),
         // whatever it is, it belongs to the user
         Action::Type { text } => format!("typed {} characters", text.chars().count()),
         Action::Hotkey { keys } => format!("pressed {keys}"),

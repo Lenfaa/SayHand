@@ -109,7 +109,7 @@ If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues)
 - Noticing that an account has no fast mode has been tested only with stand-ins, too.
 - DeepSeek still sometimes clicks beside small targets and is clearly weaker than GPT at long tasks. "Precise clicking" makes misses rarer but cannot rule them out.
 - The look before a click covers only the area around the target. It cannot rule out wrong clicks.
-- With "Just talk", what other people say can be taken for a command. When GPT does the listening or DeepSeek the actions, it is first decided whether the assistant was meant, which goes wrong only now and then; in any other combination everything heard counts. If people talk near you, use "Hold to talk".
+- With "Just talk", every sentence heard goes to the action model, which sees for itself whether there is anything to do, so what other people say can be taken for a command. If people talk near you, use "Hold to talk".
 - If a program is already open in the background, it sometimes opens another one instead of switching to it.
 - The ball stays at the top centre of the screen and cannot be moved.
 - Looking back suits small messages on a still screen. If the background keeps moving, such as a live wallpaper, a window that has just closed may be found only in part or not at all, and the model may be told wrongly that nothing appeared. In very large windows, small text may be unreadable.
@@ -138,9 +138,7 @@ This project has no server and collects no data. Data goes from your PC directly
 - **After a task:** some more text is sent in the background to write the history and custom instructions described below, but no screenshots. Custom instructions are looked for only in what you said. For the history, it sends what you said, the steps that were taken, and what the assistant answered and noted, which may contain text from the screen; of what it typed for you, only the length.
 - **Holding a key to talk:** only the sound while you hold it.
 - **Just talk, with GPT listening:** the sound of the microphone for as long as the session is open; with `watch = true`, the screen as well.
-- **Just talk, with any other speech model:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription. What happens next depends on the action model:
-  - **DeepSeek:** the last seven lines are used as text to decide whether the assistant was meant. At the response speed "Fast", the first sentence after a quiet minute is sent together with a screenshot before that is decided; "Normal" or `ahead = false` prevents this.
-  - **GPT or a custom API:** nothing is decided first. Every sentence heard is sent to the action model together with a screenshot.
+- **Just talk, with any other speech model:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription, and the words go to the action model together with a screenshot.
 
 What stays on your PC:
 
@@ -160,11 +158,7 @@ December 2026, one Windows 11 PC, 2560x1440 display, home connection. Small samp
 | Microphone always open (GPT Live) | another 0.05 USD per minute |
 | DeepSeek compared with GPT, six simulated everyday tasks | 228 s against 171 s, at about 1/12 of the cost (measured with light reasoning, which is now off by default; not repeated) |
 
-"Response speed" under "Action model" has two levels. "Normal" is somewhat slower; how much has not been measured systematically:
-
-- **GPT:** at published prices, "Normal" costs about half as much as "Fast". "Fast" is the default; if the account does not support it, "Normal" is used and the settings say so.
-- **DeepSeek:** "Fast" asks every question about the screen twice at the same time and takes the quicker answer. "Normal" asks once and, worked out from logs, costs about half. "Fast" is the default.
-- **Custom API:** the same as DeepSeek, but "Normal" is the default.
+With GPT, "Response speed" under "Action model" has two levels. At published prices, "Normal" costs about half as much as "Fast"; it is somewhat slower, and how much has not been measured systematically. "Fast" is the default; if the account does not support it, "Normal" is used and the settings say so.
 
 All costs are estimates, not bills. You can set a limit under `[budget]` in `settings.toml`; by default there is none.
 
@@ -176,7 +170,7 @@ One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. Mo
 - **One more look before each click.** If the window in front or the small area around the target is no longer as in the screenshot, it does not click but asks again with a new screenshot. [executor.rs](src/executor.rs)
 - **The system pointer is borrowed briefly.** It waits until your mouse is still, clicks, and puts the pointer back, including any movement you made meanwhile. [pointer_lease.rs](src/pointer_lease.rs)
 - **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. When you change your mind, steps not yet carried out are dropped at once. [write_along.rs](src/write_along.rs), [phrases.rs](src/phrases.rs)
-- **During a task, everything you say goes to the model doing it.** When idle, GPT Live or DeepSeek first decides whether you are talking to the assistant. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
+- **Every sentence heard goes to the action model.** It sees whether there is anything to do; if there was nothing several times in a row, people are taken to be talking to each other, and it is asked less often. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
 - **It can look back at what was there only for a moment.** The squares of the screen that changed are kept in memory for up to 20 seconds and are used only when the model asks. [replay.rs](src/replay.rs)
 - **Drawings follow the content.** When the page scrolls, the lines and boxes move with it. [track.rs](src/track.rs)
 - **DeepSeek and custom APIs look twice at narrow targets.** The area is enlarged and checked again before the click. With "Precise clicking" on, this happens before every click. [crops.rs](src/crops.rs)
@@ -232,8 +226,6 @@ Requests count against your own plan. The same screenshot request took 0.36 s lo
 
 - Rust stable, MSVC toolchain, edition 2024 (built with 1.100.1)
 - Visual Studio 2022 Build Tools with "Desktop development with C++"
-- CMake in `PATH`, for libopus
-- Optional: NASM in `PATH`, for faster H.264 encoding
 
 ```powershell
 cargo build --release

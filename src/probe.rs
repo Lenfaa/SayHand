@@ -500,7 +500,16 @@ impl Service<'_> {
                 }
             }
         };
-        tokio::time::timeout(PATIENCE, went).await.unwrap_or_else(|_| Err(Fail::Broken(t("回答超时", "The answer took too long").into())))
+        let r = tokio::time::timeout(PATIENCE, went).await.unwrap_or_else(|_| Err(Fail::Broken(t("回答超时", "The answer took too long").into())));
+        if std::env::var_os("PROBE_TRACE").is_some() {
+            match &r {
+                Ok(s) => println!("  {:?} depth {:?} {} without {:?}: {} ms, thought {:?}, {} calls, steps {:?}, aim {:?}", m.format, m.depth, m.least, m.without, s.ms, s.thought, s.calls.len(), s.steps, s.aim()),
+                Err(Fail::Status(n, text)) => println!("  {:?} depth {:?} without {:?}: HTTP {n} {text}", m.format, m.depth, m.without),
+                Err(Fail::Broken(e)) => println!("  {:?}: broken, {e}", m.format),
+                Err(_) => println!("  {:?}: nothing of ours", m.format),
+            }
+        }
+        r
     }
 
     fn seen(&self, r: &Value, thought: Option<u64>, t0: Instant) -> Seen {

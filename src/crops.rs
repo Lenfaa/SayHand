@@ -20,8 +20,6 @@ const LEAST: (f64, f64) = (240.0, 180.0);
 /// so many times larger. Tried on 36 targets: larger still, or less of the screen, did not hit more often.
 const NEAR: (f64, f64) = (480.0, 270.0);
 const NEARER: f64 = 2.0;
-/// So much of the screen is on both halves, so that nothing in the middle is cut in two.
-const OVERLAP: f64 = 0.06;
 /// So much of the width and of the height is on one of the four parts. What lies on the cut has to be whole on one of them: things there are missed twice as often
 /// if the parts only touch.
 const QUARTER: (f64, f64) = (0.5415, 0.5316);
@@ -29,8 +27,6 @@ const QUARTER: (f64, f64) = (0.5415, 0.5316);
 const LAPPED: f64 = 1.04;
 /// The four parts have to show things so much larger than the whole picture does.
 const WORTH_FOUR: f64 = 1.08;
-/// The halves have to show things so much larger than the whole picture does, or they are not worth sending.
-const WORTH: f64 = 1.25;
 
 /// The largest size in which a picture of this shape arrives as it was sent, at most `zoom` times as large as it is.
 pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {
@@ -244,23 +240,6 @@ impl Whole {
         self.view(self.around((at.0 as f64, at.1 as f64), size), Some(at), &what)
     }
 
-    /// The screen in two halves that overlap: side by side, or one above the other if it stands upright. None if they would show hardly
-    /// more, as on a small screen, which arrives with all its pixels anyway.
-    pub fn halves(&self) -> Vec<View> {
-        let (w, h) = self.screen;
-        let cut = |n: u32| ((n as f64 * (0.5 - OVERLAP / 2.0)) as u32, (n as f64 * (0.5 + OVERLAP / 2.0)).ceil() as u32);
-        let parts = if w >= h {
-            let (a, b) = cut(w);
-            [([0, 0, b, h], "left"), ([a, 0, w, h], "right")]
-        } else {
-            let (a, b) = cut(h);
-            [([0, 0, w, b], "upper"), ([0, a, w, h], "lower")]
-        };
-        let views = parts.map(|(area, name)| self.view(area, None, &format!("The {name} part of the same screen, larger, for reading.")));
-        let gain = (views[0].size.0 as f64 / (views[0].area[2] - views[0].area[0]) as f64).min(1.0) / self.k().0;
-        if gain < WORTH { vec![] } else { views.into() }
-    }
-
     /// The screen in four parts that overlap, as clear as the screen is, or as a picture can be. None if the whole picture is hardly less clear.
     pub fn quarters(&self) -> Vec<View> {
         let part = |n: u32, share: f64| (n as f64 * share).ceil() as u32;
@@ -441,9 +420,7 @@ mod tests {
 
     #[test]
     fn a_point_on_a_part_is_found_on_the_whole_screen() {
-        let mut views = DESK.halves();
-        assert_eq!(views.len(), 2);
-        views.extend([DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))]);
+        let views = [DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))];
         for v in &views {
             let [x0, y0, x1, y1] = v.area;
             assert!(x0 < x1 && y0 < y1 && x1 <= 2560 && y1 <= 1440, "{v:?}");
@@ -472,20 +449,6 @@ mod tests {
                 assert_eq!(w.on_whole(&v, there), at);
             }
         }
-    }
-
-    #[test]
-    fn nothing_in_the_middle_is_cut_in_two() {
-        let v = DESK.halves();
-        assert!(v[0].area[2] - v[1].area[0] >= 150, "{:?} {:?}", v[0].area, v[1].area);
-        assert_eq!((v[0].area[0], v[1].area[2], v[0].area[1], v[1].area[3]), (0, 2560, 0, 1440));
-        assert!(v[0].text.contains("left part") && v[1].text.contains("right part") && v[0].text.contains("(0, 0) to"), "{}", v[0].text);
-        // they show things much larger than the whole picture does, or they are not sent
-        assert!(v[0].size.0 as f64 / v[0].area[2] as f64 > 0.9);
-        let small = Whole { screen: (1366, 768), sent: kept(1366, 768, 1.0), scale: 1.0, limit: Limit::Known };
-        assert!(small.halves().is_empty());
-        let upright = Whole { screen: (1440, 2560), sent: kept(1440, 2560, 1.0), scale: 1.0, limit: Limit::Known };
-        assert!(upright.halves()[0].text.contains("upper part"));
     }
 
     #[test]

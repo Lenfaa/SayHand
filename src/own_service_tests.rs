@@ -58,7 +58,7 @@ async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, asid
     })
     .await;
     let file = r.dir.join("settings.toml");
-    std::fs::write(&file, format!("[model]\nprovider = \"custom\"\nquick = false\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
+    std::fs::write(&file, format!("[model]\nprovider = \"custom\"\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     assert_eq!((cfg.provider.api, cfg.provider.small_height), (Api::Custom, 0));
     let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100);
@@ -110,32 +110,6 @@ async fn a_model_that_counts_in_thousandths_presses_the_right_place() {
     assert!((r.a.ledger.spent().0 - 0.004).abs() < 1e-9, "it says itself what it costs");
 }
 
-/// The quicker of two answers is done, the other one is not, and the conversation goes on as if there had been only one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn at_the_fast_speed_each_question_goes_out_twice_and_is_done_once() {
-    let mut r = held("own-fast", None);
-    let (click, end) = (clicks(&[(500, 500)]), calls(&[("done", json!({}))]));
-    let asked = own(&mut r, Places::Thousandths, vec![click.clone(), click, end.clone(), end], says("")).await;
-    assert!(r.a.cfg.provider.one_by_one() && !r.a.cfg.provider.twice, "unless the user wants it otherwise");
-    (r.a.cfg.provider.pace, r.a.cfg.provider.twice) = (crate::config::Pace::Fast, true);
-    let both = async |n: usize| {
-        for _ in 0..400 {
-            if questions(&asked).len() >= n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("{} instead of {n}", questions(&asked).len());
-    };
-    r.type_in("点一下中间");
-    both(2).await;
-    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
-    both(4).await;
-    let q = questions(&asked);
-    assert!(q.len() == 4 && q[0]["messages"] == q[1]["messages"] && q[2]["messages"] == q[3]["messages"]);
-    assert_eq!(roles(&q[2]), ["system", "user", "assistant", "tool", "user"]);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_that_counts_in_pixels_gets_a_picture_that_nobody_makes_smaller() {
     for (large, (w, h)) in [(false, crate::crops::for_anybody(1920, 1080, 1.0)), (true, crate::crops::TRIED)] {
@@ -176,21 +150,6 @@ async fn what_it_does_not_take_any_more_is_left_out_from_then_on() {
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await.len(), 1);
     let forced: Vec<bool> = questions(&asked).iter().map(|q| q["tool_choice"] == "required").collect();
     assert_eq!(forced, [true, false, false], "the user has noticed nothing: {}", r.written());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_task_that_takes_a_plan_is_thought_about_first() {
-    let mut r = held("own-hard", None);
-    let done = || calls(&[("done", json!({}))]);
-    let asked = own(&mut r, Places::Thousandths, vec![done(), done(), done()], says("是")).await;
-    r.type_in("查一下明天去上海的高铁，挑最便宜的那班");
-    r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let q = questions(&asked);
-    let small = q.iter().find(|q| q["tools"].is_null()).expect("a small question of its own");
-    assert!(small.to_string().contains("他说：查一下明天去上海的高铁") && !small.to_string().contains("image"), "{small}");
-    assert!(r.written().contains("\"hard\":true") && r.written().contains("\"think\":true"), "{}", r.written());
-    // the plain question that was given up for it may arrive after it
-    assert!(q.iter().any(|q| q["tools"].is_array() && newest(q).contains("先把整条路想一遍")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -282,7 +241,7 @@ fn at_own(name: &str) -> Rig {
     let mut r = held(name, None);
     let v = &r.a.vision;
     r.a.cfg.provider.api = Api::Custom;
-    (r.a.cfg.provider.red_cross, r.a.cfg.model.quick) = (true, false);
+    r.a.cfg.provider.red_cross = true;
     r.a.vision = Arc::new(Vision { http: v.http.clone(), auth: v.auth.clone(), provider: v.provider.clone(), quality: v.quality, prompts: Arc::new(crate::prompts::Prompts::of(Api::Custom)), case: v.case, line: v.line.clone() });
     r
 }
@@ -327,15 +286,15 @@ async fn who_may_stop_without_being_asked_again() {
 async fn new_words_during_the_work_come_first() {
     let mut r = at_own("new-words");
     r.type_in("把这三行加粗");
-    assert!(!r.a.notes("speech", false, false).contains(NEW_WORDS), "these are the task itself");
+    assert!(!r.a.notes("speech", false).contains(NEW_WORDS), "these are the task itself");
     let id = r.flight();
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.reply(id, Action::Pause { ms: 5000 });
     r.done(true);
-    assert!(!r.a.notes("next step", false, false).contains(NEW_WORDS) && !r.a.next.is_spoken());
+    assert!(!r.a.notes("next step", false).contains(NEW_WORDS) && !r.a.next.is_spoken());
     let talk = r.press();
     r.so_far(talk, "这一格是什么意思？");
-    assert!(r.a.notes("next step", false, false).contains(NEW_WORDS));
+    assert!(r.a.notes("next step", false).contains(NEW_WORDS));
     assert!(r.a.next.is_spoken(), "and nobody sits out the pause");
     // once an answer has seen them they are not new any more
     r.written_down(talk, Ok("这一格是什么意思？"));
@@ -343,14 +302,14 @@ async fn new_words_during_the_work_come_first() {
     let id = r.flight();
     r.reply(id, say_so("合计", false));
     r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: String::new(), calls: vec![(String::new(), "reply".into())], tokens: 0, place: None });
-    assert!(!r.a.notes("next step", false, false).contains(NEW_WORDS), "{}", r.log());
+    assert!(!r.a.notes("next step", false).contains(NEW_WORDS), "{}", r.log());
     // GPT is told nothing else than before
     let mut r = held("new-words-gpt", None);
     r.type_in("把这三行加粗");
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
     r.done(true);
     r.type_in("这一格是什么意思？");
-    assert_eq!(r.a.notes("speech", false, false), "");
+    assert_eq!(r.a.notes("speech", false), "");
 }
 
 /// Where the last press went is marked on the next picture only if it may have missed.
@@ -559,7 +518,7 @@ async fn precisely(name: &str, script: Vec<Reply>) -> (Rig, Vec<Value>, Heard) {
         assert!(t0.elapsed() < Duration::from_secs(20), "it never came to an end\n{}\n{}", r.log(), r.written());
         tokio::time::sleep(Duration::from_millis(5)).await;
         while let Ok(e) = r._ev.try_recv() {
-            if matches!(e, Ev::Model(..) | Ev::Weighed(_) | Ev::Executed(_)) {
+            if matches!(e, Ev::Model(..) | Ev::Executed(_)) {
                 r.a.on(e);
             }
         }
@@ -637,8 +596,8 @@ async fn opencode_can_tell_the_conversations_apart() {
     assert!(all.iter().all(|a| a.path.starts_with("/zen/go/v1/") && a.talk().len() == 32 && a.header("user-agent").is_some_and(|n| n.starts_with("sayhand/"))), "{:?}", all.iter().map(|a| &a.head).collect::<Vec<_>>());
     let (work, aside) = (of(&all, true), of(&all, false));
     assert!(work.len() == 3 && work.iter().all(|t| *t == work[0]), "one conversation: {work:?}\n{}", r.written());
-    // whether it takes a plan, the enlarged look, what the user has said and what was done
-    assert_eq!(aside.len(), 4, "{}", r.written());
+    // the enlarged look, what the user has said and what was done
+    assert_eq!(aside.len(), 3, "{}", r.written());
     let apart: std::collections::HashSet<_> = aside.iter().chain(&work).collect();
-    assert_eq!(apart.len(), 5, "each of them stands for itself: {aside:?} {work:?}");
+    assert_eq!(apart.len(), 4, "each of them stands for itself: {aside:?} {work:?}");
 }

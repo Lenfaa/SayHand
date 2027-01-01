@@ -3528,53 +3528,38 @@ async fn the_pointer_goes_only_when_the_task_is_over() {
         assert_eq!(*told.0.lock().unwrap(), ["stay"]);
         (r, told)
     };
-    let mut r = begin("pointer-stays");
-    let same = |r: &mut (Rig, Told), n: usize, when: &str| {
+    // the last thing it was told
+    let out = |r: &mut (Rig, Told), yes: bool, when: &str| {
         r.0.a.show_bar();
-        assert_eq!(r.1.0.lock().unwrap().len(), n, "{when}");
+        assert_eq!(r.1.0.lock().unwrap().last(), Some(if yes { &"stay" } else { &"leave" }), "{when}");
     };
+    let mut r = begin("pointer-stays");
     r.0.a.on_guard(GuardEv::Takeover(Touch::Button, None));
     r.0.executor(Kind::Aborted { typed: 0 }, false);
     r.0.presses();
-    same(&mut r, 1, "the user has the mouse");
+    out(&mut r, true, "the user has the mouse");
     r.0.a.touch -= Duration::from_secs(5);
     r.0.silence(5000);
     r.0.wait_answer(WaitFor::Screen);
-    same(&mut r, 1, "it waits for the screen");
+    out(&mut r, true, "it waits for the screen");
     r.0.a.ask(Reason::Screen);
-    r.0.wait_answer(WaitFor::User);
-    same(&mut r, 1, "it waits for the user");
-    r.0.hear("好了");
     let id = r.0.flight();
-    r.0.answers(id, vec![Action::Done]);
-    same(&mut r, 1, "the next thing may come at once");
-    // the user goes on dictating what comes next, and nothing can be done with either half
-    for half in ["然后要弄的是这个", "第二张图旁边的那张"] {
-        r.0.talk(half);
-        r.0.silence(750);
-        assert_eq!(r.0.asked(), Some("silence"));
-        r.0.wait_answer(WaitFor::User);
-        same(&mut r, 1, half);
-    }
-    assert!(!r.0.a.stands_by(), "each sentence counts by itself again");
-    // nobody has answered the question from when he let go of the mouse
-    r.0.a.drop_flights(|_| true);
-    r.0.a.task.finished = r.0.a.task.finished.map(|t| t - Duration::from_secs(5));
-    r.0.silence(5000);
-    assert!(r.0.a.task.steps.is_empty(), "and the task is gone");
-    same(&mut r, 1, "but it was over only a moment ago");
-    // more work, and then nothing for a minute
-    r.0.hear("把它复制过去");
-    same(&mut r, 1, "somebody thinks about it");
+    r.0.answers(id, vec![Action::AskConfirm { what: "关掉声音".into(), then: vec![] }]);
+    out(&mut r, true, "the question stands beside it");
+    r.0.a.on_guard(GuardEv::Confirm);
+    r.0.wait_answer(WaitFor::User);
+    out(&mut r, false, "the user is to say something");
+    r.0.hear("好了");
     let id = r.0.flight();
     r.0.reply(id, click(600, 600));
     r.0.done(true);
+    out(&mut r, true, "it goes on");
     let id = r.0.flight();
     r.0.answers(id, vec![Action::Done]);
-    same(&mut r, 1, "over again");
-    later(&mut r.0);
-    r.0.a.show_bar();
-    assert_eq!(*r.1.0.lock().unwrap(), ["stay", "leave"]);
+    out(&mut r, true, "they see where it was last");
+    r.0.a.task.finished = r.0.a.task.finished.map(|t| t - Duration::from_secs(1));
+    assert!(r.0.a.stands_by());
+    out(&mut r, false, "done, although what is said still belongs to it");
     // whoever stops it wants it gone, while it works and afterwards
     for case in ["at-work", "afterwards"] {
         let mut r = begin(&format!("pointer-stopped-{case}"));
@@ -3582,7 +3567,7 @@ async fn the_pointer_goes_only_when_the_task_is_over() {
             r.0.done(true);
             let id = r.0.flight();
             r.0.answers(id, vec![Action::Done]);
-            same(&mut r, 1, case);
+            out(&mut r, true, case);
         }
         r.0.a.on_guard(GuardEv::Halt);
         r.0.a.show_bar();

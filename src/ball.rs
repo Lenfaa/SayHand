@@ -11,6 +11,7 @@ use crate::type_box::{self, Room, Said, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
 use anyhow::{Context, Result};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -75,9 +76,13 @@ const CATCH_UP: f32 = 0.24;
 const TAP: f32 = 0.5;
 /// So long the strip wobbles when it gets longer or higher under what is typed.
 const WOBBLE: f32 = 0.5;
-/// The light around the pointer: how far it goes from its middle, and its color.
-const GLOW: f32 = 48.0;
+/// The color of the thin line around the pointer, and of the tail behind it while it moves: how long a piece of that is to be seen, how long
+/// all of it may get, how thick it is at the pointer, and how far from the tip it begins, all with a pointer of the size `FLYING`.
 const SHINE: Rgb = Rgb(118, 146, 255);
+const TRAILS: f32 = 0.17;
+const TRAIL: f32 = 190.0;
+const THICK: f32 = 3.4;
+const BEHIND: f32 = 11.0;
 /// How long the ball flies out of the window to its place.
 const ARRIVES: f32 = 0.9;
 
@@ -485,18 +490,27 @@ impl Picture {
         Ok(Self { w: side, h: side, px: px.collect() })
     }
 
-    /// Light that gets weaker towards its edge, which is `r` pixels from the middle. It makes the pointer easy to find on any background.
-    fn glow(r: f32) -> Self {
-        let side = (2.0 * r).ceil() as usize + 2;
-        let (mut p, mid) = (Self::new(side, side), side as f32 / 2.0);
-        for y in 0..side {
-            for x in 0..side {
-                let far = ((x as f32 + 0.5 - mid).hypot(y as f32 + 0.5 - mid) / r).min(1.0);
-                let a = 0.6 * (1.0 - far * far).powi(2);
-                p.over(y * side + x, [SHINE.2 as f32 * a, SHINE.1 as f32 * a, SHINE.0 as f32 * a, 255.0 * a]);
+    /// A line through these points on a picture with nothing on it yet. Each point says how much of the line there is, 1 to 0: it gets thinner
+    /// and fainter together. Where two pieces meet the stronger one counts, so that nothing is laid on twice.
+    fn tail(&mut self, points: &[((f32, f32), f32)], thick: f32, color: Rgb) {
+        for w in points.windows(2) {
+            let [(a, much), (b, less)] = [w[0], w[1]];
+            let (r, d) = (thick / 2.0 + 1.0, (b.0 - a.0, b.1 - a.1));
+            let long = (d.0 * d.0 + d.1 * d.1).max(1e-6);
+            let reach = |lo: f32, hi: f32, end: usize| (lo - r).max(0.0) as usize..((hi + r).max(0.0) as usize + 1).min(end);
+            for y in reach(a.1.min(b.1), a.1.max(b.1), self.h) {
+                for x in reach(a.0.min(b.0), a.0.max(b.0), self.w) {
+                    let (px, py) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
+                    let t = ((px * d.0 + py * d.1) / long).clamp(0.0, 1.0);
+                    let m = much + (less - much) * t;
+                    let k = (0.5 + thick / 2.0 * m - (px - d.0 * t).hypot(py - d.1 * t)).clamp(0.0, 1.0) * m;
+                    let p = &mut self.px[(y * self.w + x) * 4..][..4];
+                    if (k * 255.0).round() as u8 > p[3] {
+                        p.copy_from_slice(&[color.2 as f32 * k, color.1 as f32 * k, color.0 as f32 * k, 255.0 * k].map(|v| v.round() as u8));
+                    }
+                }
             }
         }
-        p
     }
 
     /// Lay one pixel on top; `c` is premultiplied, 0 to 255.
@@ -599,8 +613,9 @@ struct Pictures {
     pen: Picture,
     ball_off: Picture,
     pen_off: Picture,
+    /// The pointer on its way, and the thin line along its outline that makes it easy to find on any background.
     fly: Picture,
-    glow: Picture,
+    line: Picture,
 }
 
 impl Pictures {
@@ -614,7 +629,7 @@ impl Pictures {
             ball_off: Picture::read(include_bytes!("../assets/ball-off.png"), home)?,
             pen_off: Picture::read(include_bytes!("../assets/pen-off.png"), home)?,
             fly: Picture::read(include_bytes!("../assets/fly.png"), away)?,
-            glow: Picture::glow(GLOW * flying / FLYING * k),
+            line: Picture::read(include_bytes!("../assets/line.png"), away)?,
         })
     }
 }
@@ -733,6 +748,8 @@ struct Flight {
     /// So long after the last thing it did it goes home by itself, unless a task is going on.
     rest: Duration,
     size: f32,
+    /// Where it has just been, the newest last.
+    trail: VecDeque<(Instant, (f32, f32))>,
     /// What was drawn last: scaling and whether it was plain.
     plain: Option<f32>,
 }
@@ -741,7 +758,7 @@ impl Flight {
     fn new(size: f32, rest: Duration) -> Result<Self> {
         let now = Instant::now();
         // the window with our marks goes right under the one of this class
-        Ok(Self { glass: Glass::new(w!("sayhand pointer"))?, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, size, plain: None })
+        Ok(Self { glass: Glass::new(w!("sayhand pointer"))?, at: None, off: (now, (0.0, 0.0)), leaving: None, tapped: None, busy: now, stays: false, rest, size, trail: VecDeque::new(), plain: None })
     }
 
     /// It is not in the ball.
@@ -758,6 +775,36 @@ impl Flight {
             self.off = (now, (from.0 - x as f32, from.1 - y as f32));
         }
         self.at = Some((x, y));
+        self.pass(home, now);
+    }
+
+    /// It is here now, and what is behind it is to be seen for a moment.
+    fn pass(&mut self, home: (f32, f32), now: Instant) {
+        let Some((at, _)) = self.seen(home, now) else { return };
+        if self.trail.back().is_none_or(|p| (p.1.0 - at.0).hypot(p.1.1 - at.1) >= 1.0) {
+            self.trail.push_back((now, at));
+        }
+        while self.trail.front().is_some_and(|p| now.saturating_duration_since(p.0).as_secs_f32() > TRAILS) {
+            self.trail.pop_front();
+        }
+    }
+
+    /// The tail from the pointer, which is at `at`, back to where there is nothing left of it: how much there is at each point.
+    fn tail(&self, at: (f32, f32), unit: f32, now: Instant) -> Vec<((f32, f32), f32)> {
+        let (mut out, mut gone, mut last) = (vec![(at, 1.0)], 0.0, at);
+        for (since, p) in self.trail.iter().rev() {
+            gone += (p.0 - last.0).hypot(p.1 - last.1);
+            last = *p;
+            let much = (1.0 - now.saturating_duration_since(*since).as_secs_f32() / TRAILS).min(1.0 - gone / (TRAIL * unit));
+            if gone > 0.0 {
+                out.push((*p, much.max(0.0)));
+            }
+            if much <= 0.0 {
+                break;
+            }
+        }
+        // what lies under the pointer itself is nothing that has to be drawn
+        if gone < 6.0 * unit { vec![] } else { out }
     }
 
     fn on_the_way(&self, (since, from): (Instant, (f32, f32)), home: (f32, f32), now: Instant) -> ((f32, f32), f32) {
@@ -777,7 +824,7 @@ impl Flight {
     }
 
     fn moves(&self, now: Instant) -> bool {
-        self.at.is_some() && (self.leaving.is_some() || self.tapped.is_some() || now.saturating_duration_since(self.off.0).as_secs_f32() < CATCH_UP)
+        self.at.is_some() && (self.leaving.is_some() || self.tapped.is_some() || self.trail.len() > 1 || now.saturating_duration_since(self.off.0).as_secs_f32() < CATCH_UP)
     }
 
     fn leave(&mut self, home: (f32, f32), now: Instant) {
@@ -791,44 +838,53 @@ impl Flight {
         if self.leaving.is_none() && !self.stays && self.at.is_some() && now.saturating_duration_since(self.busy) > self.rest {
             self.leave(home, now);
         }
+        self.pass(home, now);
         let Some((at, t)) = self.seen(home, now) else { return false };
         if t >= 1.0 {
             self.glass.hide();
             (self.at, self.leaving, self.tapped, self.plain) = (None, None, None, None);
+            self.trail.clear();
             return true;
         }
         let tap = self.tapped.map(|t| now.saturating_duration_since(t).as_secs_f32() / TAP).filter(|t| *t < 1.0);
         if tap.is_none() {
             self.tapped = None;
         }
-        let (side, light) = (pics.fly.w as f32, pics.glow.w as f32);
-        // the light goes beyond the picture of the pointer
-        let more = ((light - side) / 2.0).max(0.0).ceil();
+        let side = pics.fly.w as f32;
         // it grows into the size it has in the ball
         let grown = 1.0 + (FRAME / self.size - 1.0) * t;
         let press = tap.map_or(1.0, |t| if t < 0.4 { 0.9 } else { 1.0 });
         let unit = side / (self.size + 2.0 * ROOM * self.size / FLYING);
         let tip = (ROOM / FLYING + TIP) * self.size * unit;
-        let whole = (side * (FRAME / self.size).max(1.0) + 2.0 * more).ceil() as usize + 2;
-        let corner = ((at.0 - tip * grown - more).floor(), (at.1 - tip * grown - more).floor());
-        let place = (corner.0 as i32, corner.1 as i32);
-        if tap.is_none() && t == 0.0 && self.plain == Some(k) && self.glass.shown {
-            self.glass.shift(place);
+        let whole = (side * (FRAME / self.size).max(1.0)).ceil() as usize + 2;
+        let corner = ((at.0 - tip * grown).floor(), (at.1 - tip * grown).floor());
+        let tail = self.tail(at, unit * self.size / FLYING, now);
+        if tap.is_none() && t == 0.0 && tail.is_empty() && self.plain == Some(k) && self.glass.shown {
+            self.glass.shift((corner.0 as i32, corner.1 as i32));
             return false;
         }
-        let mut p = Picture::new(whole, whole);
-        let hot = if t == 0.0 { ((tip * grown).ceil() + more, (tip * grown).ceil() + more) } else { (at.0 - corner.0, at.1 - corner.1) };
-        // it goes out on the way home
-        let mid = (hot.0 + (side / 2.0 - tip) * grown, hot.1 + (side / 2.0 - tip) * grown);
-        p.stamp(&pics.glow, (mid.0 - light / 2.0, mid.1 - light / 2.0), light, 1.0 - t, None);
+        // it begins in the middle of the pointer, so it comes out behind it whatever way it goes
+        let behind = BEHIND * self.size / FLYING * unit * grown;
+        let tail: Vec<_> = tail.into_iter().map(|((x, y), much)| ((x + behind, y + behind), much)).collect();
+        // the window reaches to the end of the tail
+        let more = tail.iter().fold([f32::MIN; 4], |m, ((x, y), _)| [m[0].max(corner.0 - x), m[1].max(corner.1 - y), m[2].max(x - corner.0 - whole as f32), m[3].max(y - corner.1 - whole as f32)]).map(|v| if v > -3.0 { v.max(0.0).ceil() + 4.0 } else { 0.0 });
+        let corner = (corner.0 - more[0], corner.1 - more[1]);
+        let place = (corner.0 as i32, corner.1 as i32);
+        let mut p = Picture::new(whole + (more[0] + more[2]) as usize, whole + (more[1] + more[3]) as usize);
+        let hot = if t == 0.0 { ((tip * grown).ceil() + more[0], (tip * grown).ceil() + more[1]) } else { (at.0 - corner.0, at.1 - corner.1) };
+        let tail: Vec<_> = tail.into_iter().map(|((x, y), much)| ((x - corner.0, y - corner.1), much)).collect();
+        p.tail(&tail, THICK * self.size / FLYING * unit, SHINE);
         if let Some(t) = tap {
             let r = 24.0 * self.size / FLYING * unit * (0.25 + 0.75 * curve(PLAIN, t));
             p.fill([hot.0 - r, hot.1 - r, hot.0 + r, hot.1 + r], INK, 0.45 * (1.0 - t), |x, y| (x - hot.0).hypot(y - hot.1) - r);
         }
         let s = grown * press;
-        p.stamp(&pics.fly, (hot.0 - tip * s, hot.1 - tip * s), side * s, 1.0, None);
+        for (pic, much) in [(&pics.fly, 1.0), (&pics.line, 1.0 - t)] {
+            // the line goes out on the way home
+            p.stamp(pic, (hot.0 - tip * s, hot.1 - tip * s), side * s, much, None);
+        }
         let _ = self.glass.show(&p, place, 1.0);
-        self.plain = (tap.is_none() && t == 0.0).then_some(k);
+        self.plain = (tap.is_none() && t == 0.0 && tail.is_empty()).then_some(k);
         false
     }
 }
@@ -1624,7 +1680,7 @@ mod tests {
     #[test]
     fn the_pictures_are_there_and_clean() {
         let p = Pictures::new(1.0, FLYING).unwrap();
-        for (name, p) in [("ball", &p.ball), ("light", &p.light), ("pen", &p.pen), ("ball off", &p.ball_off), ("pen off", &p.pen_off), ("fly", &p.fly)] {
+        for (name, p) in [("ball", &p.ball), ("light", &p.light), ("pen", &p.pen), ("ball off", &p.ball_off), ("pen off", &p.pen_off), ("fly", &p.fly), ("line", &p.line)] {
             assert!(p.px.as_chunks::<4>().0.iter().all(|c| c[..3].iter().all(|v| *v <= c[3])), "{name} is premultiplied");
             assert!(p.px.as_chunks::<4>().0.iter().any(|c| c[3] == 255), "{name}");
         }
@@ -1915,6 +1971,23 @@ mod tests {
             f.stays = false;
             assert!(!f.draw(&pics, 1.0, home, now + Duration::from_secs(61)) && f.leaving.is_some());
             assert!(f.draw(&pics, 1.0, home, now + Duration::from_secs(63)) && !f.out());
+            // behind it there is a tail while it moves, thinner and thinner, and soon nothing of it is left
+            f.go(500, 600, home);
+            let now = Instant::now() + Duration::from_secs(1);
+            f.off.0 = now - Duration::from_secs(1);
+            f.trail = (0..=10u64).map(|i| (now - Duration::from_millis(100 - 10 * i), (400.0 + 10.0 * i as f32, 600.0))).collect();
+            let tail = f.tail((500.0, 600.0), 1.0, now);
+            assert!(tail.len() > 5 && tail.windows(2).all(|w| w[1].0.0 < w[0].0.0 && w[1].1 < w[0].1), "{tail:?}");
+            let width = |f: &Flight| {
+                let mut r = RECT::default();
+                GetWindowRect(f.glass.hwnd, &mut r).unwrap();
+                r.right - r.left
+            };
+            f.draw(&pics, 1.0, home, now);
+            let with = width(&f);
+            assert!(f.moves(now) && f.plain.is_none());
+            f.draw(&pics, 1.0, home, now + Duration::from_secs(1));
+            assert!(with > width(&f) + 20 && f.plain == Some(1.0) && !f.moves(now + Duration::from_secs(1)), "{with} {}", width(&f));
         })
         .join()
         .unwrap();

@@ -99,7 +99,7 @@ section!(App { language: Language = Language::Auto, proxy: String = String::new(
 section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
-section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [80.0, 110.0, 200.0], in_a_row_ms: Way = [60.0, 90.0, 160.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
+section!(Mouse { size: u32 = 16, rest_s: f64 = 0.5, speed: Speed = Speed::Fast, fast_ms: Way = [55.0, 75.0, 140.0], in_a_row_ms: Way = [40.0, 60.0, 110.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
 section!(Model {
     provider: String = OPENAI.into(), session: bool = true, film: bool = true, stay_large: u32 = 2, afresh: bool = true, max_parallel: usize = 1, hedge_ms: u64 = 2500,
@@ -646,7 +646,7 @@ impl Config {
         })
     }
 
-    /// A file of an earlier version has every value in it as it was delivered then. What the user has never touched becomes quicker with the
+    /// A file of an earlier version has every value in it as it was delivered then. What the user has never touched changes with the
     /// program; what they have chosen stays.
     fn hurry(&mut self) {
         fn instead<T: PartialEq>(now: &mut T, delivered: T, quick: T) {
@@ -655,8 +655,12 @@ impl Config {
             }
         }
         let (mouse, screen) = (Mouse::default(), Screen::default());
-        instead(&mut self.mouse.fast_ms, [180.0, 260.0, 520.0], mouse.fast_ms);
-        instead(&mut self.mouse.in_a_row_ms, [110.0, 170.0, 320.0], mouse.in_a_row_ms);
+        for (fast, in_a_row) in [([180.0, 260.0, 520.0], [110.0, 170.0, 320.0]), ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0])] {
+            instead(&mut self.mouse.fast_ms, fast, mouse.fast_ms);
+            instead(&mut self.mouse.in_a_row_ms, in_a_row, mouse.in_a_row_ms);
+        }
+        instead(&mut self.mouse.size, 20, mouse.size);
+        instead(&mut self.mouse.rest_s, 4.0, mouse.rest_s);
         instead(&mut self.screen.quiet_ms, 150, screen.quiet_ms);
         // every answer takes longer with a longer conversation; with 9000 it forgets what it has read. The others get larger pictures
         if self.provider.api == Api::OpenAi {
@@ -1016,7 +1020,7 @@ mod tests {
             "[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"openai\"\nmodel = \"m\"",
         ]
         .map(|t| read(t).unwrap());
-        assert!(all.iter().all(|c| values(c) == (true, 1, true, 2000, 700, 100, [80.0, 110.0, 200.0]) && c.provider.effort == "none"));
+        assert!(all.iter().all(|c| values(c) == (true, 1, true, 2000, 700, 100, [55.0, 75.0, 140.0]) && c.provider.effort == "none"));
         assert_eq!(all.each_ref().map(|c| c.provider.remembers()), [true, false, false, true]);
         assert_eq!((all[0].provider.tier.as_str(), all[3].provider.name.as_str()), (FAST, "cheap"));
         // the command line may name another
@@ -1302,11 +1306,15 @@ mod tests {
     fn what_was_delivered_with_an_earlier_version_becomes_quicker() {
         let with = |text: &str| Config::parse(text, None).and_then(|c| c.settle(None)).unwrap();
         let is = |c: &Config| (c.mouse.fast_ms, c.mouse.in_a_row_ms, c.screen.quiet_ms, c.provider.keep_tokens);
-        let quick = ([80.0, 110.0, 200.0], [60.0, 90.0, 160.0], 100, 20000);
+        let quick = ([55.0, 75.0, 140.0], [40.0, 60.0, 110.0], 100, 20000);
         assert_eq!((is(&with("")), is(&Config::delivered())), (quick, quick));
+        assert_eq!([with("[mouse]\nrest_s = 4.0"), with("[mouse]\nrest_s = 3"), Config::delivered()].map(|c| c.mouse.rest_s), [0.5, 3.0, 0.5]);
         // that file had every value in it, and a line that means nothing any more
         let old = "[mouse]\nfast_ms = [180, 260, 520]\nin_a_row_ms = [110, 170, 320]\n[screen]\nquiet_ms = 150\n[provider.openai]\nkeep_tokens = 32000\n[model]\n";
         assert_eq!([with(old), with(&format!("{old}ultra = false")), with(&format!("{old}ultra = true"))].each_ref().map(is), [quick; 3]);
+        let last = with("[mouse]\nsize = 20\nfast_ms = [80, 110, 200]\nin_a_row_ms = [60, 90, 160]");
+        assert_eq!((last.mouse.size, last.mouse.fast_ms, last.mouse.in_a_row_ms), (16, quick.0, quick.1));
+        assert_eq!(with("[mouse]\nsize = 24").mouse.size, 24);
         let own = with("[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
         assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
         // the others are as quick, and remember more

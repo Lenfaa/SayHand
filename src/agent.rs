@@ -1442,7 +1442,7 @@ impl Agent {
             return None;
         }
         let t = &self.task;
-        let at_work = (!t.resting || t.waiting.is_some() || t.step) && (self.paused.is_none() || self.pause().is_some());
+        let at_work = self.at_work();
         // as long as the name is there, everything that is said goes to the model
         let named = self.name.is_some() && self.open();
         // the first answer may take a while, and until then nothing else shows that the user was heard
@@ -1461,6 +1461,12 @@ impl Agent {
             None => "执行中",
         };
         Some(self.at_the_top(text, true, at_work && !t.step && self.paused.is_none()))
+    }
+
+    /// It is our turn, or the user is to do a step that belongs to it.
+    fn at_work(&self) -> bool {
+        let t = &self.task;
+        (!t.resting || t.waiting.is_some() || t.step) && (self.paused.is_none() || self.pause().is_some())
     }
 
     /// The model has taken the task up.
@@ -1549,12 +1555,12 @@ impl Agent {
         Duration::from_secs(self.cfg.session.stand_by_s)
     }
 
-    /// Our pointer waits where it did something last, also for a while after the end: one small thing often follows the other, and between them
-    /// it does not matter who judges what is said, or that half a sentence led to nothing. But only work brings it out.
-    fn pointer_stays(&self, bar: Option<&Bar>) -> bool {
-        let wait = if self.whole() { Duration::from_secs_f64(self.cfg.mouse.rest_s) } else { self.standby() };
+    /// Our pointer waits where it did something last as long as there is something to do, or to say yes to. Then it goes home, however long the
+    /// task itself stands by: a pointer that stays out looks as if there were more to come. Only work brings it out.
+    fn pointer_stays(&self) -> bool {
+        let wait = Duration::from_secs_f64(self.cfg.mouse.rest_s);
         let lately = [self.task.finished, self.was_done].iter().flatten().any(|t| t.elapsed() < wait);
-        self.under_way() || self.stays && (lately || bar.is_some_and(|b| b.stop))
+        self.under_way() && (self.at_work() || self.confirm.is_some()) || self.stays && lately
     }
 
     /// The same and more for the ball of the interface.
@@ -1586,7 +1592,7 @@ impl Agent {
             }
         }
         let bar = self.bar();
-        let stays = self.pointer_stays(bar.as_ref());
+        let stays = self.pointer_stays();
         if stays != std::mem::replace(&mut self.stays, stays) {
             if stays { self.tip.stay() } else { self.tip.leave() }
         }

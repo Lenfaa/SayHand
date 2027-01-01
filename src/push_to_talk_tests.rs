@@ -587,15 +587,23 @@ async fn without_continuous_listening_the_pointer_only_rests() {
 }
 
 #[tokio::test]
-async fn while_listening_the_pointer_stands_by_even_after_typing() {
+async fn while_listening_the_task_stands_by_but_the_pointer_goes_home() {
     let mut r = rig("pointer-waits");
     r.a.cfg.mouse.rest_s = 0.0;
     let mut r = click_by_typing(r);
-    assert!(r.a.tip.get().is_some());
-    let over = r.a.standby();
-    r.a.task.finished = r.a.task.finished.map(|t| t - over);
+    assert!(r.a.stands_by() && r.a.tip.get().is_none());
+    // it comes out again for what follows, and does not wait outside for an answer either
+    r.type_in("再点一下");
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 100, y: 100 });
+    r.a.tip.at(100, 100);
     r.a.show_bar();
-    assert!(r.a.tip.get().is_none());
+    assert!(r.a.tip.get().is_some());
+    r.done(true);
+    let id = r.flight();
+    r.answers(id, vec![Action::Wait { on: WaitFor::User }]);
+    r.a.show_bar();
+    assert!(r.a.task.finished.is_none() && r.a.tip.get().is_none());
 }
 
 #[tokio::test]

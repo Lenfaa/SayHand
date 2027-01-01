@@ -2690,7 +2690,8 @@ mod tests {
         r.tx.send(Job::Aim { gen_: 1, x: 620, y: 10, basis: r.basis.clone() }).unwrap();
         let t = Instant::now();
         r.go(Action::Move { x: 620, y: 10 });
-        assert!((150..500).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+        // in a row it takes 25 ms less
+        assert!((130..500).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
     }
 
     #[test]

@@ -187,10 +187,12 @@ impl Safe {
 
     fn write(&self, name: &str, text: &str) -> Result<()> {
         ensure!(Self::holds(name), "key_env 不能是 \"{name}\"");
-        std::fs::create_dir_all(&self.0)?;
-        let part = self.file(name).with_extension("part");
-        std::fs::write(&part, crate::wincrypt::seal(text.as_bytes())?)?;
-        std::fs::rename(&part, self.file(name)).with_context(|| format!("无法写入 {}", self.file(name).display()))
+        let sealed = crate::wincrypt::seal(text.as_bytes())?;
+        let (file, part) = (self.file(name), self.file(name).with_extension("part"));
+        let failed = |path: &Path| format!("{} {}", t("无法保存 API Key", "Couldn’t save the API key"), path.display());
+        std::fs::create_dir_all(&self.0).with_context(|| failed(&self.0))?;
+        std::fs::write(&part, sealed).with_context(|| failed(&part))?;
+        std::fs::rename(&part, &file).with_context(|| failed(&file))
     }
 
     /// Keys that are only in this file, which lies where the settings were before, are kept here from now on. One that is found without the file
@@ -275,6 +277,27 @@ mod tests {
         safe.put_for("K", " sk-entered-here ", "https://a.example").unwrap();
         assert_eq!((safe.get("K").as_deref(), safe.read("K").as_deref()), (Some("sk-entered-here"), Some("sk-entered-here\nhttps://a.example")));
         std::fs::remove_dir_all(&safe.0).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_saved_says_where_and_why() {
+        let dir = std::env::temp_dir().join(format!("sayhand-safe-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let safe = Safe(dir.join("in"));
+        let fails = |at: &Path| {
+            let e = format!("{:#}", safe.put("K", "fake-key").unwrap_err());
+            assert!(e.starts_with(&format!("无法保存 API Key {}: ", at.display())) && e.contains("os error") && !e.contains("fake-key"), "{e}");
+        };
+        // something else is in the way: of the folder, of the new file, of the old one
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&safe.0, "").unwrap();
+        fails(&safe.0);
+        std::fs::remove_file(&safe.0).unwrap();
+        std::fs::create_dir_all(safe.0.join("K.part")).unwrap();
+        fails(&safe.0.join("K.part"));
+        std::fs::rename(safe.0.join("K.part"), safe.file("K")).unwrap();
+        fails(&safe.file("K"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Whoever writes the settings chooses the name of the key and the address.

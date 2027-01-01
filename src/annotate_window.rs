@@ -125,6 +125,45 @@ impl D2 {
         Ok(unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? })
     }
 
+    /// While they are being written: the dot behind the last letter, how far the words reach to the right so far, and how much of the height of
+    /// all lines is not needed yet. A line opens just before its first letter comes. `starts`: where each letter begins, in the units of the layout.
+    fn front(layout: &IDWriteTextLayout, starts: &[u32], font: f32, shown: f32, soft: f32) -> Result<(P, f32, f32)> {
+        let end = |i: usize| -> Result<P> {
+            let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+            unsafe { layout.HitTestTextPosition(starts[i], true, &mut x, &mut y, &mut m)? };
+            Ok((x, y + m.height / 2.0))
+        };
+        // right of the letter that appears now; it slides along with the words, but not from one line to the next
+        let front = (shown + 1.0).min(starts.len() as f32);
+        let (a, b) = (end(front as usize - 1)?, end((front as usize).min(starts.len() - 1))?);
+        let b = if b.1 == a.1 && b.0 > a.0 { b } else { a };
+        let x = a.0 + (b.0 - a.0) * front.fract();
+        let mut n = 0;
+        let _ = unsafe { layout.GetLineMetrics(None, &mut n) };
+        let mut lines = vec![DWRITE_LINE_METRICS::default(); n as usize];
+        unsafe { layout.GetLineMetrics(Some(&mut lines), &mut n)? };
+        let (mut right, mut shut, mut from) = (x, 0.0, 0);
+        for (i, l) in lines.iter().enumerate() {
+            let first = starts.partition_point(|s| *s < from);
+            from += l.length;
+            let next = starts.partition_point(|s| *s < from);
+            if i > 0 {
+                let t = ((shown + 0.7 * soft - first as f32) / (1.2 * soft)).clamp(0.0, 1.0);
+                shut += l.height * (1.0 - t * t * (3.0 - 2.0 * t));
+            }
+            let letters = next - l.newlineLength.min(1) as usize;
+            if (next as f32) < front && letters > first {
+                right = right.max(end(letters - 1)?.0);
+            }
+        }
+        Ok(((x + 0.51 * font, a.1), right, shut))
+    }
+
+    /// Where each letter begins.
+    fn starts(text: &str) -> Vec<u32> {
+        text.chars().scan(0, |at, c| Some(std::mem::replace(at, *at + c.len_utf16() as u32))).collect()
+    }
+
     /// What is behind words.
     fn plate(&self, brush: &ID2D1SolidColorBrush, [x0, y0, x1, y1]: Rf, pad: P, color: Rgb, alpha: f32) {
         let radius = (pad.1 * 1.4).min((y1 - y0) / 2.0);
@@ -204,39 +243,27 @@ impl D2 {
                         t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     }
                     Draw::Writing { area: [x0, y0, x1, y1], text, font, pad, color, plate, alpha, shown, soft, dot } => {
-                        if let Some(p) = plate {
-                            self.plate(&brush, [*x0, *y0, *x1, *y1], *pad, *p, *alpha);
-                        }
                         let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0)?;
-                        let (at, mut from) = ((x0 + pad.0, y0 + pad.1), 0);
-                        // where each letter begins, in the units of the layout
-                        let mut starts = vec![];
+                        let (at, starts) = ((x0 + pad.0, y0 + pad.1), Self::starts(text));
+                        let front = if starts.is_empty() { None } else { Some(Self::front(&layout, &starts, *font, *shown, *soft)?) };
+                        if let Some(p) = plate {
+                            // it grows with the words
+                            let (right, low) = front.map_or((*x1, *y1), |(_, right, shut)| ((at.0 + right + pad.0).min(*x1), y1 - shut));
+                            self.plate(&brush, [*x0, *y0, right, low], *pad, *p, *alpha);
+                        }
                         for (i, c) in text.chars().enumerate() {
                             let there = ((shown - i as f32) / soft).clamp(0.0, 1.0);
-                            let n = c.len_utf16() as u32;
                             if there < 1.0 {
                                 let faint = t.CreateSolidColorBrush(&rgba(*color, there * alpha), None)?;
-                                layout.SetDrawingEffect(&faint, DWRITE_TEXT_RANGE { startPosition: from, length: n })?;
+                                layout.SetDrawingEffect(&faint, DWRITE_TEXT_RANGE { startPosition: starts[i], length: c.len_utf16() as u32 })?;
                             }
-                            starts.push(from);
-                            from += n;
                         }
                         brush.SetColor(&rgba(*color, *alpha));
                         t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        if *dot > 0.0 && !starts.is_empty() {
-                            let end = |i: usize| -> Result<P> {
-                                let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
-                                layout.HitTestTextPosition(starts[i], true, &mut x, &mut y, &mut m)?;
-                                Ok((x, y + m.height / 2.0))
-                            };
-                            // right of the letter that appears now; it slides along with the words, but not from one line to the next
-                            let front = (shown + 1.0).min(starts.len() as f32);
-                            let (a, b) = (end(front as usize - 1)?, end((front as usize).min(starts.len() - 1))?);
-                            let b = if b.1 == a.1 && b.0 > a.0 { b } else { a };
+                        if let Some((d, ..)) = front.filter(|_| *dot > 0.0) {
                             let r = 0.27 * font;
-                            let x = at.0 + a.0 + (b.0 - a.0) * front.fract() + 0.24 * font + r;
                             brush.SetColor(&rgba(*color, dot * alpha));
-                            t.FillEllipse(&D2D1_ELLIPSE { point: v((x, at.1 + a.1)), radiusX: r * dot, radiusY: r * dot }, &brush);
+                            t.FillEllipse(&D2D1_ELLIPSE { point: v((at.0 + d.0, at.1 + d.1)), radiusX: r * dot, radiusY: r * dot }, &brush);
                         }
                     }
                     Draw::Stroke { .. } => {}
@@ -266,6 +293,14 @@ impl Measure for D2 {
             Ok(()) => (m.widthIncludingTrailingWhitespace.min(max_w).ceil(), m.height.ceil()),
             Err(_) => (text.chars().count() as f32 * font, font * 1.4),
         }
+    }
+
+    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
+        let starts = Self::starts(text);
+        if starts.is_empty() {
+            return None;
+        }
+        Self::front(&self.layout(text, font, max_w).ok()?, &starts, font, shown, 1.0).ok().map(|f| f.0)
     }
 }
 
@@ -347,6 +382,10 @@ impl Canvas {
 impl Measure for Canvas {
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         self.d2.text(text, font, max_w)
+    }
+
+    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
+        self.d2.dot(text, font, max_w, shown)
     }
 }
 

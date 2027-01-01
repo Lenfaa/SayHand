@@ -123,9 +123,16 @@ pub struct Tip {
     now: Arc<Mutex<Place>>,
 }
 
+/// So long after the last thing it did it may be in the middle of something.
+const AT_WORK: Duration = Duration::from_millis(400);
+
 #[derive(Default)]
 struct Place {
     at: Option<(i32, i32)>,
+    /// It is seen here instead, beside words that are being written. Nothing is ever pressed there.
+    beside: Option<(i32, i32)>,
+    /// When it last did something.
+    used: Option<Instant>,
     since: Option<Instant>,
     stays: bool,
 }
@@ -144,7 +151,7 @@ impl Tip {
     /// None while it is not on the screen.
     pub fn get(&self) -> Option<(i32, i32)> {
         let n = self.now.lock().unwrap();
-        n.at.filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
+        n.beside.or(n.at).filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
     }
 
     /// Where it was last, also if it has left the screen since.
@@ -155,9 +162,23 @@ impl Tip {
     pub fn at(&self, x: i32, y: i32) {
         {
             let mut n = self.now.lock().unwrap();
-            (n.at, n.since) = (Some((x, y)), Some(Instant::now()));
+            let now = Some(Instant::now());
+            (n.at, n.beside, n.used, n.since) = (Some((x, y)), None, now, now);
         }
         self.pointer.at(x, y);
+    }
+
+    /// Go along with words that are being written, unless there is something to do with it: that always comes first.
+    pub fn beside(&self, x: i32, y: i32) -> bool {
+        {
+            let mut n = self.now.lock().unwrap();
+            if n.used.is_some_and(|t| t.elapsed() < AT_WORK) {
+                return false;
+            }
+            (n.beside, n.since) = (Some((x, y)), Some(Instant::now()));
+        }
+        self.pointer.at(x, y);
+        true
     }
 
     pub fn press(&self) {

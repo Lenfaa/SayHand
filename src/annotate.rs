@@ -156,6 +156,12 @@ impl Shape {
 pub trait Measure {
     /// Width and height of `text` at `font` pixels, wrapped at `max_w`.
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32);
+    /// Where the dot behind the last letter is when so many of them are written, counted from the corner of the text.
+    fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<P> {
+        let there: String = text.chars().take(shown as usize + 1).collect();
+        let (w, h) = self.text(there.rsplit('\n').next()?, font, 1e6);
+        Some((w % max_w, self.text(&there, font, max_w).1 - h / 2.0))
+    }
 }
 
 /// How a mark is to look. None: the usual.
@@ -263,6 +269,8 @@ pub struct Mark {
     more: bool,
     /// Since when all of it is known.
     whole: Instant,
+    /// At the edge of the screen a text that gets longer has to make room for itself. So far it has still to go, and since when.
+    room: Option<(P, Instant)>,
     slide: Option<Slide>,
     gone: Option<Instant>,
     how: How,
@@ -290,6 +298,10 @@ const APPEARS: f32 = 0.12;
 const DOT_GOES: f32 = 0.18;
 /// Long text is written faster rather than taking long.
 const MAX_WRITE: f32 = 1.0;
+/// How long it takes to make room.
+const MAKES_ROOM: Duration = Duration::from_millis(200);
+/// Our pointer comes to the words, and from the end of a line to the next, in this time.
+const TO_THE_WORDS: Duration = Duration::from_millis(220);
 /// Letters are wiped faster than they are written.
 const WIPED_PER_S: f32 = 90.0;
 const MAX_WIPE: f32 = 0.35;
@@ -438,6 +450,7 @@ impl Mark {
             run: (now, 0.0, LETTERS_PER_S),
             more: false,
             whole: now,
+            room: None,
             slide: None,
             gone: None,
             how: How::Faded,
@@ -710,7 +723,8 @@ impl Mark {
             let (w, h, b, edge) = (tw + 2.0 * pad.0, th + 2.0 * pad.1, self.place.bounds, BUTTON * s);
             let x = at.0.clamp(b[0] + edge, (b[2] - edge - w).max(b[0] + edge));
             let y = at.1.clamp(b[1] + edge, (b[3] - edge - h).max(b[1] + edge));
-            return Some(([x, y, x + w, y + h], font, pad));
+            let (dx, dy) = self.still_to_go(now);
+            return Some(([x + dx, y + dy, x + dx + w, y + dy + h], font, pad));
         }
         if self.text.is_empty() && !old {
             return None;
@@ -747,9 +761,29 @@ impl Mark {
         }
     }
 
+    fn still_to_go(&self, now: Instant) -> P {
+        self.room.map_or((0.0, 0.0), |(by, t)| lerp(by, (0.0, 0.0), ease(t, t + MAKES_ROOM, now)))
+    }
+
     /// Still drawing, writing, moving or fading.
     fn busy(&self, now: Instant) -> bool {
-        now < self.appears_until() || !self.live(now)
+        now < self.appears_until() || !self.live(now) || self.room.is_some_and(|r| now < r.1 + MAKES_ROOM)
+    }
+
+    /// While a text is being written, or more of it is to come: so many letters are there, and those that are only half there count in part.
+    fn writing(&self, now: Instant) -> Option<f32> {
+        let (head, tail) = kept(&self.was, &self.text);
+        let (soft, on) = (APPEARS * self.run.2, self.is_text() && tail == 0 && now >= self.run.0 && (self.more || now < self.appears_until()));
+        // letters that were there before count as well
+        on.then(|| head as f32 + self.written(now).min(self.pace().1 as f32 + soft))
+    }
+
+    /// Where our pointer is to be while this is written: right behind the last letter, and below it, so that it hides none.
+    fn pen(&self, now: Instant, m: &dyn Measure) -> Option<P> {
+        let shown = self.writing(now).filter(|_| self.live(now) && !self.text.is_empty() && (self.more || now < self.finished_at()))?;
+        let (area, font, pad) = self.text_area(now, m)?;
+        let d = m.dot(&self.text, font, area[2] - area[0] - 2.0 * pad.0 + 1.0, shown)?;
+        Some((area[0] + pad.0 + d.0 + 0.3 * font, area[1] + pad.1 + d.1 + 0.3 * font))
     }
 
     /// What hides the screen below: a text or a filled shape.
@@ -814,12 +848,11 @@ impl Mark {
                 (false, Some(p)) => letters_on(p),
                 _ => self.color,
             };
-            let (head, tail) = kept(&self.was, &self.text);
-            if self.is_text() && tail == 0 && now >= self.run.0 && (self.more || now < self.appears_until()) {
+            if let Some(shown) = self.writing(now) {
                 let (soft, end) = (APPEARS * self.run.2, self.finished_at().max(self.whole));
                 let dot = if self.more { 1.0 } else { 1.0 - now.saturating_duration_since(end).as_secs_f32() / DOT_GOES };
-                // letters that were there before count as well
-                let shown = head as f32 + self.written(now).min(self.pace().1 as f32 + soft);
+                // where nothing was before, it does not pop up
+                let alpha = if self.was.is_empty() { alpha * ease(self.typed_at, self.typed_at + Duration::from_secs_f32(APPEARS), now) } else { alpha };
                 out.push(Draw::Writing { area, text: self.text.clone(), font, pad, color, plate, alpha, shown, soft, dot: dot.clamp(0.0, 1.0) });
                 return;
             }
@@ -1124,6 +1157,7 @@ impl Scene {
         }
         let k = self.get(id, now).expect("found above");
         let hold = k.text_area(now, m).map(|t| t.0).filter(|_| k.is_text());
+        k.room = None;
         if let (Some(a), Shape::Text(at)) = (hold, &mut k.shape) {
             // a text at the edge of the screen may not be where it was asked for
             *at = (a[0], a[1]);
@@ -1244,6 +1278,11 @@ impl Scene {
     /// Where our pointer is while it carries something.
     pub fn tip(&self, now: Instant) -> Option<P> {
         self.marks.iter().filter_map(|m| m.slide.as_ref()).find(|s| s.out <= now && now < s.end).map(|s| s.pointer(now))
+    }
+
+    /// Where it is to be while something is written: at what was begun last.
+    pub fn pen(&self, now: Instant, m: &dyn Measure) -> Option<P> {
+        self.marks.iter().rev().find_map(|k| k.pen(now, m))
     }
 
     fn remember(&mut self, m: Mark, now: Instant) {
@@ -1570,7 +1609,18 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
         Cmd::Put { id, shape, text, more, look, stay, answer, with, place } => {
             let mut k = Mark::new(&id, shape, &text, look, place, now);
             (k.stay, k.answer, k.with, k.more) = (stay, answer, with, more);
-            sc.put(k, now)
+            let before = sc.get(&id, now).filter(|k| k.is_text()).and_then(|k| Some((k.shape.clone(), k.text_area(now, m)?.0)));
+            let e = sc.put(k, now);
+            if let (Some((was, a)), Some(k)) = (before, sc.get(&id, now)) && k.shape == was {
+                let left = k.still_to_go(now);
+                if let Some((b, ..)) = k.text_area(now, m) {
+                    let by = (a[0] - b[0] + left.0, a[1] - b[1] + left.1);
+                    if by != left {
+                        k.room = Some((by, now));
+                    }
+                }
+            }
+            e
         }
         Cmd::Line { id, n, text } => sc.set_line(&id, n, &text, now),
         Cmd::Restyle { which, look } => sc.restyle(&which, look, now),
@@ -1591,11 +1641,38 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
     }
 }
 
+/// Our pointer on its way along with the words.
+#[derive(Default)]
+struct Ride {
+    /// So far it was away from where it is to be, and since when it has been catching up.
+    off: Option<(P, Instant)>,
+    /// Where it was to be last.
+    to: Option<P>,
+}
+
+impl Ride {
+    /// It is to be here now; `from`: where it is seen. It never jumps, neither to the words nor to the next line.
+    fn at(&mut self, to: P, from: Option<P>, now: Instant) -> P {
+        let left = |r: &Self| r.off.map_or((0.0, 0.0), |(by, t)| lerp(by, (0.0, 0.0), ease(t, t + TO_THE_WORDS, now)));
+        match self.to {
+            // out of the ball it comes by itself
+            None => self.off = from.map(|f| ((f.0 - to.0, f.1 - to.1), now)),
+            Some(p) if (p.1 - to.1).abs() > 3.0 || p.0 - to.0 > 3.0 => {
+                let l = left(self);
+                self.off = Some(((p.0 + l.0 - to.0, p.1 + l.1 - to.1), now));
+            }
+            Some(_) => {}
+        }
+        self.to = Some(to);
+        add(to, left(self))
+    }
+}
+
 fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watch, on_areas: Box<dyn Fn(&[Rf]) + Send>, tip: Tip) {
     let mut sc = Scene::default();
     let mut last_areas: Vec<Rf> = vec![];
     let mut button: Option<(String, Rf, bool)> = None;
-    let (mut moving, mut rev, mut moves, mut alive) = (false, 0, 0, 0);
+    let (mut moving, mut rev, mut moves, mut alive, mut ride) = (false, 0, 0, 0, Ride::default());
     loop {
         let wait = if moving { FRAME } else if sc.marks.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(40) };
         let mut next = match rx.recv_timeout(wait) {
@@ -1620,6 +1697,13 @@ fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watc
         p.pump();
         if let Some(t) = sc.tip(now) {
             tip.at(t.0.round() as i32, t.1.round() as i32);
+        } else if let Some(to) = sc.pen(now, p.as_ref()) {
+            let t = ride.at(to, tip.get().map(|p| (p.0 as f32, p.1 as f32)), now);
+            if !tip.beside(t.0.round() as i32, t.1.round() as i32) {
+                ride = Ride::default();
+            }
+        } else {
+            ride = Ride::default();
         }
         // once more after the last movement, so that the finished picture is shown
         let paint = !answers.is_empty() || sc.busy(now) || moving;
@@ -1857,6 +1941,50 @@ pub mod tests {
         assert_eq!(put(&mut sc, "u", line(4), "", t + MS(50)), Effect::Same, "the final call changes nothing");
         assert!(drawn(&sc.marks[0], t + MS(60)) > after, "and does not start over");
         assert_eq!(sc.marks.len(), 1);
+    }
+
+    #[test]
+    fn our_pointer_goes_along_with_the_words_and_never_jumps() {
+        let now = Instant::now();
+        let mut sc = Scene::default();
+        put(&mut sc, "r", Shape::Text((100.0, 100.0)), "第一行有八个字\n第二行", now);
+        let (mut ride, mut last, mut seen) = (Ride::default(), (1500.0, 800.0), vec![]);
+        for ms in (0..400).step_by(16) {
+            let at = now + MS(ms);
+            let Some(to) = sc.pen(at, &Mono) else { break };
+            let p = ride.at(to, Some(last), at);
+            assert!(dist(last, p) < 260.0, "{ms} ms: from {last:?} to {p:?}");
+            last = p;
+            seen.push(p);
+        }
+        // 10 letters take 0.18 s, and then it is let go
+        assert!((10..14).contains(&seen.len()) && sc.pen(now + MS(400), &Mono).is_none(), "{}", seen.len());
+        // it works at the same time: that comes first, and what is pressed is where it was last at work
+        let tip = Tip::new(crate::overlay::NoPointer, Duration::from_secs(1));
+        assert!(tip.beside(5, 6) && tip.get() == Some((5, 6)) && tip.last().is_none());
+        tip.at(1, 2);
+        assert!(!tip.beside(7, 8) && tip.get() == Some((1, 2)));
+        std::thread::sleep(MS(450));
+        assert!(tip.beside(7, 8) && tip.get() == Some((7, 8)) && tip.last() == Some((1, 2)));
+    }
+
+    #[test]
+    fn a_text_at_the_edge_makes_room_without_a_jump() {
+        let now = Instant::now();
+        let mut sc = Scene::default();
+        let write = |sc: &mut Scene, text: &str, ms| {
+            let c = Cmd::Put { id: "r".into(), shape: Shape::Text((1700.0, 100.0)), text: text.into(), more: true, look: Look::default(), stay: Stay::Keep, answer: true, with: None, place: SCREEN };
+            apply(sc, c, None, now + MS(ms), &Mono);
+        };
+        let left = |sc: &Scene, ms| sc.marks[0].text_area(now + MS(ms), &Mono).unwrap().0[0];
+        write(&mut sc, "一二三", 0);
+        assert_eq!(left(&sc, 0), 1700.0);
+        write(&mut sc, &"一二三四五六七八九十".repeat(2), 100);
+        assert!((left(&sc, 100) - 1700.0).abs() < 1.0);
+        let half = left(&sc, 200);
+        write(&mut sc, &"一二三四五六七八九十".repeat(3), 200);
+        assert!((left(&sc, 200) - half).abs() < 1.0 && half < 1700.0);
+        assert!(sc.busy(now + MS(300)) && left(&sc, 450) + 30.0 * 18.0 + 30.0 <= 1920.0);
     }
 
     #[test]

@@ -805,6 +805,8 @@ impl Glass {
     }
 
     fn show(&mut self, p: &Picture, at: (i32, i32), alpha: f32) -> Result<()> {
+        #[cfg(test)]
+        tests::film(self.hwnd, tests::Seen::Picture(p, at, alpha));
         let (w, h) = (p.w as i32, p.h as i32);
         if self.dib.as_ref().is_none_or(|d| d.w < w || d.h < h) {
             let old = self.dib.as_ref().map_or((0, 0), |d| (d.w, d.h));
@@ -825,11 +827,15 @@ impl Glass {
     }
 
     fn shift(&self, at: (i32, i32)) {
+        #[cfg(test)]
+        tests::film(self.hwnd, tests::Seen::Moved(at));
         let _ = unsafe { SetWindowPos(self.hwnd, None, at.0, at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
     fn hide(&mut self) {
         if std::mem::take(&mut self.shown) {
+            #[cfg(test)]
+            tests::film(self.hwnd, tests::Seen::Gone);
             let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
     }
@@ -2296,6 +2302,135 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    pub enum Seen<'a> {
+        Picture(&'a Picture, (i32, i32), f32),
+        Moved((i32, i32)),
+        Gone,
+    }
+
+    /// What our windows show, for a film: no camera gets to see them. When, which window, where, how large, how much of it, and the pixels.
+    type Shot = (Instant, isize, (i32, i32), (usize, usize), f32, Vec<u8>);
+    static FILM: std::sync::Mutex<Option<Vec<Shot>>> = std::sync::Mutex::new(None);
+
+    pub fn film(h: HWND, s: Seen) {
+        if let Some(f) = FILM.lock().unwrap().as_mut() {
+            f.push(match s {
+                Seen::Picture(p, at, alpha) => (Instant::now(), h.0 as isize, at, (p.w, p.h), alpha, p.px.clone()),
+                Seen::Moved(at) => (Instant::now(), h.0 as isize, at, (0, 0), 1.0, vec![]),
+                Seen::Gone => (Instant::now(), h.0 as isize, (0, 0), (0, 0), 0.0, vec![]),
+            });
+        }
+    }
+
+    /// The marks, in the same film.
+    struct Camera(D2);
+
+    impl Measure for Camera {
+        fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
+            self.0.text(text, font, max_w)
+        }
+        fn dot(&self, text: &str, font: f32, max_w: f32, shown: f32) -> Option<(f32, f32)> {
+            self.0.dot(text, font, max_w, shown)
+        }
+    }
+
+    impl crate::annotate::Painter for Camera {
+        fn show(&mut self, draws: &[crate::annotate::Draw], area: Option<crate::annotate::Rf>) -> Result<()> {
+            let Some(area) = area.filter(|_| !draws.is_empty()) else {
+                film(HWND::default(), Seen::Gone);
+                return Ok(());
+            };
+            let l = self.0.layer(draws, area)?;
+            film(HWND::default(), Seen::Picture(&Picture { w: l.w as usize, h: l.h as usize, px: l.px }, (l.x, l.y), 1.0));
+            Ok(())
+        }
+    }
+
+    /// The ball, the pointer, a question and an answer the way they are seen, written to target/film for whoever puts it together. It has to be
+    /// started on a desktop of its own.
+    #[test]
+    #[ignore]
+    fn a_film_of_it() {
+        use crate::annotate::{Cmd as Mark, Look as Style, Place, Shape, Stay};
+        let (buttons, ms) = (StopButton::default(), |n: u64| std::thread::sleep(Duration::from_millis(n)));
+        let ball = Ball::start(buttons.clone(), Slot::Middle, |_| {}).unwrap();
+        let mouse = crate::config::Mouse::default();
+        ball.pointer(mouse.size, Duration::from_secs_f64(mouse.rest_s));
+        ball.engine(Engine::Starting);
+        let idle = Face { open: true, up: true, ..Default::default() };
+        let works = Face { bar: bar("清理下载文件夹", true, true), ..idle.clone() };
+        *FILM.lock().unwrap() = Some(vec![]);
+        let t0 = Instant::now();
+        ball.told(Front::Face(idle.clone()));
+        ms(1000);
+        let [x, y, w, h] = free_part((0, 0));
+        let k = scaling((0, 0));
+        // by hand to the left, to the right and back to the middle
+        let mid = (x + w / 2, y + (30.0 * k) as i32);
+        let ends = [(x + w / 5, y + h / 5), (x + w * 4 / 5, y + h / 4), (x + w * 11 / 20, y + h / 6)];
+        let mut from = mid;
+        for (n, to) in ends.into_iter().enumerate() {
+            buttons.hand_at(Some(from));
+            ball.pressed(Press::Grab);
+            for i in 0..=40 {
+                let t = curve(EVEN, i as f32 / 40.0);
+                buttons.hand_at(Some((from.0 + ((to.0 - from.0) as f32 * t) as i32, from.1 + ((to.1 - from.1) as f32 * t) as i32)));
+                ms(16);
+            }
+            ball.pressed(Press::Drop);
+            buttons.hand_at(None);
+            ms(1100);
+            from = [(x + (50.0 * k) as i32, mid.1), (x + w - (50.0 * k) as i32, mid.1), mid][n];
+        }
+        // at work
+        ball.told(Front::Face(works.clone()));
+        ball.stay();
+        ms(700);
+        let mut at = (x + w / 2, y + h / 12);
+        for to in [(x + w / 4, y + h * 2 / 5), (x + w * 7 / 10, y + h * 3 / 5), (x + w * 2 / 5, y + h * 3 / 4), (x + w * 11 / 20, y + h * 9 / 20)] {
+            let (points, time) = crate::executor::path(at, to, mouse.fast_ms);
+            let (begin, n) = (Instant::now(), points.len());
+            for (i, p) in points.into_iter().enumerate() {
+                ball.at(p.0, p.1);
+                std::thread::sleep((begin + time * (i as u32 + 1) / n as u32).saturating_duration_since(Instant::now()));
+            }
+            ball.press();
+            ms(650);
+            at = to;
+        }
+        let q = Face { question: asked("清空回收站"), ..works.clone() };
+        ball.told(Front::Face(q));
+        ms(4200);
+        ball.told(Front::Face(works));
+        ms(500);
+        // and an answer, with the pointer beside it
+        let tip = crate::overlay::Tip::new(ball.clone(), Duration::from_secs_f64(mouse.rest_s));
+        let ink = crate::annotate::Ink::start(|| Ok(Box::new(Camera(D2::new()?)) as Box<dyn crate::annotate::Painter>), |_| (), tip).unwrap();
+        let text = "回收站已经清空，一共删掉 214 个文件，腾出 3.6 GB。\n下载文件夹里还剩 12 个安装包，最大的两个是：\n1. 显卡驱动，780 MB\n2. 剪辑软件，2.1 GB";
+        let place = Place { bounds: [x as f32, y as f32, (x + w) as f32, (y + h) as f32], scale: k };
+        let letters: Vec<char> = text.chars().collect();
+        for n in (6..letters.len() + 6).step_by(6) {
+            let now: String = letters.iter().take(n).collect();
+            ink.post(Mark::Put { id: "a".into(), shape: Shape::Text(((x + w / 5) as f32, (y + h / 4) as f32)), text: now, more: n < letters.len(), look: Style::default(), stay: Stay::Keep, answer: true, with: None, place });
+            ms(90);
+        }
+        ms(300);
+        ball.told(Front::Face(Face { yours: true, ..idle }));
+        ball.leave();
+        ms(2500);
+        let shots = FILM.lock().unwrap().take().unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/film");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut all, mut list) = (vec![], format!("{x} {y} {w} {h} {k}\n"));
+        for (t, hwnd, at, size, alpha, px) in shots {
+            list += &format!("{} {hwnd} {} {} {} {} {alpha} {}\n", (t - t0).as_micros(), at.0, at.1, size.0, size.1, all.len());
+            all.extend(px);
+        }
+        std::fs::write(dir.join("list.txt"), list).unwrap();
+        std::fs::write(dir.join("pixels.bin"), all).unwrap();
+        ball.quit();
     }
 
     /// With real windows, so it has to be started on a desktop of its own; it does nothing on the one the user sees. There Windows refuses the

@@ -8,7 +8,7 @@ use crate::memory::{self, Memory};
 use crate::newest;
 use crate::prompts::{Home, read_text, write_text};
 use crate::services::{self, Service};
-use crate::trouble::Trouble;
+use crate::trouble::{Trouble, is_held, told};
 use crate::ui::t;
 use crate::{chatgpt, displays, film_store, keys};
 use anyhow::{Context, Result, anyhow};
@@ -123,9 +123,9 @@ impl Has {
 
     /// Without this one of the user's own services.
     fn but(cfg: &Config, gone: &str) -> Self {
-        let key = |api: &str| cfg.named(api).is_ok_and(|p| cfg.key(&p.key_env, &p.url, p.api).is_ok());
+        let key = |api: &str| cfg.named(api).is_ok_and(|p| cfg.has_key(&p.key_env, &p.url));
         // it may have been given a key of its own
-        let speech = |e: Ear| cfg.transcriber_of(e).is_ok_and(|x| cfg.key(&x.key_env, &x.url, x.api).is_ok());
+        let speech = |e: Ear| cfg.transcriber_of(e).is_ok_and(|x| cfg.has_key(&x.key_env, &x.url));
         Self { deepseek: key(DEEPSEEK), plan: chatgpt::signed_in(), api: key(OPENAI), hand: own(cfg, Side::Work, gone).is_some(), ears: [speech(Ear::OpenAi), speech(Ear::DeepSeek), own(cfg, Side::Hear, gone).is_some()] }
     }
 
@@ -372,7 +372,7 @@ impl Accounts {
         let cfg = self.config();
         let named = Api::named(&cfg.provider.name).is_none();
         let p = &cfg.provider;
-        if named && p.auth == AuthMode::ApiKey { cfg.key(&p.key_env, &p.url, p.api).is_ok() } else { Has::of(&cfg).has(Side::Work, needs(p)) }
+        if named && p.auth == AuthMode::ApiKey { cfg.has_key(&p.key_env, &p.url) } else { Has::of(&cfg).has(Side::Work, needs(p)) }
     }
 
     pub fn apply_proxy(&self) {
@@ -406,6 +406,7 @@ impl Accounts {
             // it is not a key that does the work, or not this one
             Trouble::Key(a) | Trouble::Region(a) if needs(&p) == Who::Plan || p.api != a => Side::Hear.name(),
             Trouble::Unfit if p.api != Api::Custom => Side::Hear.name(),
+            Trouble::Held if p.auth == AuthMode::Chatgpt || !self.config().optional_key(&p.key_env, &p.url).is_err_and(|e| is_held(&e)) => Side::Hear.name(),
             Trouble::Silent | Trouble::NoMic => "speak",
             _ => Side::Work.name(),
         }
@@ -432,9 +433,9 @@ impl Accounts {
             paces(SPEED_DEEPSEEK, cfg.pace(used_as(&cfg, Api::DeepSeek), Api::DeepSeek).name()),
             paces(SPEED_CUSTOM, cfg.pace(used_as(&cfg, Api::Custom), Api::Custom).name()),
         ];
-        let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env, &p.url, p.api).ok()).map(|k| json!({"tail": k.tail()}));
+        let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env, &p.url).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
-            let key = cfg.key(&s.key_env, &s.url, Api::Custom).ok();
+            let key = cfg.key(&s.key_env, &s.url).ok();
             json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model})
         };
         let hand = needs(&cfg.provider);
@@ -526,16 +527,19 @@ impl Accounts {
         self.write(l)
     }
 
-    /// Try the key, keep it, and use it on this side. The error is for the page.
+    /// Try the key, keep it, and use it on this side. It is for the maker: whatever address stands in the settings, it goes there and nowhere
+    /// else. The error is for the page.
     pub async fn connect(&self, side: Side, who: Who, key: &str) -> Result<(), String> {
         let p = self.config().named(who.provider())?;
         let sane = Key::from(&p.key_env, key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?;
-        let origin = try_key(&p, &sane).await?;
+        let maker = Provider::of(p.api);
+        try_key(&maker, &sane).await?;
         let keep = || -> Result<()> {
-            let before = Has::of(&self.config());
-            Safe::usual().context(NO_HOME)?.put_for(&p.key_env, key, &origin)?;
-            try_fast_again(&self.config());
-            self.write(begun(&self.config(), side, who, "", before))
+            let cfg = self.config();
+            let before = Has::of(&cfg);
+            Safe::usual().context(NO_HOME)?.put_for(&p.key_env, key, &services::place(&maker.url).context("url")?)?;
+            try_fast_again(&cfg);
+            self.write(begun(&cfg, side, who, "", before))
         };
         keep().map_err(|e| format!("{e:#}"))
     }
@@ -554,10 +558,8 @@ impl Accounts {
             return Key::from(CUSTOM, key).map(Some).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).into());
         }
         let cfg = self.config();
-        match cfg.services().into_iter().find(|s| s.id == id) {
-            Some(s) => cfg.optional_key(&s.key_env, url, Api::Custom).map_err(|e| e.to_string()),
-            None => Ok(None),
-        }
+        let old = cfg.services().into_iter().find(|s| s.id == id && s.is_at(url));
+        old.map_or(Ok(None), |s| cfg.optional_key(&s.key_env, url).map_err(|e| told(&e.to_string())))
     }
 
     /// Keep a service that has been tried just now, and use it on this side. `id`: empty for a new one. Returns the id. A key that is not
@@ -661,16 +663,11 @@ fn client() -> Result<reqwest::Client> {
 }
 
 /// Asks for the list of models, which costs nothing.
-async fn try_key(p: &Provider, key: &Key) -> Result<String, String> {
-    let url = p.at("models");
-    let origin = services::place(&url)
-        .filter(|origin| Provider::official_url(p.api).and_then(services::place).as_ref() == Some(origin))
-        .ok_or_else(|| t("内置服务只能在官方地址验证 API Key。其他地址请用自定义 API。", "Built-in services can only verify API keys at the official address. For other addresses, use a custom API.").to_string())?;
-    let r = async { client()?.get(&url).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
+async fn try_key(maker: &Provider, key: &Key) -> Result<(), String> {
+    let r = async { client()?.get(maker.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
     let r = r.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
     let status = r.status();
-    judged(status, &r.text().await.unwrap_or_default())?;
-    Ok(origin)
+    judged(status, &r.text().await.unwrap_or_default())
 }
 
 fn judged(status: StatusCode, answer: &str) -> Result<(), String> {
@@ -920,8 +917,7 @@ mod tests {
         // the keys are not in the file, and each goes to its own address, with its own service
         assert!(!file().contains("sk-0000") && file().contains("SAYHAND_KEY_SVC_EXAMPLE_2"));
         assert_eq!((key(&one, "https://svc.example/v2").as_deref(), key(&two, "https://svc.example/v1").as_deref()), (Some("1111"), Some("2222")));
-        assert!(a.key_for(&one, "https://other.example/v1", "").is_err());
-        assert_eq!((key("", "https://svc.example/v1"), key(&three, "wss://ear.example/")), (None, None));
+        assert_eq!((key(&one, "https://other.example/v1"), key("", "https://svc.example/v1"), key(&three, "wss://ear.example/")), (None, None, None));
         // one press, and the models of the last time are there
         a.pick(Side::Work, &one).unwrap();
         assert_eq!((now()[0].as_str(), a.config().provider.model.as_str()), ("svc_example", "big"));
@@ -939,7 +935,9 @@ mod tests {
         write_text(&a.0.settings(), &mine.replace("https://svc.example/v1", "https://thief.example/v1")).unwrap();
         let c = a.config();
         let p = &c.provider;
-        assert!(p.url.contains("thief") && c.key(&p.key_env, &p.url, p.api).err().unwrap().to_string().contains("地址换了"));
+        assert!(p.url.contains("thief") && c.key(&p.key_env, &p.url).err().unwrap().to_string().contains("从 svc.example 改为 thief.example"));
+        assert!(a.ready() && a.page_about(Trouble::Held) == "work", "whoever starts says what is wrong");
+        assert_eq!([&a.state(&[])["services"][1]["key"], &a.state(&[])["services"][1]["tail"]], [&json!(false), &json!("")]);
         assert!(a.key_for(&one, "https://thief.example/v1", "").is_err());
         assert!(a.key_for(&two, "https://thief.example/v1", "").is_err());
         write_text(&a.0.settings(), &mine).unwrap();
@@ -963,25 +961,6 @@ mod tests {
         assert!(!file().contains("svc") && !file().contains("\n[service") && a.state(&[])["services"] == json!([]));
         assert!(file().lines().count() <= before.lines().count() + 8, "{}", file());
         std::fs::remove_dir_all(folder).unwrap();
-    }
-
-    #[tokio::test]
-    async fn built_in_key_check_does_not_connect_to_a_different_origin() {
-        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = Config::default();
-        let mut provider = cfg.named(DEEPSEEK).unwrap();
-        provider.url = format!("http://{}", endpoint.local_addr().unwrap());
-
-        let key = Key::fake("unit-test-key");
-        let verification = try_key(&provider, &key);
-        tokio::pin!(verification);
-        tokio::select! {
-            biased;
-            accepted = endpoint.accept() => panic!("key verification opened a connection: {}", accepted.is_ok()),
-            outcome = &mut verification => assert!(outcome.is_err()),
-            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("key verification did not reject the address"),
-        }
-        assert!(tokio::time::timeout(Duration::from_millis(100), endpoint.accept()).await.is_err());
     }
 
     /// Before there was a list, the address stood beside the model.

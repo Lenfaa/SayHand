@@ -27,6 +27,8 @@ const KEYS: &str = "https://auth.openai.com/.well-known/jwks.json";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const MODELS: &str = "https://api.openai.com/v1/models";
 /// The permission that makes requests count against the plan.
+/// The name of the file it is kept in, beside the keys.
+pub const SIGN_IN: &str = "chatgpt";
 const DIRECT: &str = "chatgpt.tokens.use.direct";
 const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 /// Stands in for our id until the first sign-in has given us one.
@@ -98,7 +100,7 @@ struct Store(PathBuf);
 impl Store {
     fn usual() -> Result<Self> {
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
-        Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
+        Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join(SIGN_IN).with_extension("dat")))
     }
 
     fn load(&self) -> Result<Option<Saved>> {

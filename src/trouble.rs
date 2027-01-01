@@ -9,6 +9,10 @@ pub const OWN: &str = "自定义 API：";
 /// A key is there and was not sent, because it belongs somewhere else. What stands behind this is for the user to read.
 pub const HELD: &str = "API Key 未发送：";
 
+pub fn is_held(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(HELD)
+}
+
 /// The same text without the marks above.
 pub fn told(why: &str) -> String {
     why.split_once(HELD).map_or_else(|| why.replace(OWN, ""), |(_, why)| why.into())

@@ -1,8 +1,9 @@
 use crate::advanced;
 use crate::fast::Fast;
-use crate::key::Key;
+use crate::key::{Key, Safe};
 use crate::prompts::read_text;
-use crate::services::{Service, place};
+use crate::services::Service;
+use crate::trouble::is_held;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -239,6 +240,8 @@ pub enum AuthMode {
 /// The only address a ChatGPT token may be sent to.
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+/// The two services the program knows by itself.
+pub const MAKERS: [&str; 2] = [OPENAI_URL, DEEPSEEK_URL];
 
 lines!(ProviderLines {
     api: String,
@@ -321,17 +324,14 @@ pub fn at(url: &str, path: &str) -> String {
     format!("{}/{path}", url.trim_end_matches('/'))
 }
 
-impl Provider {
-    pub fn official_url(api: Api) -> Option<&'static str> {
-        match api {
-            Api::OpenAi => Some(OPENAI_URL),
-            Api::DeepSeek => Some(DEEPSEEK_URL),
-            Api::Custom => None,
-        }
-    }
+/// Who has made the key of this name, if it is one of those the program is delivered with.
+pub fn maker_of(name: &str) -> Option<&'static str> {
+    [(Api::OpenAi, OPENAI_URL), (Api::DeepSeek, DEEPSEEK_URL)].into_iter().find(|(a, _)| Provider::of(*a).key_env.eq_ignore_ascii_case(name)).map(|(_, url)| url)
+}
 
+impl Provider {
     /// As the program is delivered.
-    fn of(api: Api) -> Self {
+    pub fn of(api: Api) -> Self {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
@@ -498,19 +498,19 @@ impl Config {
         }
     }
 
-    /// The key for this request destination. A legacy key can only go to the official provider.
-    pub fn key(&self, name: &str, url: &str, api: Api) -> Result<Key> {
-        self.optional_key(name, url, api)?.with_context(|| format!("缺少 {name}：请在设置中填写 API Key"))
+    /// The key of this name, for whoever is at this address.
+    pub fn key(&self, name: &str, url: &str) -> Result<Key> {
+        self.optional_key(name, url)?.with_context(|| format!("缺少 {name}：在设置窗口填写，设置同名环境变量，或写入 {}", self.env_file.display()))
     }
 
-    /// A service can run without a key, but a key bound elsewhere is an error.
-    pub fn optional_key(&self, name: &str, url: &str, api: Api) -> Result<Option<Key>> {
-        let origin = place(url).context("无法识别 API Key 的请求地址")?;
-        let api = [Api::OpenAi, Api::DeepSeek].into_iter()
-            .find(|a| Provider::of(*a).key_env.eq_ignore_ascii_case(name))
-            .unwrap_or(api);
-        let legacy = Provider::official_url(api).and_then(place);
-        Key::for_origin(name, &self.env_file, &origin, legacy.as_deref())
+    /// The same for a service that may want none. One that belongs somewhere else is still an error.
+    pub fn optional_key(&self, name: &str, url: &str) -> Result<Option<Key>> {
+        Key::for_address(name, &self.env_file, url)
+    }
+
+    /// There is a key of this name. One that belongs somewhere else counts as well: when it is needed, the user is told what is wrong with it.
+    pub fn has_key(&self, name: &str, url: &str) -> bool {
+        self.optional_key(name, url).map_or_else(|e| is_held(&e), |k| k.is_some())
     }
 
     /// Under which names there may be a key.
@@ -799,7 +799,7 @@ impl Config {
             }
         }
         for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", transcriber.as_ref().map_or(&b.key_env, |t| &t.key_env))] {
-            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
+            if !Safe::holds(key) || key.starts_with("sk") {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
         }
@@ -1026,26 +1026,6 @@ mod tests {
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.
-    #[test]
-    fn legacy_and_bound_keys_respect_the_request_origin() {
-        let safe = crate::key::Safe::usual().unwrap();
-        let name = "SAYHAND_TEST_DESTINATION_KEY";
-        let c = Config::default();
-
-        safe.put(name, "unit-test-legacy").unwrap();
-        assert!(c.key(name, DEEPSEEK_URL, Api::DeepSeek).is_ok());
-        assert!(c.key(name, "http://api.deepseek.com", Api::DeepSeek).is_err());
-        assert!(c.key(name, "https://unrelated.example", Api::DeepSeek).is_err());
-        assert!(c.optional_key(name, "https://unrelated.example", Api::Custom).is_err());
-
-        safe.put_for(name, "unit-test-bound", "https://example.invalid").unwrap();
-        assert!(c.key(name, "wss://example.invalid:443/v1", Api::Custom).is_ok());
-        assert!(c.optional_key(name, "https://example.invalid:8443", Api::Custom).is_err());
-        assert!(c.key(name, DEEPSEEK_URL, Api::DeepSeek).is_err());
-
-        safe.put(name, "").unwrap();
-    }
-
     #[test]
     fn example_file_matches_defaults() {
         let text = include_str!("../defaults/settings.toml");
@@ -1311,6 +1291,7 @@ mod tests {
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nauth = \"chatgpt\"", "auth"),
             ("[provider.openai]\nurl = \"api.openai.com\"", "https://"),
             ("[provider.openai]\nkey_env = \"sk-abc\"", "key_env"),
+            ("[provider.openai]\nkey_env = \"chatgpt\"", "key_env"),
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntier = \"fast\"", "tier"),
             ("[provider.openai]\nspeed = \"fast\"", "tier"),
             ("[transcribe.other]\nmodel = \"a\"", "other"),

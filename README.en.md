@@ -170,6 +170,30 @@ With GPT, "Response speed" under "Action model" has two levels. At published pri
 
 All costs are estimates, not bills. You can set a limit under `[budget]` in `settings.toml`; by default there is none.
 
+## Benchmark
+
+December 2026, measured with [Skydive-Arena](https://github.com/MiG-NJU/MiniSkydive/tree/main/skydive-arena), with `gpt-6.1-terra` as the action model. Each task is scored out of 1000.
+
+| Task | SayHand | Best open-source |
+|---|---:|---:|
+| A1 Cups | 233 | 355 |
+| A2 Penguin | 555 | 406 |
+| B1 That \* | 328 | 330 |
+| B3 Foley | 377 | 62 |
+| C1 Stop \* | 816 | 742 |
+| C2 Studio \* | 884 | 889 |
+| D1 Courier \* | 936 | 934 |
+| D2 Festival \* | 971 | 546 |
+| E2 Desk \* | 919 | 924 |
+| E3 Mask \* | 179 | 277 |
+| E4 Robot \* | 125 | 456 |
+| **Average of these 11** | **575** | **538** |
+
+- **Ahead of the best open-source result in 4 tasks:** A2, B3, C1 and D2, in D2 by 425 points.
+- **About level in 4:** B1, C2, D1 and E2, within 5 points.
+- **The 8 tasks marked \* need the sound the PC plays, which the released version cannot hear.** They were run with a locally modified version, so the download does not reach these scores.
+- B2 and E1 depend on hearing a melody, which SayHand cannot do, and were not run.
+
 ## How it works
 
 One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. Most source files begin with a short explanation.

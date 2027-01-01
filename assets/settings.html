@@ -958,18 +958,28 @@ const PAGES = {
       fresh = "";
       if (view.page === "prefs") down();
     };
+    // What is written in the last row is kept as soon as the user leaves it, and stands there until the page is drawn anew. Going to another window
+    // is not leaving it, and what is still open they have to fill in first.
+    let kept = null;
+    const gap = (text) => w("ideas").some(([, t]) => t === text && t.includes("…"));
+    const leave = (ev) => {
+      const text = clean(ev.target.value), was = kept;
+      if (view.page !== "prefs" || document.activeElement === ev.target || text === (was ?? "") || gap(text)) return;
+      kept = text || null;
+      was === null ? another(text) : put(was, text);
+    };
     const enter = (ev) => {
       const text = clean(ev.target.value);
-      // what is still open the user has to fill in first
-      if (ev.key !== "Enter" || ev.isComposing || !text || w("ideas").some(([, t]) => t === text && t.includes("…"))) return;
+      if (ev.key !== "Enter" || ev.isComposing || !text || gap(text)) return;
       ev.preventDefault();
-      another(text);
+      ev.target.blur();
       add()?.focus();
     };
     const idea = ([name, text]) => el("button", { class: "idea", onclick: () => {
       const at = text.indexOf("…");
       if (at < 0) return another(text);
-      // the user writes the rest of it
+      // the user writes the rest of it, in a row of its own
+      draw();
       add().value = text;
       add().focus();
       add().setSelectionRange(at, at + 1);
@@ -979,7 +989,7 @@ const PAGES = {
     const ideas = w("ideas").filter(([, text]) => !p.lines.some((l) => { const [a, b] = text.split("…"); return b === undefined ? l === text : l.startsWith(a) && l.endsWith(b); }) && text.length < n);
     return [
       el("h1", {}, w("prefs")),
-      el("div", { class: "lines" }, p.lines.map(row), n > 0 && el("div", { class: "line" }, el("input", { id: "add", placeholder: w("add"), "aria-label": w("add"), spellcheck: "false", onpaste: paste(null), onkeydown: enter }), whole(() => null, true))),
+      el("div", { class: "lines" }, p.lines.map(row), n > 0 && el("div", { class: "line" }, el("input", { id: "add", placeholder: w("add"), "aria-label": w("add"), spellcheck: "false", onpaste: (ev) => paste(kept)(ev), onblur: leave, onkeydown: enter }), whole(() => kept, true))),
       n < NEAR && el("p", { class: "count" + (much > p.most ? " no" : "") }, much > p.most ? w("tooMuch")(much, p.most) : w("left")(Math.max(0, n))),
       ideas.length > 0 && el("div", { class: "ideas" }, ideas.map(idea)),
       el("div", { class: "foot", style: "margin-top:14px" }, sure("clear-prefs", "sureP", "clear", () => { state.prefs.lines = []; tell("prefs", { now: [] }); }) || sure("clear-log", "sureL", "clear", () => { p.log = false; tell("forget"); }) || [p.lines.length > 0 && text(w("clearPrefs"), () => move({ sure: "clear-prefs" }), { id: "clear-prefs" }), el("span", { style: "flex:1" }), p.log && text(w("clearLog"), () => move({ sure: "clear-log" }), { id: "clear-log" })]),
@@ -1294,6 +1304,16 @@ const SAYS = {
   },
   pasted(m) {
     if (document.getElementById("key") && !view.busy) move({ key: m.text, wrong: "" });
+  },
+  // the window is about to close: what is being written in there is kept first. Whatever else is half written goes, above all a key
+  leave() {
+    const row = ["prefs", "pref"].includes(view.page) && document.activeElement, seen = document.hasFocus();
+    if (row) {
+      row.blur();
+      // without the focus of Windows nothing is said of it
+      if (!seen) for (const what of ["change", "blur"]) row.dispatchEvent(new Event(what));
+    }
+    tell("left");
   },
   level: (m) => state && level(m.v),
   // the window was open already, and something wants to show this page

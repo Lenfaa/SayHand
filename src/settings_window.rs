@@ -56,10 +56,15 @@ const LATE_MS: u32 = 1500;
 const AGAIN: usize = 2;
 const AGAIN_MS: u32 = 4000;
 const LOADS: u32 = 3;
+/// Before the window goes, the page keeps what is being written in it. If it does not say within this time that it has, the window goes anyway.
+const LEAVING: usize = 3;
+const LEAVING_MS: u32 = 500;
 /// What drew the page has ended.
 const LOST: u32 = WM_APP + 4;
 /// Something the page shows has turned out differently while it is open.
 const ANEW: u32 = WM_APP + 5;
+/// The page is ready to go.
+const LEFT: u32 = WM_APP + 6;
 
 const HTML: &str = include_str!("../assets/settings.html");
 
@@ -711,6 +716,7 @@ impl Window {
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
             "close" => drop(unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }),
+            "left" => drop(unsafe { PostMessageW(Some(self.hwnd), LEFT, WPARAM(0), LPARAM(0)) }),
             _ => {}
         }
     }
@@ -906,6 +912,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         })
     };
+    // the page goes first, then the window it is in
+    let go = || unsafe {
+        let _ = ShowWindow(h, SW_HIDE);
+        PostQuitMessage(0)
+    };
     match m {
         NEWS => with(&mut |x| {
             while let Ok(n) = x.news.1.try_recv() {
@@ -954,11 +965,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let r = &*(l.0 as *const RECT);
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         },
-        // the page goes first, then the window it is in
-        WM_CLOSE => unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-            PostQuitMessage(0)
-        },
+        WM_CLOSE => {
+            let mut told = false;
+            with(&mut |x| {
+                told = x.ready;
+                if told {
+                    x.say(&json!({"say": "leave"}));
+                }
+            });
+            if told { _ = unsafe { SetTimer(Some(h), LEAVING, LEAVING_MS, None) } } else { go() }
+        }
+        WM_TIMER if w.0 == LEAVING => go(),
+        LEFT => go(),
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     }
     LRESULT(0)

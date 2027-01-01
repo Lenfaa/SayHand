@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 /// It never takes more memory than this.
 const BYTES: usize = 512 << 20;
-/// What a million pixels take: on a page with little on it, and on a screen full of pictures.
-const BYTES_EACH: [f64; 2] = [45_000.0, 130_000.0];
+/// What a million pixels take: on a page with little on it, and where a grainy film fills the screen.
+const BYTES_EACH: [f64; 2] = [45_000.0, 220_000.0];
 /// The screen has to differ in more pixels than these: a blinking caret is not worth a picture, a small icon is.
 pub const WORTH: u32 = 150;
 const QUALITY: u8 = 85;
@@ -23,7 +23,7 @@ pub fn memory((w, h): (u32, u32)) -> ([f64; 2], f64) {
 #[derive(Clone)]
 pub struct Still {
     pub at: Instant,
-    pub jpeg: Arc<Vec<u8>>,
+    pub jpeg: Arc<[u8]>,
     /// Where it differs from the one before: squares of the screen, and in how many pixels of each.
     pub changed: Arc<[(usize, u32)]>,
 }
@@ -80,7 +80,7 @@ impl Film {
         if changed.is_none() {
             *kept = Kept::default();
         }
-        kept.add(Still { at: frame.at, jpeg: Arc::new(jpeg), changed: changed.unwrap_or_default().into() });
+        kept.add(Still { at: frame.at, jpeg: jpeg.into(), changed: changed.unwrap_or_default().into() });
         kept.newest = Some(frame);
         kept.forget(self.reach, Instant::now(), BYTES);
     }
@@ -158,7 +158,7 @@ mod tests {
     fn kept(at: &[u64]) -> (Kept, Instant) {
         let (mut k, t0) = (Kept::default(), Instant::now());
         for (i, s) in at.iter().enumerate() {
-            k.add(Still { at: t0 + Duration::from_secs(*s), jpeg: Arc::new(vec![0; 100]), changed: [(i, 1)].into() });
+            k.add(Still { at: t0 + Duration::from_secs(*s), jpeg: [0; 100].into(), changed: [(i, 1)].into() });
         }
         (k, t0)
     }

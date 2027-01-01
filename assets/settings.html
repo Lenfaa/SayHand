@@ -827,7 +827,7 @@ function slider({ id, unit, per = 1, also }, picture) {
 function memory(moved) {
   const { look_back_s, look_back_per_s, look_back_memory: { least, most, limit } } = state.advanced;
   const pictures = (moved.look_back_s ?? look_back_s.value) * (moved.look_back_per_s ?? look_back_per_s.value);
-  const [low, high] = [least, most].map((each) => Math.min(limit, each * pictures)).map((mb) => (mb < 100 ? Math.ceil(mb / 5) * 5 : Math.ceil(mb / 10) * 10));
+  const [low, high] = [least, most].map((each) => each * pictures).map((mb) => Math.min(limit, mb < 100 ? Math.ceil(mb / 5) * 5 : Math.ceil(mb / 10) * 10));
   return low === high ? `${high} MB` : `${low}–${high} MB`;
 }
 function showMemory(moved) {

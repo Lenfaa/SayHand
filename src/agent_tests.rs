@@ -3203,10 +3203,12 @@ async fn alone_it_shows_what_has_just_been() {
     r.reply(id, Action::Watch { part: [0, 0, 1920, 1080] });
     let f = film(&r).unwrap();
     assert!(f.looks() == 3 && matches!(f.form, Some(Form::Sheet { area, .. }) if area[2] - area[0] < 300), "only the place itself: {} {:?}", f.text, f.form);
-    // something else far away
-    let mut two = with_a_box(30);
-    crate::frame::tests::paint(&mut two, crate::frame::Rect { x0: 1750, y0: 950, x1: 1800, y1: 980 }, 30);
-    for f in [two, with_a_box(200)] {
+    // and something in two corners of the screen: around all of it is more than half of that
+    let mut all_over = with_a_box(30);
+    for (x0, y0) in [(20, 20), (1850, 1000)] {
+        crate::frame::tests::paint(&mut all_over, crate::frame::Rect { x0, y0, x1: x0 + 50, y1: y0 + 30 }, 30);
+    }
+    for f in [all_over, with_a_box(200)] {
         std::thread::sleep(Duration::from_millis(200));
         r.a.store.push(f);
         r.films();

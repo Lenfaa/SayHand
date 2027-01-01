@@ -518,7 +518,10 @@ mod tests {
         // what is not named there is as good as forbidden
         let named = format!("{}{}", p.tool("act"), p.tool("act_film"));
         assert!(kinds.iter().all(|k| named.contains(k.as_str())));
-        assert!(!p.main(Case { film: false, ..ALL }).contains("\"watch\""));
+        // whoever does not want to be looked back at: the model is not told that it could
+        for (p, named) in [(&p, "\"watch\""), (&Prompts::default(), "watch x y")] {
+            assert_eq!([true, false].map(|film| p.main(Case { film, lines: true, ..ALL }).contains(named)), [true, false], "{named}");
+        }
         assert!(t.contains("look_closer") && Action::from_fields("wait", &fields(r#"{"do":"wait"}"#).closed) == Some(Action::Wait { on: WaitFor::Screen }));
         let other = Prompts::default().main(ALL);
         assert!(!other.contains("红圈") && !other.contains("\"do\""), "the other provider keeps its own words");

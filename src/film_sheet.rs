@@ -105,7 +105,6 @@ fn number(px: &mut [u8], (w, h): (u32, u32), at: (u32, u32), n: u32) {
 mod tests {
     use super::*;
     use crate::frame::tests::flat;
-    use std::sync::Arc;
     use std::time::Instant;
 
     #[test]
@@ -126,7 +125,7 @@ mod tests {
 
     #[test]
     fn each_has_its_place_and_its_number() {
-        let still = |v| Still { at: Instant::now(), jpeg: Arc::new(flat(200, 120, v).jpeg_in(95, (200, 120)).unwrap()), changed: [].into() };
+        let still = |v| Still { at: Instant::now(), jpeg: flat(200, 120, v).jpeg_in(95, (200, 120)).unwrap().into(), changed: [].into() };
         let stills: Vec<Still> = [20, 90, 160, 230, 60].map(still).into();
         let l = Layout::of(5, (100, 60), Limit::Known);
         let px = l.draw(&stills, [50, 30, 150, 90]).unwrap();

@@ -65,7 +65,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
 - `look_back_s` (20): how many seconds back the model can see what was on the screen, 10 to 60. Kept in memory only. 0 keeps nothing, and the model does not know of it.
-- `look_back_per_s` (10): how many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.5 MB at 2560x1440, all of them never more than 512 MB.
+- `look_back_per_s` (10): how many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.8 MB at 2560x1440, all of them never more than 512 MB.
 - `look_back_screens` (8): what changed in one place is shown on one sheet. If things have changed in many places, the model gets whole screens instead, this many at most. More show more and cost more.
 - `stay_large` (2): once the model has asked for a screenshot in full size, this many of the next ones are sent in full size as well. 0: only the one.
 - `max_parallel` (1): how many requests may run at once while the user is speaking.

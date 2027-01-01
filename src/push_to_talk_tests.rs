@@ -50,7 +50,7 @@ impl Rig {
     }
 
     pub(super) fn whys(&self) -> Vec<&'static str> {
-        self.a.flights.values().filter(|f| !f.used).map(|f| f.why).collect()
+        self.a.flights.values().filter(|f| !f.used).map(|f| f.why.name()).collect()
     }
 }
 
@@ -621,11 +621,11 @@ async fn a_page_that_has_loaded_is_asked_about_at_once() {
     let old = r.flight();
     loads(&mut r, 200);
     loads(&mut r, 40);
-    assert_eq!(r.whys(), ["next step", AFRESH], "once for a step, or something that never stops changing would never get an answer");
+    assert_eq!(r.whys(), ["next step", "afresh"], "once for a step, or something that never stops changing would never get an answer");
     // the older one only sees that it is loading; the new one goes on
     r.reply(old, Action::Wait { on: WaitFor::Screen });
     r.end(old);
-    assert_eq!((r.a.task.screen_waits, r.whys()), (0, vec![AFRESH]));
+    assert_eq!((r.a.task.screen_waits, r.whys()), (0, vec!["afresh"]));
     let new = r.flight();
     r.reply(new, Action::Click { x: 400, y: 300 });
     assert_eq!(r.presses().last().unwrap(), "click(400, 300)");
@@ -664,7 +664,7 @@ async fn what_does_not_count_any_more_is_called_off_where_that_is_possible() {
         let f = r.a.flights.get_mut(&old).unwrap();
         (f.abort, f.cancel) = (None, Some(task.abort_handle()));
         changes(&mut r, 90);
-        assert_eq!(r.whys(), ["next step", AFRESH]);
+        assert_eq!(r.whys(), ["next step", "afresh"]);
         let new = r.flight();
         r.reply(new, Action::Click { x: 400, y: 300 });
         assert!(task.await.unwrap_err().is_cancelled());

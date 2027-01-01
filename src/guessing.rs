@@ -137,8 +137,6 @@ pub(super) struct Guesser {
     sentence: (u64, usize),
     /// What was asked once there were enough letters of it, in this order, and whether the answer has named a step. None: it is not over.
     told: BTreeMap<u64, Option<bool>>,
-    /// Since when nobody has been at work in this task, and how many steps it had taken by then.
-    rest: Option<(u64, usize, Instant)>,
 }
 
 /// The guess that is being carried out. Whoever has heard more by now writes the same steps again and some more, and those are done as well.
@@ -153,13 +151,13 @@ struct Going {
 
 impl Guesser {
     pub fn new(cfg: &Config, vision: &Vision, log: &Log) -> Option<Self> {
-        if !cfg.model.ultra || !cfg.model.guess || cfg.provider.api != crate::config::Api::OpenAi || vision.auth.plan().is_some() {
+        if !cfg.ultra() || !cfg.model.guess || vision.auth.plan().is_some() {
             return None;
         }
         let rules = std::env::var("SAYHAND_GUESS").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| include_str!("../defaults/prompts/openai/guess.md").into());
         let rules = crate::prompts::pick(&rules, &[(crate::prompts::STREAMED, !cfg.whole())]);
         let lines = (0..LINES).map(|_| Line::new(&cfg.provider.at("responses"), vision.auth.clone(), log.clone())).collect();
-        Some(Self { lines, rules, turn: 0, seen: None, asked: BTreeMap::new(), kept: vec![], aimed: None, looked: Instant::now(), heard: Instant::now(), began: Instant::now(), loudest: 0.0, quiet: None, ours: BTreeSet::new(), going: None, sentence: (0, 0), told: BTreeMap::new(), rest: None })
+        Some(Self { lines, rules, turn: 0, seen: None, asked: BTreeMap::new(), kept: vec![], aimed: None, looked: Instant::now(), heard: Instant::now(), began: Instant::now(), loudest: 0.0, quiet: None, ours: BTreeSet::new(), going: None, sentence: (0, 0), told: BTreeMap::new() })
     }
 
     #[cfg(test)]
@@ -176,7 +174,7 @@ impl Guesser {
     /// So much time goes by.
     #[cfg(test)]
     pub fn later(&mut self, by: Duration) {
-        [&mut self.looked, &mut self.heard, &mut self.began].into_iter().chain(self.seen.as_mut().map(|s| &mut s.at)).chain(self.rest.as_mut().map(|r| &mut r.2)).for_each(|t| *t -= by);
+        [&mut self.looked, &mut self.heard, &mut self.began].into_iter().chain(self.seen.as_mut().map(|s| &mut s.at)).for_each(|t| *t -= by);
     }
 
     /// It has been tried often enough with this sentence.
@@ -353,11 +351,9 @@ impl Agent {
             return;
         }
         self.guess_settles();
-        self.guess_rests();
         // where something moves all the time, one picture is enough until there are new words or something has been done
         let due = self.guesser.as_ref().is_some_and(|g| g.looked.elapsed() > LOOK_EVERY && g.seen.as_ref().is_none_or(|s| g.heard > g.looked || s.steps != (self.task.id, self.task.steps.len())));
-        let rests = self.task.resting && self.rests_since().is_some_and(|r| r.2.elapsed() > LEFT_ALONE);
-        let over = self.stands_by() && self.task.finished.is_some_and(|t| t.elapsed() > LEFT_ALONE) || rests;
+        let over = self.stands_by() && self.task.finished.is_some_and(|t| t.elapsed() > LEFT_ALONE);
         let speaks = self.key_is_down() || !self.whole() && (over || self.task.last_heard.elapsed() < BETWEEN_WORDS && self.for_us());
         if due && speaks && self.acting.is_none() {
             self.guess_look();
@@ -429,26 +425,10 @@ impl Agent {
         });
     }
 
-    /// In the middle of a task the hand may have nothing to do as well: the model waits for what the user wants next.
-    fn guess_rests(&mut self) {
-        let nobody = self.acting.is_none() && self.marking.is_none() && self.flights.is_empty();
-        if !self.cfg.model.guess_on || !self.task.resting || !nobody {
-            return;
-        }
-        let now = (self.task.id, self.task.steps.len());
-        if self.rests_since().is_none_or(|r| r.1 != now.1) && let Some(g) = &mut self.guesser {
-            g.rest = Some((now.0, now.1, Instant::now()));
-        }
-    }
-
-    fn rests_since(&self) -> Option<(u64, usize, Instant)> {
-        self.guesser.as_ref()?.rest.filter(|r| r.0 == self.task.id)
-    }
-
     /// Whoever has looked at everything has begun to work on it. From then on every step changes the screen, and to keep up with that costs more
     /// than the beginning of the next step is worth. That is so until there is nothing left to do for the moment.
     fn in_good_hands(&self) -> bool {
-        let mut since = self.task.steps.iter().skip(self.task.over.1.max(self.rests_since().map_or(0, |r| r.1)));
+        let mut since = self.task.steps.iter().skip(self.task.over.1);
         self.task.finished.is_none() && self.guesser.as_ref().is_some_and(|g| since.any(|s| !g.ours.contains(&s.flight)))
     }
 
@@ -517,7 +497,6 @@ impl Agent {
             return;
         }
         self.guess_sentence(new);
-        self.guess_rests();
         if self.for_us() || self.open() {
             return self.guess_on(new);
         }
@@ -735,7 +714,7 @@ impl Agent {
         // it goes on where the one that is being done, or has just been done, ends
         let going = self.guesser.as_ref().and_then(|g| g.going.clone()).filter(|g| g.from.steps == a.steps && g.from.task == a.task && t.steps.len() > a.steps);
         let on = self.guess_going().is_some();
-        let through = |g: &Going| !on && t.steps.len() == a.steps + g.steps.len() && t.steps[a.steps..].iter().all(|s| s.flight == g.flight && s.result.starts_with("done"));
+        let through = |g: &Going| !on && t.steps.len() == a.steps + g.steps.len() && t.steps[a.steps..].iter().all(|s| s.flight == g.flight && s.came == Came::Done);
         let fits = match &going {
             Some(o) => (on || through(o) && self.may_guess()) && g.steps.len() > o.steps.len() && o.steps.iter().zip(&g.steps).all(|(a, b)| alike(a, b)),
             None => t.steps.len() == a.steps && self.may_guess(),
@@ -842,14 +821,14 @@ impl Agent {
             o.going = Some(Going { flight: id, from: a.clone(), steps: g.steps.clone() });
         }
         self.task.engaged = true;
-        self.as_an_answer("guess", &a, g.steps);
+        self.as_an_answer(Reason::Guess, &a, g.steps);
     }
 
     /// Steps that were thought of before count from now on, as if the model had just answered with them.
-    pub(super) fn as_an_answer(&mut self, why: &'static str, a: &Asked, steps: Vec<Action>) {
+    pub(super) fn as_an_answer(&mut self, why: Reason, a: &Asked, steps: Vec<Action>) {
         let id = self.next_id();
         let t = &self.task;
-        let known = Known { task: t.id, heard: a.heard, steps: a.steps, frame: a.basis.frame.clone(), sharp: true, page: 0, back: vec![], way: None, open: t.open, whole: t.whole, awaits: false, rested: self.task.resting, clearing: false, base: None, preferences: self.preferences(), asked: a.t0 };
+        let known = Known { task: t.id, heard: a.heard, steps: a.steps, frame: a.basis.frame.clone(), sharp: true, page: 0, back: vec![], open: t.open, whole: t.whole, awaits: false, rested: self.task.resting, clearing: false, base: None, preferences: self.preferences(), asked: a.t0 };
         let mut f = Flight::new(why, a.basis.clone(), known, None);
         f.t0 = a.t0;
         self.task.knew.insert(id, a.heard);

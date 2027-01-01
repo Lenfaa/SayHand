@@ -58,7 +58,6 @@ mod trouble;
 mod type_box;
 mod ui;
 mod vision;
-mod ways;
 mod voice;
 mod wincrypt;
 mod wire;
@@ -496,15 +495,13 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         s.watch(view.clone(), shots.map(PathBuf::from));
     }
     let screens = view.displays().len() > 1;
-    let line = Some(match cfg.provider.api {
-        config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()).on_one_lane(auth.plan().is_some()),
-        config::Api::DeepSeek | config::Api::Custom => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(service),
+    let line = Some(if cfg.provider.remembers() {
+        conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()).on_one_lane(auth.plan().is_some())
+    } else {
+        conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()).at_service(service)
     });
     let elevated = input::we_are_elevated() && sim.is_none();
     let case = prompts::Case { screens, elevated, whole, ahead: whole && talk.is_some(), memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), ..prompts::Case::of(&cfg) };
-    if cfg.model.way != "auto" {
-        cfg.provider.ways.fix(&cfg.model.way);
-    }
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

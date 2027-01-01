@@ -33,7 +33,7 @@ async fn on_one_lane(r: &mut Rig, answers: Vec<Vec<(&'static str, Value)>>, besi
 /// The answer over the lane is given up, as when the user corrects themselves, and the question is asked anew.
 fn corrected(r: &mut Rig) {
     r.a.drop_for(WORDS, |_| true);
-    r.a.ask("speech");
+    r.a.ask(Reason::Speech);
 }
 
 pub fn lines(r: &Rig, ev: &str) -> Vec<serde_json::Value> {
@@ -135,7 +135,7 @@ fn being_checked(name: &str) -> (Rig, u64) {
     r.hear("哪个是保存");
     let id = r.flight();
     r.answers(id, vec![draw("u1", Pen::Line, &[(300, 320), (380, 320)]), label("t1", 600, 400, "点这里保存"), Action::Wait { on: WaitFor::User }]);
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     let id = r.flight();
     (r, id)
 }
@@ -147,7 +147,7 @@ async fn a_look_at_our_own_marks_is_dropped_when_the_user_wants_something() {
     let id = r.flight();
     assert!(id != look && r.a.flights.len() == 1 && r.asked() == Some("speech"));
     let up = lines(&r, "given_up");
-    assert!(up.len() == 1 && up[0]["for"] == "check" && up[0]["asked"] == REVIEW, "{up:?}");
+    assert!(up.len() == 1 && up[0]["for"] == "check" && up[0]["asked"] == "review", "{up:?}");
     r.reply(id, Action::Click { x: 100, y: 100 });
     assert_eq!(r.presses().len(), 1);
 }
@@ -156,14 +156,14 @@ async fn a_look_at_our_own_marks_is_dropped_when_the_user_wants_something() {
 async fn a_look_that_is_about_to_begin_waits_for_the_question_about_the_words() {
     let (mut r, look) = being_checked("check-put-off");
     r.a.drop_flights(|_| true);
-    r.a.look = Some((Instant::now() - Duration::from_secs(1), REVIEW));
+    r.a.look = Some((Instant::now() - Duration::from_secs(1), Reason::Review));
     r.a.task.engaged = true;
     r.begins("点一下设置");
     r.a.on_tick();
     assert!(r.asked().is_none() && r.a.look.is_some());
     later_on(&mut r, 2100);
     r.a.on_tick();
-    assert!(r.asked().is_some_and(|w| w != REVIEW) && r.a.look.is_none() && r.flight() != look, "{:?}", r.asked());
+    assert!(r.asked().is_some_and(|w| w != "review") && r.a.look.is_none() && r.flight() != look, "{:?}", r.asked());
 }
 
 #[tokio::test]
@@ -232,11 +232,48 @@ async fn wiping_and_the_next_step_fit_into_one_answer() {
     let (mut r, id) = marked("wipe-and-draw");
     r.answers(id, vec![erase("t1"), label("t2", 900, 400, "这里"), click(340, 300)]);
     assert!(basis(&r).is_none());
-    // DeepSeek does one after the other
+    // DeepSeek wipes with a function of its own, and what comes after it is done just the same
     let (mut r, id) = marked("wipe-deepseek");
     r.a.cfg.provider.api = crate::config::Api::DeepSeek;
-    r.answers(id, vec![erase("t1"), click(340, 300)]);
-    assert!(basis(&r).is_none() && r.asked() == Some("next step"));
+    r.reply(id, erase("t1"));
+    r.reply(id, click(340, 300));
+    assert!(basis(&r).is_some() && r.marks() == ["u1"]);
+}
+
+#[tokio::test]
+async fn nobody_waits_for_what_a_step_that_was_left_out_would_have_done() {
+    let (mut r, look) = being_checked("left-out");
+    r.answers(look, vec![Action::Done]);
+    r.hear("好，帮我点一下");
+    let id = r.flight();
+    let [x0, y0, x1, y1] = r.area("t1");
+    let under = Action::Click { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+    r.answers(id, vec![Action::Erase { id: "all".into() }, under, Action::Wait { on: WaitFor::Screen }]);
+    assert!(r.presses().is_empty() && r.asked() == Some("next step") && r.a.task.screen_waits == 0, "it is asked at once, and not when the screen has not moved");
+    // whoever has only wiped may well wait for the screen
+    let (mut r, look) = being_checked("wiped-and-waits");
+    r.answers(look, vec![Action::Done]);
+    r.hear("好，看看下完没有");
+    let id = r.flight();
+    r.answers(id, vec![Action::Erase { id: "all".into() }, Action::Wait { on: WaitFor::Screen }]);
+    assert!(r.asked().is_none() && r.a.task.screen_waits == 1);
+}
+
+#[tokio::test]
+async fn it_is_told_when_a_page_does_not_move_any_more() {
+    let after = |name: &str, action: Action, over: Over| {
+        let mut r = alone(name);
+        r.hear("翻到最下面");
+        let id = r.flight();
+        r.reply(id, action);
+        let waited = Some((Duration::from_millis(320), over));
+        hand(&mut r, Kind::Done { changed: over != Over::Nothing }, crate::executor::Notes { waited, ..Default::default() });
+        r.a.task.steps.last().unwrap().result.clone()
+    };
+    let down = || Action::Scroll { x: 900, y: 500, down: true, notches: 20 };
+    assert_eq!(after("scroll-end", down(), Over::Nothing), super::STUCK);
+    assert_eq!(after("scroll-on", down(), Over::Still), super::DONE);
+    assert_eq!(after("click-nothing", Action::Click { x: 100, y: 100 }, Over::Nothing), super::DONE, "that is for it to see");
 }
 
 #[tokio::test]

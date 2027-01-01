@@ -122,7 +122,7 @@ impl Rig {
     }
     /// Why the newest request with a screenshot was made; None if there is none.
     fn asked(&self) -> Option<&'static str> {
-        self.a.flights.values().rfind(|f| !f.used).map(|f| f.why)
+        self.a.flights.values().rfind(|f| !f.used).map(|f| f.why.name())
     }
     /// Let time pass until something is asked.
     fn wait_for_question(&mut self) -> Option<&'static str> {
@@ -340,7 +340,7 @@ async fn first_answer_wins_and_older_ones_are_dropped() {
     r.a.cfg.model.max_parallel = 2;
     r.hear("打开记事本");
     let one = r.flight();
-    r.a.ask("hedge");
+    r.a.ask(Reason::Hedge);
     let other = r.flight();
     assert_ne!(one, other);
     r.reply(one, Action::OpenApp { name: "记事本".into() });
@@ -443,7 +443,7 @@ async fn a_question_that_hangs_gets_a_twin_even_where_only_one_is_allowed() {
     let f = r.a.flights.get_mut(&id).unwrap();
     (f.t0, f.heard_of) = (ago, ago);
     r.a.on_tick();
-    assert_eq!(r.a.flights.values().filter(|f| f.why == "hedge").count(), 1);
+    assert_eq!(r.a.flights.values().filter(|f| f.why == Reason::Hedge).count(), 1);
     r.hear("快点");
     r.a.on_tick();
     assert_eq!(r.a.flights.len(), 2, "and no third one");
@@ -454,7 +454,7 @@ async fn a_question_that_hangs_gets_a_twin_even_where_only_one_is_allowed() {
 async fn a_service_that_stays_silent_is_asked_later_and_later() {
     let mut r = rig("silent");
     r.hear("点一下确定");
-    let hedges = |r: &Rig| r.a.flights.values().filter(|f| f.why == "hedge").count();
+    let hedges = |r: &Rig| r.a.flights.values().filter(|f| f.why == Reason::Hedge).count();
     for (ms, n) in [(2600, 1), (2600, 1), (2600, 2), (9000, 2), (1100, 3)] {
         for f in r.a.flights.values_mut() {
             (f.t0, f.heard_of) = (f.t0 - Duration::from_millis(ms), f.heard_of - Duration::from_millis(ms));
@@ -541,6 +541,22 @@ async fn irreversible_step_waits_for_a_clear_yes() {
     r.reply(id, Action::AskConfirm { what: "发送消息".into(), then: vec![] });
     r.a.on_guard(GuardEv::Confirm);
     assert!(r.log().contains("the user confirmed") && !r.a.flights.is_empty());
+}
+
+/// The name of the task used to stay at the top of the screen, and what was said next was taken for a part of it.
+#[tokio::test]
+async fn a_refusal_ends_the_task_and_takes_its_name_away() {
+    let mut r = rig("refused");
+    r.begins("把这条消息发出去");
+    r.silence(800);
+    let id = r.flight();
+    r.reply(id, Action::Task { name: Some("发消息".into()), lasting: true });
+    r.reply(id, Action::AskConfirm { what: "发送消息".into(), then: vec![] });
+    assert_eq!((r.a.name.as_deref(), r.a.task.lasting), (Some("发消息"), true));
+    r.a.on_guard(GuardEv::Refuse);
+    assert!(r.a.confirm.is_none() && r.a.task.finished.is_some() && r.presses().is_empty());
+    assert_eq!((r.a.name.as_deref(), r.a.task.was.as_deref(), r.a.task.lasting), (None, Some("发消息"), false));
+    assert!(r.log().contains("the user refused"));
 }
 
 #[tokio::test]
@@ -740,7 +756,7 @@ async fn an_answer_after_typing_ends_the_task_and_can_be_shown_again() {
     r.answers(id, vec![say_so("写好了，在第一行", true)]);
     assert!(r.a.task.finished.is_some());
     // our own look at the text does not take the task up again
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
     later(&mut r);
@@ -882,15 +898,15 @@ async fn several_marks_of_one_answer_are_drawn_and_checked_once() {
     assert!(r.log().contains("1. draw \"c1\", label \"t1\" -> done"), "{}", r.log());
     assert_eq!(r.a.task.acts(), 0, "drawing is no step of the task");
     assert!(r.asked().is_none(), "not before everything is written");
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     assert!(r.a.ink.watch.seen().settled_at.unwrap() < Instant::now());
     let text = r.a.marks_text(&r.a.store.latest().unwrap(), (1920, 1080));
     assert!(text.contains("\"t1\": white label on dark, line 1 \"先点这里\", from (520, 300) to ("), "{text}");
-    assert!(r.a.notes(REVIEW, false).contains("你的标注画好了"), "in the words of the user's own file");
+    assert!(r.a.notes(Reason::Review, false).contains("你的标注画好了"), "in the words of the user's own file");
     // it finds something to correct, and sees what has become of that
     let id = r.flight();
     r.answers(id, vec![Action::MoveMark { id: "t1".into(), x: 520, y: 380 }]);
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
     assert!(r.wait_for_question().is_none(), "until it says that all is well");
@@ -995,9 +1011,9 @@ async fn a_click_of_the_user_brings_the_next_step() {
     let mut f = flat(1920, 1080, 200);
     crate::frame::tests::paint(&mut f, crate::frame::Rect { x0: 900, y0: 200, x1: 1500, y1: 900 }, 40);
     r.a.store.push(f);
-    assert_eq!(r.wait_for_question(), Some(CLICKED));
+    assert_eq!(r.wait_for_question(), Some("user clicked"));
     assert_eq!(r.a.task.heard, "怎么改分辨率", "talk that was not meant for us is not sent");
-    assert!(r.a.notes(CLICKED, false).contains("用户刚才自己动了手"));
+    assert!(r.a.notes(Reason::Clicked, false).contains("用户刚才自己动了手"));
     // the model is told which text a window may have opened under
     let hides = |r: &Rig, x0: i32| {
         let mut f = flat(1920, 1080, 200);
@@ -1026,14 +1042,14 @@ async fn whoever_follows_is_shown_one_step_after_the_other() {
     r.answers(id, vec![label("t1", 520, 300, "点这里"), Action::Wait { on: WaitFor::Step }]);
     r.a.on_tick();
     assert_eq!(r.tag(), ("等待用户操作", true));
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
     assert!(r.a.task.finished.is_none() && r.a.task.step, "the marks are fine; that is not the end of it");
     for n in 0..8 {
         r.a.on_guard(GuardEv::Takeover(if n % 2 == 0 { Touch::Button } else { Touch::Key }, None));
         assert!(r.a.paused.is_none(), "it is the user's turn anyway");
-        assert_eq!(r.wait_for_question(), Some(CLICKED), "{n}");
+        assert_eq!(r.wait_for_question(), Some("user clicked"), "{n}");
         let id = r.flight();
         r.answers(id, vec![label("t1", 520, 300 + 5 * n, "再点这里"), Action::Wait { on: WaitFor::Step }]);
         r.a.look = None; // it would look whether that can be read
@@ -1064,7 +1080,7 @@ async fn typing_is_looked_at_when_it_is_over() {
         assert!(r.asked().is_none());
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(r.wait_for_question(), Some(CLICKED));
+    assert_eq!(r.wait_for_question(), Some("user clicked"));
     assert!(t.elapsed() > Duration::from_millis(1500), "{:?}", t.elapsed());
 }
 
@@ -1083,7 +1099,7 @@ async fn marks_go_with_the_window_and_the_model_is_asked_only_when_that_fails() 
         say_so("飞白最便宜", false),
         Action::Wait { on: WaitFor::User },
     ]);
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
+    assert_eq!(r.wait_for_question(), Some("review"));
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
     let was = ["c1", "t1", "a1", "r1"].map(|m| r.area(m));
@@ -1105,7 +1121,7 @@ async fn marks_go_with_the_window_and_the_model_is_asked_only_when_that_fails() 
     // the window is closed: now somebody has to look
     let t = Instant::now();
     r.a.store.push(load("desktop"));
-    assert_eq!(r.follow_until_asked(), Some(LOST));
+    assert_eq!(r.follow_until_asked(), Some("target lost"));
     assert!(t.elapsed() < Duration::from_millis(2500), "soon: {:?}", t.elapsed());
     let text = r.a.marks_text(&r.a.store.latest().unwrap(), (1920, 1080));
     assert!(text.lines().any(|l| l.contains("\"c1\"") && l.contains("What it pointed at is not there any more")), "{text}");
@@ -1132,7 +1148,7 @@ async fn a_look_that_has_seen_the_loss_is_enough() {
     // the click of the user leads to another page, and the model is shown that anyway
     r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
     r.a.store.push(load("calendar"));
-    assert_eq!(r.follow_until_asked(), Some(CLICKED));
+    assert_eq!(r.follow_until_asked(), Some("user clicked"));
     let id = r.flight();
     r.answers(id, vec![Action::Erase { id: "all".into() }, label("t2", 920, 400, "再选这一项"), Action::Wait { on: WaitFor::User }]);
     r.follow(1500);
@@ -1151,7 +1167,7 @@ async fn the_end_of_a_sentence_that_comes_late_is_no_new_request() {
     r.hear("。");
     r.silence(800);
     assert!(r.a.task.finished.is_some() && r.a.flights.is_empty());
-    r.a.task.steps.push(Step::plain(9, "type_text(\"走\")", "", "done"));
+    r.a.task.steps.push(Step::plain(9, "type_text(\"走\")", "", Came::Done, "done"));
     r.hear("吧");
     assert_eq!(r.asked(), Some("speech"), "but it may belong to a dictation");
     r.a.stop_task("完成");
@@ -1250,7 +1266,7 @@ async fn drawing_on_and_on_is_only_pointed_out() {
     let mut r = rig("onandon");
     r.hear("画点什么，再点一下保存");
     for n in 0..ONLY_LOOKING as i32 + 4 {
-        assert_eq!(r.a.notes("next step", false).contains(&format!("你最近 {n} 次回答都没有动鼠标键盘")), n >= ONLY_LOOKING as i32, "{n}");
+        assert_eq!(r.a.notes(Reason::NextStep, false).contains(&format!("你最近 {n} 次回答都没有动鼠标键盘")), n >= ONLY_LOOKING as i32, "{n}");
         let id = r.flight();
         r.answers(id, vec![label("t", 100 + n, 100, "又一笔")]);
         assert_eq!(r.area("t")[0], 100 + n, "it is drawn all the same");
@@ -1265,7 +1281,7 @@ async fn drawing_on_and_on_is_only_pointed_out() {
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.done(true);
     assert_eq!(r.presses(), ["click(100, 100)"]);
-    assert!(r.a.notes("next step", false).is_empty(), "a step is a new start");
+    assert!(r.a.notes(Reason::NextStep, false).is_empty(), "a step is a new start");
 }
 
 #[tokio::test]
@@ -1430,7 +1446,7 @@ async fn texts_that_were_meant_to_stay_are_looked_at_again() {
         let id = r.flight();
         r.answers(id, vec![Action::Reply { near: None, look: Look::default(), stay, text: "最便宜的是 SDXL".into(), finished: true }]);
         // the look whether it can be read
-        assert_eq!(r.wait_for_question(), Some(REVIEW));
+        assert_eq!(r.wait_for_question(), Some("review"));
         let id = r.flight();
         r.answers(id, vec![Action::Done]);
         later(&mut r);
@@ -1444,14 +1460,14 @@ async fn texts_that_were_meant_to_stay_are_looked_at_again() {
     };
     let mut r = begin("tidy", Stay::Keep);
     assert_eq!(after(&mut r, 20), None);
-    assert_eq!(after(&mut r, 31), Some(TIDY));
+    assert_eq!(after(&mut r, 31), Some("tidy up"));
     assert!(r.full().contains("stays until you erase it"), "{}", r.full());
     // the model lets it stand; pressing something is not up for debate
     let id = r.flight();
     r.answers(id, vec![Action::Click { x: 5, y: 5 }, Action::Wait { on: WaitFor::User }]);
     assert!(r.presses().is_empty());
     assert_eq!(after(&mut r, 31), None);
-    assert_eq!(after(&mut r, 121), Some(TIDY));
+    assert_eq!(after(&mut r, 121), Some("tidy up"));
     let id = r.flight();
     r.answers(id, vec![Action::Erase { id: "r1".into() }]);
     assert!(r.marks().is_empty() && r.a.task.finished.is_none() && !r.a.task.engaged, "wiped, and that was no new task");
@@ -1718,7 +1734,7 @@ async fn a_screen_that_has_come_to_rest_is_looked_at_soon() {
     assert_eq!(r.a.task.screen_waits, waits, "the net is no later for that");
     // and after a step it begins from the start
     r.a.task.stills = 9;
-    r.a.ask("screen");
+    r.a.ask(Reason::Screen);
     let id = r.flight();
     r.answers(id, vec![Action::Click { x: 9, y: 9 }]);
     r.done(true);
@@ -1730,12 +1746,12 @@ async fn talk_makes_the_pauses_of_a_wait_no_longer() {
     let mut r = long_wait("talk-while-waiting");
     let waits = r.a.task.screen_waits;
     r.a.flights.clear();
-    for why in ["meanwhile", "silence", "meanwhile"] {
+    for why in [Reason::Meanwhile, Reason::Silence, Reason::Meanwhile] {
         r.a.ask(why);
         r.wait_answer(WaitFor::Screen);
-        assert!(r.a.task.waiting.is_some() && r.a.task.screen_waits == waits, "{why}");
+        assert!(r.a.task.waiting.is_some() && r.a.task.screen_waits == waits, "{}", why.name());
     }
-    r.a.ask("screen");
+    r.a.ask(Reason::Screen);
     r.wait_answer(WaitFor::Screen);
     assert_eq!(r.a.task.screen_waits, waits + 1);
 }
@@ -1945,7 +1961,7 @@ async fn words_after_forgotten_talk_are_new_whatever_their_length() {
         r.answers(id, vec![Action::Reply { near: None, look: Default::default(), stay: annotate::Stay::Keep, text: "点好了".into(), finished: true }]);
         r.a.task.silence_looks = SILENCE_LOOKS;
         r.a.task.last_heard = Instant::now() - Duration::from_secs(3);
-        assert_eq!(r.wait_for_question(), Some(REVIEW));
+        assert_eq!(r.wait_for_question(), Some("review"));
         assert_eq!(r.a.task.heard, "点一下左边");
         let id = r.flight();
         r.a.hears(new);
@@ -1964,7 +1980,7 @@ async fn a_question_that_knew_the_forgotten_talk_does_not_know_what_is_said_next
         r.hear("点一下左边");
         r.a.flights.clear();
         r.a.hears("ok");
-        r.a.ask("silence");
+        r.a.ask(Reason::Silence);
         let id = r.flight();
         r.a.forget_talk();
         r.a.hears(new);
@@ -2733,7 +2749,7 @@ fn the_log_says_what_the_user_had_said_by_then() {
     t.heard = "128乘46是多少？那再看看天气。谢谢".into();
     let (one, two) = (t.heard.find("那再").unwrap(), t.heard.find("谢谢").unwrap());
     t.knew = [(1, one), (2, two)].into();
-    let step = |id, flight, text: &str| Step { flight, mark: text.starts_with("reply"), ..Step::plain(id, text, "", "done") };
+    let step = |id, flight, text: &str| Step { flight, mark: text.starts_with("reply"), ..Step::plain(id, text, "", Came::Done, "done") };
     t.steps = vec![step(1, 1, "reply(\"5888\")"), step(2, 2, "click(100, 100)"), step(3, 0, "release")];
     let told = |t: &Task| t.story(&t.lines(true, |_, _| false));
     let all = told(t);
@@ -2768,7 +2784,7 @@ fn a_long_log_is_told_in_short() {
         n if n % 3 == 0 => "scroll(100, 100, down, 5)".into(),
         n => format!("click({n}, 100)"),
     };
-    t.steps = (1..=300).map(|n| Step { flight: n, ..Step::plain(n as usize, &text(n), "", "done") }).collect();
+    t.steps = (1..=300).map(|n| Step { flight: n, ..Step::plain(n as usize, &text(n), "", Came::Done, "done") }).collect();
     let all = t.story(&t.lines(true, |_, _| false));
     let lines: Vec<&str> = all.trim().lines().collect();
     assert!(lines.len() < 60, "{}: {all}", lines.len());
@@ -2776,7 +2792,7 @@ fn a_long_log_is_told_in_short() {
     assert!(all.contains("\n1 to 9. click x6, scroll x3\n10. take_note"), "{all}");
     assert!((261..=300).all(|n| all.contains(&format!("\n{n}. "))), "the last ones as they were: {all}");
     // one step more, and nearly all of it is the same: nobody has to read it anew
-    t.steps.push(Step::plain(301, "click(1, 1)", "", "done"));
+    t.steps.push(Step::plain(301, "click(1, 1)", "", Came::Done, "done"));
     let next = t.story(&t.lines(true, |_, _| false));
     let same = all.bytes().zip(next.bytes()).take_while(|(a, b)| a == b).count();
     assert!(same * 10 > all.len() * 9, "{same} of {}", all.len());
@@ -2807,47 +2823,6 @@ async fn looking_back_twice_in_a_row_shows_both_screens() {
     assert!(all[2]["previous_response_id"].is_string() && all[3]["previous_response_id"].is_string(), "{}", r.written());
     let log = r.log();
     assert!(log.contains("not shown: 77") && log.contains(&format!("look_back({one}) -> it is shown already")), "{log}");
-}
-
-/// One of the marks leads to a quick machine. It is found, conversations that begin go by it, and one that is going on stays where it is.
-#[tokio::test]
-async fn a_conversation_goes_by_the_quickest_way() {
-    let mut r = rig("ways");
-    let answers = std::sync::Mutex::new(vec![vec![("click", json!({"x": 100, "y": 100}))], vec![("click", json!({"x": 300, "y": 100}))], vec![("done", json!({}))]].into_iter());
-    let mut asked = r.on_a_line(move |q| {
-        if q["max_output_tokens"] != 16 {
-            return Some(stream(&answers.lock().unwrap().next()?, 60));
-        }
-        let ms = if q["instructions"].as_str().unwrap().starts_with("（2）") { 10 } else { 80 };
-        let usage = json!({"input_tokens": 4500, "output_tokens": 2, "input_tokens_details": {"cached_tokens": 4400}});
-        Some(vec![(ms, json!({"type": "response.output_text.delta", "delta": "wait"})), (1, json!({"type": "response.completed", "response": {"id": "tiny", "usage": usage}}))])
-    })
-    .await;
-    r.a.cfg.model.max_parallel = 1;
-    r.a.cfg.model.ultra = true;
-    r.a.vision.provider.ways.fix("before");
-    r.hear("点一下两边");
-    r.until("the first click", |r| r.a.task.acts() == 1).await;
-    let ways = Arc::<crate::ways::Ways>::default();
-    let (mut provider, log) = (r.a.vision.provider.clone(), r.a.log.clone());
-    provider.ways = ways.clone();
-    Arc::make_mut(&mut r.a.vision).provider = provider;
-    let file = r.dir.join("ways.json");
-    r.a.vision.clone().look_for_a_quick_way(&r.a.ledger, &log, &file).await;
-    assert_eq!(ways.now().as_deref(), Some("2"), "{}", r.written());
-    assert!(file.exists() && r.a.ledger.model() > 0.0);
-    r.until("the end", |r| r.a.task.finished.is_some() && r.a.flights.is_empty()).await;
-    let all: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
-    let (tiny, real): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["max_output_tokens"] == 16);
-    let rules = |q: &Value| q["instructions"].as_str().unwrap().split_once('\n').unwrap().1.to_string();
-    assert_eq!(tiny.len(), 3 * 8, "two goes of four marks, and all had the rules read already");
-    assert!(tiny.iter().all(|q| rules(q) == rules(real[0]) && q["tools"] == real[0]["tools"]), "the machine follows from what it begins with");
-    assert!(real.len() == 3 && real.iter().all(|q| q["instructions"].as_str().unwrap().starts_with("（before）\n")), "it stays where its pictures are");
-    r.a.begin_anew("test");
-    r.hear("再点一下");
-    r.until("a new question", |r| !r.a.flights.is_empty()).await;
-    let q = tokio::time::timeout(Duration::from_secs(5), asked.recv()).await.unwrap_or_else(|_| panic!("nothing was asked\n{}", r.written())).unwrap();
-    assert!(q["instructions"].as_str().unwrap().starts_with("（2）\n"));
 }
 
 #[tokio::test]
@@ -2993,7 +2968,7 @@ async fn what_a_step_brought_about_comes_with_the_next_picture() {
     assert_eq!((told(&r), r.a.task.acts()), (vec!["done, it comes with the next screenshot".to_string()], 1), "nothing was done to the computer with it");
     r.done(true);
     assert_eq!((r.asked(), told(&r)), (Some("next step"), vec!["done, you were shown 2 pictures of it".to_string()]));
-    let one = Step::plain(1, &Action::Watch { part: [0, 0, 9, 9] }.describe(), "", "done");
+    let one = Step::plain(1, &Action::Watch { part: [0, 0, 9, 9] }.describe(), "", Came::Done, "done");
     assert!(one.aside() && !one.stays(), "of old ones it is enough to know how many there were");
 }
 
@@ -3176,7 +3151,7 @@ async fn once_it_is_done_other_talk_starts_nothing() {
         assert_eq!(r.a.bar().is_some(), i < IN_VAIN, "{i}: it shows only that it thinks about that");
         if i < IN_VAIN {
             assert_eq!(r.asked(), Some("meanwhile"), "{i}");
-            assert!(r.a.notes("meanwhile", false).contains("秒前就办完了"));
+            assert!(r.a.notes(Reason::Meanwhile, false).contains("秒前就办完了"));
             r.wait_answer(WaitFor::User);
         }
         r.silence(1600);
@@ -3293,7 +3268,7 @@ async fn a_task_nobody_ended_does_not_listen_for_ever() {
     let mut r = agreed("task-forgot", true);
     r.chat(100);
     assert!(r.a.open());
-    let note = r.a.notes("meanwhile", false);
+    let note = r.a.notes(Reason::Meanwhile, false);
     assert!(note.contains("没有为手上这件事做什么") && note.contains(" 100 秒"), "it is reminded in between: {note}");
     r.chat(30);
     assert!(!r.a.open() && r.asked().is_none());
@@ -3325,7 +3300,7 @@ async fn a_task_nobody_ended_does_not_listen_for_ever() {
     let mut r = agreed("task-forgot-never", true);
     r.a.cfg.live.task_talk_s = 0;
     r.chat(400);
-    assert!(r.a.open() && !r.a.notes("meanwhile", false).contains("没有为手上这件事做什么"));
+    assert!(r.a.open() && !r.a.notes(Reason::Meanwhile, false).contains("没有为手上这件事做什么"));
 }
 
 #[tokio::test]
@@ -3392,7 +3367,7 @@ async fn what_was_agreed_on_for_good_ends_only_when_somebody_says_so() {
     r.chat(600);
     r.silence(3100);
     assert!(r.a.open(), "the others talk for ten minutes, and nothing is to be done yet");
-    assert!(r.a.notes("meanwhile", false).contains("没说结束就还在进行"), "but it is asked whether that is still so");
+    assert!(r.a.notes(Reason::Meanwhile, false).contains("没说结束就还在进行"), "but it is asked whether that is still so");
     r.a.drop_flights(|_| true);
     r.quiet_for(Duration::from_secs(1700));
     r.a.on_tick();
@@ -3441,14 +3416,14 @@ async fn it_goes_on_by_itself_once_the_user_keeps_still() {
     r.silence(100);
     assert_eq!(r.asked(), None, "they are saying something");
     r.silence(5000);
-    assert_eq!((r.asked(), r.a.paused.is_none()), (Some(HANDS_OFF), true));
-    assert!(r.a.notes(HANDS_OFF, false).contains("现在停手了"), "{}", r.a.notes(HANDS_OFF, false));
+    assert_eq!((r.asked(), r.a.paused.is_none()), (Some("hands off"), true));
+    assert!(r.a.notes(Reason::HandsOff, false).contains("现在停手了"), "{}", r.a.notes(Reason::HandsOff, false));
     // whoever does it again has something to do there
     let id = r.flight();
     r.reply(id, click(300, 300));
     grabs(&mut r);
     assert_eq!(still(&mut r, 900), None);
-    assert_eq!(still(&mut r, 800), Some(HANDS_OFF));
+    assert_eq!(still(&mut r, 800), Some("hands off"));
     // they are busy with something else: now it waits for them, and their clicks are no matter
     r.wait_answer(WaitFor::User);
     r.a.on_guard(GuardEv::Takeover(Touch::Button, None));
@@ -3482,7 +3457,7 @@ async fn what_the_user_does_meanwhile_is_told_with_its_place() {
     r.a.on_guard(GuardEv::Takeover(Touch::Button, Some((-900, 300))));
     r.a.touch -= Duration::from_secs(1);
     r.silence(5000);
-    assert_eq!(r.asked(), Some(HANDS_OFF));
+    assert_eq!(r.asked(), Some("hands off"));
     let told = "the user took over mouse and keyboard -> they clicked at (800, 300), then typed something, then scrolled at (820, 310), then clicked on another screen; the screen may be different now, and what they have changed stays as they left it";
     assert!(r.full().contains(told), "{}", r.full());
     // nothing of that is shown to him as a complaint, and the task is still there
@@ -3569,7 +3544,7 @@ async fn the_pointer_goes_only_when_the_task_is_over() {
     r.0.silence(5000);
     r.0.wait_answer(WaitFor::Screen);
     same(&mut r, 1, "it waits for the screen");
-    r.0.a.ask("screen");
+    r.0.a.ask(Reason::Screen);
     r.0.wait_answer(WaitFor::User);
     same(&mut r, 1, "it waits for the user");
     r.0.hear("好了");
@@ -3644,7 +3619,7 @@ async fn whoever_stopped_it_or_wants_to_be_asked_is_not_carried_along() {
         }
         r.a.touch -= Duration::from_secs(30);
         r.silence(5000);
-        assert!(!r.log().contains("\"itself\"") && r.asked() != Some(HANDS_OFF), "{case}");
+        assert!(!r.log().contains("\"itself\"") && r.asked() != Some("hands off"), "{case}");
     }
 }
 
@@ -3678,7 +3653,7 @@ async fn it_draws_along_while_the_user_has_the_mouse_but_presses_nothing() {
     r.talk("然后看左边这一栏，");
     later_on(&mut r, 1000);
     assert_eq!(r.asked(), Some("meanwhile"));
-    assert!(r.a.notes("meanwhile", false).contains("只能画和写"));
+    assert!(r.a.notes(Reason::Meanwhile, false).contains("只能画和写"));
     let id = r.flight();
     r.answers(id, vec![draw("left", Pen::Box, &[(10, 100), (200, 900)]), click(100, 300), Action::Wait { on: WaitFor::User }]);
     assert!(r.marks().contains(&"left".to_string()) && r.presses().is_empty() && r.a.paused.is_some());
@@ -3850,7 +3825,7 @@ async fn talk_that_is_not_answered_leaves_the_work_going() {
         r.a.look = None;
         r.a.task.resting = rested;
         assert!(r.a.by_task());
-        r.a.ask("meanwhile");
+        r.a.ask(Reason::Meanwhile);
         let id = r.flight();
         r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: "fast".into(), calls: vec![], tokens: 0, place: None });
         assert_eq!((r.asked(), r.a.task.resting), if rested { (None, true) } else { (Some("next step"), false) }, "{}", r.written());

@@ -214,40 +214,29 @@ async fn a_guess_from_before_a_no_is_not_used() {
     }
 }
 
-/// A task may go on for long. In the middle of it there is often nothing to do but to listen, and then it is guessed as well.
+/// In the middle of a task nobody guesses, not even while there is nothing to do but to listen.
 #[tokio::test]
-async fn it_guesses_in_the_middle_of_a_task_when_nobody_is_at_work() {
-    for on in [true, false] {
-        let mut r = along(if on { "along-task" } else { "along-task-off" });
-        r.a.cfg.model.guess_on = on;
-        r.hear("把那个窗口点开");
-        let id = r.flight();
-        r.reply(id, Action::Click { x: 100, y: 100 });
-        r.end(id);
-        r.presses();
-        r.hands_done(true);
-        // somebody is still at work on it
-        let (id, before) = (r.flight(), r.newest_guess());
-        std::thread::sleep(Duration::from_millis(1300));
-        r.begins("帮我");
-        r.begins("打开");
-        assert_eq!(r.newest_guess(), before);
-        let id = r.a.flights.keys().copied().max().unwrap_or(id);
-        r.reply(id, Action::Wait { on: WaitFor::User });
-        r.end(id);
-        r.a.on_tick();
-        assert!(r.a.task.finished.is_none() && r.a.task.resting);
-        std::thread::sleep(Duration::from_millis(1300));
-        r.begins("再打开");
-        r.begins("记事本");
-        let Some(guess) = r.newest_guess().filter(|g| Some(*g) > before) else {
-            assert!(!on, "it has not guessed: {}", r.written());
-            continue;
-        };
-        assert!(on);
-        r.guess(guess, OPEN);
-        r.begins("然后写");
-        assert_eq!(r.presses(), ["open_app(\"记事本\")"]);
-        assert!(r.written().contains("\"in_task\":true"));
-    }
+async fn it_does_not_guess_in_the_middle_of_a_task() {
+    let mut r = along("along-task");
+    r.hear("把那个窗口点开");
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 100, y: 100 });
+    r.end(id);
+    r.presses();
+    r.hands_done(true);
+    // somebody is still at work on it
+    let (id, before) = (r.flight(), r.newest_guess());
+    std::thread::sleep(Duration::from_millis(1300));
+    r.begins("帮我");
+    r.begins("打开");
+    assert_eq!(r.newest_guess(), before);
+    let id = r.a.flights.keys().copied().max().unwrap_or(id);
+    r.reply(id, Action::Wait { on: WaitFor::User });
+    r.end(id);
+    r.a.on_tick();
+    assert!(r.a.task.finished.is_none() && r.a.task.resting);
+    std::thread::sleep(Duration::from_millis(1300));
+    r.begins("再打开");
+    r.begins("记事本");
+    assert_eq!(r.newest_guess(), before, "{}", r.written());
 }

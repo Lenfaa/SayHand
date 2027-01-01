@@ -111,7 +111,7 @@ impl Over {
     /// The question, as the Responses API has it.
     pub fn question(&self, prompts: &Prompts, p: &Provider, auth: &Auth) -> Value {
         let mut b = json!({"model": writer(p, auth), "stream": true, "reasoning": {"effort": "none"}, "instructions": prompts.note("afterwards", &[]), "input": self.told()});
-        if p.api == Api::OpenAi {
+        if p.api.traits().stores {
             b["store"] = json!(false);
         }
         b

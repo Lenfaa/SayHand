@@ -34,7 +34,7 @@ async fn the_hand_goes_on_while_it_is_asked_and_after_an_addition() {
     let mut r = a_row("between-adds");
     let before = at(&r);
     r.hear("，弄完再打开记事本");
-    assert_eq!((r.asked(), r.questions()), (Some(BETWEEN), 1), "at once, not after the row");
+    assert_eq!((r.asked(), r.questions()), (Some("in between"), 1), "at once, not after the row");
     let id = r.flight();
     // nobody waits for the answer
     r.executor(Kind::Done { changed: true }, true);
@@ -107,7 +107,7 @@ async fn it_is_asked_in_a_pause_too() {
     r.begins("，然后那个");
     assert_eq!(r.questions(), 0, "it is not clear yet what is wanted");
     r.silence(3000);
-    assert_eq!(r.asked(), Some(BETWEEN));
+    assert_eq!(r.asked(), Some("in between"));
 }
 
 #[tokio::test]
@@ -144,10 +144,10 @@ async fn whoever_remembers_nothing_is_asked_in_between_as_well() {
     r.reply(old, click(100, 100));
     r.reply(old, click(300, 100));
     r.hear("，帮我打开记事本");
-    assert_eq!((r.asked(), r.questions()), (Some(BETWEEN), 1), "while the first answer is still being written");
+    assert_eq!((r.asked(), r.questions()), (Some("in between"), 1), "while the first answer is still being written");
     r.reply(old, click(500, 100));
     r.end(old);
-    assert_eq!((r.asked(), r.questions()), (Some(BETWEEN), 1), "and not once more when that is complete");
+    assert_eq!((r.asked(), r.questions()), (Some("in between"), 1), "and not once more when that is complete");
 }
 
 #[tokio::test]

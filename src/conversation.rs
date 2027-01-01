@@ -12,6 +12,7 @@ use crate::auth::Auth;
 use crate::config::Provider;
 use crate::log::Log;
 use crate::wire::{Manner, Service, Talk};
+use crate::vision::Events;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -388,20 +389,15 @@ impl Line {
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
-                        let Some(v) = crate::vision::sse_json(&line) else { continue };
-                        if v["type"] == "response.completed" {
-                            let r = &v["response"];
-                            me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said), &talk);
-                        }
-                        // nobody waits for it any more: that also ends the request
-                        if tx.send(v).is_err() {
-                            return Ok(());
-                        }
+                let mut answer = Events::of(r);
+                while let Some(v) = answer.next().await? {
+                    if v["type"] == "response.completed" {
+                        let r = &v["response"];
+                        me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said), &talk);
+                    }
+                    // nobody waits for it any more: that also ends the request
+                    if tx.send(v).is_err() {
+                        break;
                     }
                 }
                 anyhow::Ok(())

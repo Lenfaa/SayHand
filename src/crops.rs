@@ -20,13 +20,6 @@ const LEAST: (f64, f64) = (240.0, 180.0);
 /// so many times larger. Tried on 36 targets: larger still, or less of the screen, did not hit more often.
 const NEAR: (f64, f64) = (480.0, 270.0);
 const NEARER: f64 = 2.0;
-/// So much of the width and of the height is on one of the four parts. What lies on the cut has to be whole on one of them: things there are missed twice as often
-/// if the parts only touch.
-const QUARTER: (f64, f64) = (0.5415, 0.5316);
-/// So much more than half of the screen two of them have to cover beside each other: icons and lines of text are not higher than that.
-const LAPPED: f64 = 1.04;
-/// The four parts have to show things so much larger than the whole picture does.
-const WORTH_FOUR: f64 = 1.08;
 
 /// The largest size in which a picture of this shape arrives as it was sent, at most `zoom` times as large as it is.
 pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {
@@ -93,8 +86,6 @@ pub struct View {
     pub text: String,
     /// Nobody asked for it: it goes along with this question only, and is left out when the conversation is told again.
     pub once: bool,
-    /// One of the four parts, by its number: a press may be told in its own pixels.
-    pub quarter: Option<usize>,
 }
 
 /// Several looks of one place in one picture, for this one question.
@@ -144,7 +135,7 @@ impl Whole {
             "{what} It shows ({x}, {y}) to ({}, {}) of the whole screen below: the point (u, v) on it is ({x} + {a:.3} u, {y} + {b:.3} v) there. x and y in your answer always count on the whole screen. {}x{} pixels:",
             on(area[2], k.0), on(area[3], k.1), sides.0, sides.1
         );
-        View { area, size, ring, text, once: true, quarter: None }
+        View { area, size, ring, text, once: true }
     }
 
     /// This much around a point, or as much as there is; at the edge it is moved so that it stays on the screen.
@@ -176,7 +167,7 @@ impl Whole {
         // far below what DeepSeek makes smaller, so it need not fit its cells
         let k = (NEARER / self.scale).max(1.0);
         let side = |i: usize| ((area[i + 2] - area[i]) as f64 * k).round() as u32;
-        View { area, size: (side(0), side(1)), ring: None, text: String::new(), once: true, quarter: None }
+        View { area, size: (side(0), side(1)), ring: None, text: String::new(), once: true }
     }
 
     /// The middle of this pixel of the picture, in pixels of the screen.
@@ -238,26 +229,6 @@ impl Whole {
         let there = ((at.0 as f64 * k.0).round(), (at.1 as f64 * k.1).round());
         let what = format!("The place of your last press, enlarged, as it looks now. The middle of the red ring is the very point you pressed, ({}, {}). Whether it did what you wanted is for you to see.", there.0, there.1);
         self.view(self.around((at.0 as f64, at.1 as f64), size), Some(at), &what)
-    }
-
-    /// The screen in four parts that overlap, as clear as the screen is, or as a picture can be. None if the whole picture is hardly less clear.
-    pub fn quarters(&self) -> Vec<View> {
-        let part = |n: u32, share: f64| (n as f64 * share).ceil() as u32;
-        let (mut w, mut h) = (part(self.screen.0, QUARTER.0), part(self.screen.1, QUARTER.1));
-        let size = self.limit.size(w, h, 1.0);
-        // one pixel of the screen is one of the picture wherever that is possible: a part that is only a little too large gets blurred
-        if size.0 as f64 * 2.0 > self.screen.0 as f64 * LAPPED && size.1 as f64 * 2.0 > self.screen.1 as f64 * LAPPED {
-            (w, h) = size;
-        }
-        let k = self.screen.0 as f64 / self.limit.size(self.screen.0, self.screen.1, 1.0).0 as f64;
-        if k * size.0 as f64 / (w as f64) < WORTH_FOUR {
-            return vec![];
-        }
-        let sides = if self.sent == GRID { GRID } else { size };
-        ["upper left", "upper right", "lower left", "lower right"].into_iter().enumerate().map(|(i, name)| {
-            let (x, y) = (if i % 2 == 0 { 0 } else { self.screen.0 - w }, if i < 2 { 0 } else { self.screen.1 - h });
-            View { area: [x, y, x + w, y + h], size, ring: None, text: format!("Picture {}, the {name} part of this screen, clearer, {}x{} pixels:", i + 1, sides.0, sides.1), once: true, quarter: Some(i + 1) }
-        }).collect()
     }
 }
 
@@ -449,31 +420,6 @@ mod tests {
                 assert_eq!(w.on_whole(&v, there), at);
             }
         }
-    }
-
-    #[test]
-    fn the_four_parts_are_as_clear_as_the_screen() {
-        let whole = |w, h, limit| Whole { screen: (w, h), sent: kept(w, h, 1.0), scale: 1.0, limit };
-        let w = whole(1920, 1080, Limit::Known);
-        let v = w.quarters();
-        assert_eq!(v.iter().map(|v| v.quarter).collect::<Vec<_>>(), [Some(1), Some(2), Some(3), Some(4)]);
-        for v in [&v, &whole(2560, 1440, Limit::Known).quarters()] {
-            assert!(v.iter().all(|v| v.once && v.size == (v.area[2] - v.area[0], v.area[3] - v.area[1])), "every pixel of the screen is one of the picture: {:?}", v[0]);
-            assert!(v[0].area[2] - v[1].area[0] > 150 && v[0].area[3] - v[2].area[1] > 60, "nothing at the cut is only there in halves: {v:?}");
-        }
-        assert_eq!((v[0].size, whole(2560, 1440, Limit::Known).quarters()[0].size), ((1036, 574), (1386, 756)), "as it was tried");
-        assert_eq!((v[0].area[0], v[0].area[1], v[3].area[2], v[3].area[3]), (0, 0, 1920, 1080));
-        assert!(v[1].text.contains("Picture 2, the upper right part") && v[1].text.contains("1036x574 pixels"), "{}", v[1].text);
-        // a place told on a part is the same place on the whole picture, and from there on the screen
-        for (at, v) in [((100, 90), &v[0]), ((1800, 90), &v[1]), ((1000, 560), &v[3]), ((1000, 560), &v[0])] {
-            let p = w.on_whole(v, ((at.0 - v.area[0]) as f64, (at.1 - v.area[1]) as f64));
-            let back = w.on_screen(p);
-            assert!((back.0 - at.0 as f64).abs() <= 2.0 && (back.1 - at.1 as f64).abs() <= 2.0, "{at:?} became {back:?}");
-            assert_eq!(w.on_picture(back), p);
-        }
-        // where the whole picture is as clear nothing goes along
-        assert!(whole(1366, 768, Limit::Known).quarters().is_empty() && whole(1280, 720, Limit::Known).quarters().is_empty());
-        assert_eq!(whole(2560, 1440, Limit::Known).quarters().len(), 4);
     }
 
     #[test]

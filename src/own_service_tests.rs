@@ -251,10 +251,10 @@ async fn who_may_stop_without_being_asked_again() {
     // once for the same words, and once more for new ones
     let mut r = at_own("short-once");
     r.type_in("打开画图");
-    assert_eq!(r.wants_to_wait(), [STOPS_SHORT]);
+    assert_eq!(r.wants_to_wait(), ["stops short"]);
     assert!(r.wants_to_wait().is_empty());
     r.type_in("画一座房子");
-    assert_eq!(r.wants_to_wait(), [STOPS_SHORT]);
+    assert_eq!(r.wants_to_wait(), ["stops short"]);
     // the user has called it off, or wants it to wait
     for words in ["算了，不用了", "先等一下"] {
         let mut r = at_own("short-off");
@@ -274,7 +274,7 @@ async fn who_may_stop_without_being_asked_again() {
     let mut r = at_own("short-lasting");
     r.type_in("我讲你画");
     r.reply(r.flight(), Action::Task { name: Some("陪着画".into()), lasting: true });
-    assert!(r.a.task.lasting && !r.wants_to_wait().contains(&STOPS_SHORT));
+    assert!(r.a.task.lasting && !r.wants_to_wait().contains(&"stops short"));
     // GPT has no such sentence, so nothing changes for it
     let mut r = held("short-gpt", None);
     r.type_in("打开画图");
@@ -286,15 +286,15 @@ async fn who_may_stop_without_being_asked_again() {
 async fn new_words_during_the_work_come_first() {
     let mut r = at_own("new-words");
     r.type_in("把这三行加粗");
-    assert!(!r.a.notes("speech", false).contains(NEW_WORDS), "these are the task itself");
+    assert!(!r.a.notes(Reason::Speech, false).contains(NEW_WORDS), "these are the task itself");
     let id = r.flight();
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.reply(id, Action::Pause { ms: 5000 });
     r.done(true);
-    assert!(!r.a.notes("next step", false).contains(NEW_WORDS) && !r.a.next.is_spoken());
+    assert!(!r.a.notes(Reason::NextStep, false).contains(NEW_WORDS) && !r.a.next.is_spoken());
     let talk = r.press();
     r.so_far(talk, "这一格是什么意思？");
-    assert!(r.a.notes("next step", false).contains(NEW_WORDS));
+    assert!(r.a.notes(Reason::NextStep, false).contains(NEW_WORDS));
     assert!(r.a.next.is_spoken(), "and nobody sits out the pause");
     // once an answer has seen them they are not new any more
     r.written_down(talk, Ok("这一格是什么意思？"));
@@ -302,14 +302,14 @@ async fn new_words_during_the_work_come_first() {
     let id = r.flight();
     r.reply(id, say_so("合计", false));
     r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: String::new(), calls: vec![(String::new(), "reply".into())], tokens: 0, place: None });
-    assert!(!r.a.notes("next step", false).contains(NEW_WORDS), "{}", r.log());
+    assert!(!r.a.notes(Reason::NextStep, false).contains(NEW_WORDS), "{}", r.log());
     // GPT is told nothing else than before
     let mut r = held("new-words-gpt", None);
     r.type_in("把这三行加粗");
     r.reply(r.flight(), Action::Click { x: 100, y: 100 });
     r.done(true);
     r.type_in("这一格是什么意思？");
-    assert_eq!(r.a.notes("speech", false), "");
+    assert_eq!(r.a.notes(Reason::Speech, false), "");
 }
 
 /// Where the last press went is marked on the next picture only if it may have missed.
@@ -396,7 +396,7 @@ async fn a_click_goes_to_the_words_it_is_after() {
         let mut r = held(&format!("own-words-{name}"), None);
         with_a_menu(&mut r);
         let asked = own(&mut r, Places::Thousandths, vec![on_words(what, text, false, at), done()], says("")).await;
-        assert!(r.a.cfg.provider.by_words && !r.a.cfg.provider.quarters, "without having to ask for it");
+        assert!(r.a.cfg.provider.by_words, "without having to ask for it");
         r.type_in("点一下");
         let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
         let (x, y) = did[0].trim_start_matches("click(").trim_end_matches(')').split_once(", ").map(|(x, y)| (x.parse::<i32>().unwrap(), y.parse::<i32>().unwrap())).unwrap();
@@ -422,31 +422,6 @@ async fn the_second_look_is_at_the_words() {
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
     assert!(did.len() == 1 && did[0].starts_with("click(9"), "{did:?}");
     assert_eq!(questions(&asked).len(), 3);
-}
-
-/// Four clear parts go along if the user wants them, a place may be told on one of them, and they are not told again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_place_may_be_told_on_one_of_the_four_parts() {
-    let mut r = held("own-four", None);
-    let click = |picture: i32, x: i32, y: i32| calls(&[("act", json!({"steps": [{"do": "click", "target": "小图标", "text": "", "small": false, "picture": picture, "x": x, "y": y}]}))]);
-    let sent = crate::crops::for_anybody(1920, 1080, 1.0);
-    let part = crate::crops::Whole { screen: (1920, 1080), sent, scale: 1.0, limit: crate::crops::Limit::Anybody }.quarters().remove(3);
-    let asked = own(&mut r, Places::Pixels, vec![click(4, 500, 300), click(0, 100, 100), done()], says("")).await;
-    let v = Arc::get_mut(&mut r.a.vision).unwrap();
-    (v.provider.quarters, r.a.cfg.provider.quarters) = (true, true);
-    r.type_in("点右下角的小图标");
-    let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
-    let whole = crate::frame::to_native(100, 100, sent, (1920, 1080));
-    let first: Vec<i32> = did[0].trim_start_matches("click(").trim_end_matches(')').split(", ").map(|n| n.parse().unwrap()).collect();
-    let there = [part.area[0] as i32 + 500, part.area[1] as i32 + 300];
-    assert!(there[0] > 1300 && (first[0] - there[0]).abs() <= 2 && (first[1] - there[1]).abs() <= 2, "{did:?} instead of {there:?}");
-    assert_eq!(did[1], format!("click({}, {})", whole.0, whole.1));
-    let q = looking(&asked);
-    let pictures = |q: &Value| q["messages"].to_string().matches("data:image/jpeg;base64,").count();
-    assert_eq!([pictures(&q[0]), pictures(&q[1])], [5, 6], "only the whole picture is kept");
-    let said = newest(&q[0]);
-    assert!(said.find("Screen now").unwrap() < said.find("Picture 1, the upper left part").unwrap() && said.contains("Picture 4, the lower right part"), "{said}");
-    assert!(!q[1]["messages"][1].to_string().contains("Picture 1, "), "the old parts are gone with their names");
 }
 
 /// What the model calls small is looked at once more, enlarged, and that is asked once.

@@ -432,7 +432,7 @@ async fn what_is_wanted_after_a_few_remarks_is_not_lost() {
     }
     r.a.task.last_heard -= Duration::from_secs(2);
     r.letters(&["打开第一条，然后"]);
-    r.a.ask("meanwhile");
+    r.a.ask(Reason::Meanwhile);
     let id = r.flight();
     r.answers(id, vec![Action::Click { x: 100, y: 100 }]);
     r.done(true);
@@ -504,7 +504,7 @@ async fn the_hand_goes_on_while_new_words_are_asked_about() {
     r.answers(id, vec![click(100, 100), click(300, 100), click(500, 100)]);
     assert_eq!(r.presses(), ["click(100, 100)"]);
     r.sentence("帮我打开记事本");
-    assert_eq!(r.asked(), Some(BETWEEN), "at once, beside the row");
+    assert_eq!(r.asked(), Some("in between"), "at once, beside the row");
     r.hands_done(true);
     assert_eq!(r.presses(), ["click(300, 100)"], "nothing stands still");
     let id = r.flight();
@@ -609,28 +609,25 @@ async fn do_nothing_for_now_counts_for_whoever_guesses_as_well() {
     let kept = r.kept();
     let asked = kept.lines().rfind(|l| l.contains("\"ev\":\"guess\"")).expect("it is asked");
     assert!(asked.contains("你什么都别做") && asked.contains("他说到现在的话：打开记事本"), "{asked}");
-    // it is agreed on, and whoever knows everything has just found nothing to do: then a guess does nothing, even where it may in the middle of a task
-    for on in [true, false] {
-        let mut r = ready(if on { "still-agreed" } else { "still-agreed-off" });
-        r.a.cfg.model.guess_on = on;
-        r.sentence("下面我念几句话，你什么都别做");
-        let id = r.flight();
-        r.answers(id, vec![Action::Task { name: Some("听写测试".into()), lasting: true }, nothing_to_do()]);
-        r.sentence("把周三的会改到周五");
-        let id = r.flight();
-        r.answers(id, vec![nothing_to_do()]);
-        assert!(r.a.task.lasting && r.a.keeps_still && r.a.flights.is_empty());
-        let before = newest(&r);
-        r.a.task.last_heard -= Duration::from_secs(2);
-        r.letters(&["打开", "记事本"]);
-        assert_eq!(newest(&r), before);
-        // a step that is done for it shows that something is wanted again
-        let ended = r.letters(&["吧"]);
-        r.pause(ended);
-        let id = r.flight();
-        r.answers(id, vec![Action::Click { x: 100, y: 100 }]);
-        assert!(!r.a.keeps_still);
-    }
+    // it is agreed on, and whoever knows everything has just found nothing to do: then a guess does nothing
+    let mut r = ready("still-agreed");
+    r.sentence("下面我念几句话，你什么都别做");
+    let id = r.flight();
+    r.answers(id, vec![Action::Task { name: Some("听写测试".into()), lasting: true }, nothing_to_do()]);
+    r.sentence("把周三的会改到周五");
+    let id = r.flight();
+    r.answers(id, vec![nothing_to_do()]);
+    assert!(r.a.task.lasting && r.a.keeps_still && r.a.flights.is_empty());
+    let before = newest(&r);
+    r.a.task.last_heard -= Duration::from_secs(2);
+    r.letters(&["打开", "记事本"]);
+    assert_eq!(newest(&r), before);
+    // a step that is done for it shows that something is wanted again
+    let ended = r.letters(&["吧"]);
+    r.pause(ended);
+    let id = r.flight();
+    r.answers(id, vec![Action::Click { x: 100, y: 100 }]);
+    assert!(!r.a.keeps_still);
 }
 
 #[tokio::test]

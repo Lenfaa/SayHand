@@ -39,13 +39,13 @@ async fn what_comes_up_after_a_step_is_asked_about_beside_the_older_question() {
     r.a.on_tick();
     assert_eq!(r.whys(), ["next step"], "not as long as it moves");
     r.comes_up(90);
-    assert_eq!(r.whys(), ["next step", AFRESH]);
+    assert_eq!(r.whys(), ["next step", "afresh"]);
     r.comes_up(40);
-    assert_eq!(r.whys(), ["next step", AFRESH], "once for a step, whatever else may come");
+    assert_eq!(r.whys(), ["next step", "afresh"], "once for a step, whatever else may come");
     // the older one has seen nothing yet
     r.reply(old, WAIT);
     r.end(old);
-    assert_eq!(r.whys(), [AFRESH], "nobody waits for the screen once more");
+    assert_eq!(r.whys(), ["afresh"], "nobody waits for the screen once more");
     let new = r.flight();
     r.reply(new, Action::Click { x: 400, y: 300 });
     assert_eq!(r.presses().last().unwrap(), "click(400, 300)");

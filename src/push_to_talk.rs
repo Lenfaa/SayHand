@@ -401,7 +401,7 @@ impl Agent {
             return;
         }
         // the model sees for itself whether that is enough to begin with
-        self.ask("speech");
+        self.ask(Reason::Speech);
     }
 
     /// Nobody has to let go of the key first to answer a question: words that stand alone count after the same short pause as with a microphone
@@ -540,9 +540,9 @@ impl Agent {
     }
 
     /// A question that has to wait until there is a picture.
-    pub(super) fn put_off(&mut self, why: &'static str) {
+    pub(super) fn put_off(&mut self, why: Reason) {
         // new words count more than whatever else there was to ask
-        if self.put_off != Some("speech") {
+        if self.put_off != Some(Reason::Speech) {
             self.put_off = Some(why);
         }
     }
@@ -585,7 +585,7 @@ impl Agent {
         }
         self.go_on_again();
         self.guess_on(new);
-        self.ask("speech");
+        self.ask(Reason::Speech);
     }
 
     /// The key was let go, and no words have come since the task heard of them. What was decided with all of them goes on.
@@ -613,6 +613,6 @@ impl Agent {
             return;
         }
         self.stand_still();
-        self.ask("speech");
+        self.ask(Reason::Speech);
     }
 }

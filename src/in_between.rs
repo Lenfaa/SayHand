@@ -6,8 +6,6 @@
 //! rest is left, and the model hears that it was; `done` ends it at once. No list of words has a say in it.
 use super::*;
 
-/// Why it is asked.
-pub(super) const BETWEEN: &str = "in between";
 /// For whoever asks what became of the steps that follow.
 pub(super) const FOLLOWS: &str = "not done yet: it follows by itself";
 /// The model may write down again what is about to be done anyway, and it would be done twice. So many of the next steps are compared.
@@ -44,8 +42,8 @@ enum Verdict {
 
 impl Agent {
     /// The user has said something new to us, and the row being done has more to come than a pause.
-    pub(super) fn may_ask_between(&self, why: &str) -> bool {
-        let Some(a) = self.acting.as_ref().filter(|_| matches!(why, "speech" | "silence" | BETWEEN)) else { return false };
+    pub(super) fn may_ask_between(&self, why: Reason) -> bool {
+        let Some(a) = self.acting.as_ref().filter(|_| matches!(why, Reason::Speech | Reason::Silence | Reason::Between)) else { return false };
         // nobody says when a sentence begins or ends
         let ours = !self.whole() && self.task.for_us;
         let free = self.marking.is_none() && self.confirm.is_none() && self.paused.is_none() && self.turning().is_none() && !self.guess_stands();
@@ -150,13 +148,13 @@ impl Agent {
             return self.go_on_in_the_row();
         }
         // even more was said, and only one is asked at a time
-        if self.dirty && self.may_ask_between(BETWEEN) {
-            return self.ask(BETWEEN);
+        if self.dirty && self.may_ask_between(Reason::Between) {
+            return self.ask(Reason::Between);
         }
         // the row was over before the answer came, and nobody has asked since
         let nobody = self.acting.is_none() && self.flights.is_empty() && self.held.is_none() && self.put_off.is_none() && self.look.is_none();
         if nobody && self.task.finished.is_none() {
-            self.ask("next step");
+            self.ask(Reason::NextStep);
         }
     }
 
@@ -193,7 +191,7 @@ impl Agent {
             }
         }
         if let Some(f) = self.flights.remove(&id).filter(|_| !ended) {
-            self.see_out(id, &f, BETWEEN);
+            self.see_out(id, &f, Reason::Between.name());
         }
     }
 

@@ -659,7 +659,6 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let mut more = |k: &str, on: bool, v: Value| drop(on.then(|| all.insert(k.into(), v)));
         more("text", case.words, json!({"type": "string", "description": p.tool("target_text")}));
         more("small", case.twice, json!({"type": "boolean", "description": p.tool("small")}));
-        more("picture", case.quarters, json!({"type": "integer", "enum": [0, 1, 2, 3, 4], "description": p.tool("picture")}));
         more("x", true, int.clone());
         more("y", true, int.clone());
         Value::Object(all)
@@ -1046,11 +1045,11 @@ mod tests {
         assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
         assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
         described(&tools(d, Case { parts: true, precise: true, ..case(true) }));
-        // the words on it, and on which of the pictures it is, come before the place too, and only a click has them
-        let more = |words, quarters, i: usize| tools(d, Case { parts: true, twice: true, words, quarters, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert!((0..3).all(|i| more(true, false, i) == json!(["do", "target", "text", "small", "x", "y"]) && more(true, true, i) == json!(["do", "target", "text", "small", "picture", "x", "y"])));
-        assert_eq!(more(true, true, 3), json!(["do", "x", "y"]));
-        described(&tools(d, Case { parts: true, twice: true, words: true, quarters: true, ..case(true) }));
+        // the words on it come before the place too, and only a click has them
+        let words = |i: usize| tools(d, Case { parts: true, twice: true, words: true, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
+        assert!((0..3).all(|i| words(i) == json!(["do", "target", "text", "small", "x", "y"])));
+        assert_eq!(words(3), json!(["do", "x", "y"]));
+        described(&tools(d, Case { parts: true, twice: true, words: true, ..case(true) }));
         let p = d;
         assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));
         // the part that takes longest comes last

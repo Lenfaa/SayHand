@@ -1,5 +1,4 @@
 use crate::fast::Fast;
-use crate::ways::Ways;
 use crate::key::Key;
 use crate::prompts::read_text;
 use crate::services::{Service, place};
@@ -13,10 +12,10 @@ use std::time::Duration;
 use toml::{Table, Value};
 
 macro_rules! section {
-    ($name:ident { $($f:ident : $t:ty = $d:expr),* $(,)? }) => {
+    ($name:ident { $($(#[$m:meta])* $f:ident : $t:ty = $d:expr),* $(,)? }) => {
         #[derive(Clone, Debug, Deserialize)]
         #[serde(default, deny_unknown_fields)]
-        pub struct $name { $(pub $f: $t),* }
+        pub struct $name { $($(#[$m])* pub $f: $t),* }
         impl Default for $name { fn default() -> Self { Self { $($f: $d),* } } }
     };
 }
@@ -103,7 +102,15 @@ section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String 
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, film: bool = true, ultra: bool = false, guess: bool = true, guess_on: bool = false, stay_large: u32 = 2, afresh: bool = true, way: String = String::new(), max_parallel: usize = 1, hedge_ms: u64 = 2500 });
+section!(Model {
+    provider: String = OPENAI.into(), session: bool = true, film: bool = true, ultra: bool = false, guess: bool = true, stay_large: u32 = 2, afresh: bool = true, max_parallel: usize = 1, hedge_ms: u64 = 2500,
+    /// Only in files of an earlier version. It means nothing any more: a mark in front of the rules that led to another machine.
+    #[allow(dead_code)]
+    way: String = String::new(),
+    /// The same: it also guessed in the middle of a task, whenever nobody was at work.
+    #[allow(dead_code)]
+    guess_on: bool = false,
+});
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -168,7 +175,44 @@ impl Api {
             Self::Custom => CUSTOM,
         }
     }
+
+    /// How it has to be treated. Whoever adds a service fills in one more of these.
+    pub const fn traits(self) -> Traits {
+        match self {
+            Self::OpenAi => Traits { remembers: true, stores: true, aims: true, exact: true, one_call: true, looks_early: true, ultra: true, near_is_small: false, tells_of_one: true },
+            Self::DeepSeek => Traits { near_is_small: true, ..UNKNOWN },
+            Self::Custom => UNKNOWN,
+        }
+    }
 }
+
+/// What the services differ in, each difference under a name of its own. The rest of the program asks for one of these, and not for who it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Traits {
+    /// Keeps the conversation as long as the connection lives. Any other gets all of it with every question.
+    pub remembers: bool,
+    /// Keeps every answer for later, unless it is told not to.
+    pub stores: bool,
+    /// Finds what it wants to press by itself, on a small picture too. Any other gets help: parts enlarged, the words that stand there, a second look.
+    pub aims: bool,
+    /// Writes no steps but those there are, in the form that was described. Any other may be told that a step could not be read.
+    pub exact: bool,
+    /// Makes one function call an answer, whatever it is told: 300 of 312 times it did nothing but wipe its marks, and was asked once more for the
+    /// rest. So wiping is one of the steps of `act` there. The others wipe with a function of its own and go on in the same answer.
+    pub one_call: bool,
+    /// Gets to see early what a step opens or loads, see `Config::looks_early`.
+    pub looks_early: bool,
+    /// Is quick enough to be asked for the shortest time, see `guessing`.
+    pub ultra: bool,
+    /// What it presses in a row close together is taken for small, whatever it says about that.
+    pub near_is_small: bool,
+    /// Tells of one model alone. Any other has only the list of all of them.
+    pub tells_of_one: bool,
+}
+
+/// Nothing is taken for granted.
+const UNKNOWN: Traits =
+    Traits { remembers: false, stores: false, aims: false, exact: false, one_call: false, looks_early: false, ultra: false, near_is_small: false, tells_of_one: false };
 
 /// What pays for the requests to the model.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -191,12 +235,14 @@ lines!(ProviderLines {
     /// The same: how long it thought before the first step of a task that needed a plan.
     #[allow(dead_code)]
     think: String,
+    /// The same: four clear parts of the screen went along with every picture.
+    #[allow(dead_code)]
+    quarters: bool,
     auth: AuthMode,
     model: String,
     effort: String,
     tier: String,
     small_height: u32,
-    quarters: bool,
     by_words: bool,
     show_press: bool,
     second_look: bool,
@@ -234,9 +280,6 @@ pub struct Provider {
     /// Empty: there is nothing to choose.
     pub tier: String,
     pub small_height: u32,
-    /// Four parts of the screen that overlap go along with every picture, as clear as the screen is, and a press may be told on one of them.
-    /// Not where the whole picture is as clear. Never with OpenAI.
-    pub quarters: bool,
     /// The model writes down the words that stand on what it presses, and the press is put right by them, see `by_words`. Never with OpenAI.
     pub by_words: bool,
     /// After a click that changed nothing on the screen, the place goes along with the next picture, enlarged.
@@ -264,8 +307,6 @@ pub struct Provider {
     pub loose: Arc<AtomicBool>,
     /// Whether the fast tier can be had with this key. A plan has its own.
     pub fast: Arc<Fast>,
-    /// Which way to the model is a quick one.
-    pub ways: Arc<Ways>,
 }
 
 /// Where a part of an API is, whether the address was written with a slash at its end or not.
@@ -279,17 +320,17 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), tier: s("fast"), small_height: 600, quarters: false, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, keep_tokens: 32_000,
-                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), tier: s("fast"), small_height: 600, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, keep_tokens: 32_000,
+                url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), tier: String::new(), small_height: 0, quarters: false, by_words: true, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 48_000,
-                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), tier: String::new(), small_height: 0, by_words: true, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 48_000,
+                url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             // where it is and what it is called has to be entered
             Api::Custom => Self {
-                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), tier: String::new(), small_height: 0, quarters: false, by_words: true, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 24_000,
-                url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(), ways: Arc::default(),
+                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), tier: String::new(), small_height: 0, by_words: true, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, keep_tokens: 24_000,
+                url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
         }
     }
@@ -300,7 +341,7 @@ impl Provider {
 
     /// Whether the service keeps the conversation as long as the connection lives. Any other gets all of it with every question.
     pub fn remembers(&self) -> bool {
-        self.api == Api::OpenAi
+        self.api.traits().remembers
     }
 
     /// The address at which DeepSeek keeps to the functions as they are described; at the usual one it is free to write something else. There is
@@ -574,7 +615,7 @@ impl Config {
                 Some((n, _)) => format!("[provider.{n}] api 应为 {OPENAI}、{DEEPSEEK} 或 {CUSTOM}"),
             });
         };
-        let (base, mut l) = (Provider::of(api), found.map(|f| f.1.clone()).unwrap_or_default());
+        let (base, mut l, helped) = (Provider::of(api), found.map(|f| f.1.clone()).unwrap_or_default(), !api.traits().aims);
         if let Some(s) = self.service(&format!("provider.{name}"), l.service.as_deref().filter(|_| api == Api::Custom))? {
             (l.url, l.model, l.key_env) = (Some(s.url), Some(s.model), Some(s.key_env));
         }
@@ -591,13 +632,12 @@ impl Config {
             effort: l.effort.unwrap_or(base.effort),
             tier: l.tier.unwrap_or(base.tier),
             small_height: l.small_height.unwrap_or(base.small_height),
-            quarters: l.quarters.unwrap_or(base.quarters) && api != Api::OpenAi,
-            by_words: l.by_words.unwrap_or(base.by_words) && api != Api::OpenAi,
+            by_words: l.by_words.unwrap_or(base.by_words) && helped,
             show_press: l.show_press.unwrap_or(base.show_press),
-            second_look: l.second_look.unwrap_or(base.second_look) && api != Api::OpenAi,
+            second_look: l.second_look.unwrap_or(base.second_look) && helped,
             second_look_times: l.second_look_times.unwrap_or(base.second_look_times),
-            precise: l.precise.unwrap_or(base.precise) && api != Api::OpenAi,
-            red_cross: l.red_cross.unwrap_or(base.red_cross) && api != Api::OpenAi,
+            precise: l.precise.unwrap_or(base.precise) && helped,
+            red_cross: l.red_cross.unwrap_or(base.red_cross) && helped,
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -606,20 +646,12 @@ impl Config {
             price: l.price.unwrap_or(base.price),
             loose: base.loose,
             fast: base.fast,
-            ways: base.ways,
         })
-    }
-
-    /// The model wipes its marks and goes on in the same answer: wiping is one of the steps of `act` then. GPT makes one function call an answer,
-    /// whatever it is told: 300 of 312 times it did nothing but wipe, and was asked once more for the rest. DeepSeek is used to doing one after
-    /// the other.
-    pub fn wipes_along(&self) -> bool {
-        self.provider.api == Api::OpenAi
     }
 
     /// Everything is done for the shortest time, see `guessing`.
     pub fn ultra(&self) -> bool {
-        self.model.ultra && self.provider.api == Api::OpenAi
+        self.model.ultra && self.provider.api.traits().ultra
     }
 
     /// After a picture in full size the model has asked for, so many more are sent like that without being asked for.
@@ -645,14 +677,9 @@ impl Config {
         instead(&mut self.provider.keep_tokens, 32000, 20000);
     }
 
-    /// The quickest way to the model is looked for, see `ways`.
-    pub fn looks_for_a_way(&self) -> bool {
-        self.ultra() && self.model.way == "auto"
-    }
-
     /// What a step opens or loads is looked at early. DeepSeek waits in a way of its own.
     pub fn looks_early(&self) -> bool {
-        self.provider.api == Api::OpenAi
+        self.provider.api.traits().looks_early
     }
 
     /// So long it may take after a step that opens or loads something until the first change is to be seen. What comes later than that is noticed
@@ -1023,9 +1050,9 @@ mod tests {
         for (name, can) in [(OPENAI, false), (DEEPSEEK, true), (CUSTOM, true)] {
             let c = read(&format!("[provider.{name}]\nprecise = true")).unwrap();
             assert!(!Provider::of(Api::named(name).unwrap()).precise && c.named(name).unwrap().precise == can, "{name}");
-            // the words on the screen count unless the user does not want it, the four parts only if he does; OpenAI knows neither
-            let of = |text: &str| read(&format!("[provider.{name}]\n{text}")).unwrap().named(name).map(|p| (p.by_words, p.quarters)).unwrap();
-            assert_eq!([of(""), of("by_words = false"), of("by_words = true\nquarters = true")], [(can, false), (false, false), (can, can)], "{name}");
+            // the words on the screen count unless the user does not want it; OpenAI does not know them
+            let of = |text: &str| read(&format!("[provider.{name}]\n{text}")).unwrap().named(name).unwrap().by_words;
+            assert_eq!([of(""), of("by_words = false"), of("by_words = true")], [can, false, can], "{name}");
         }
         // the presets of an earlier version mean nothing any more
         for old in ["fast", "normal"] {
@@ -1034,6 +1061,22 @@ mod tests {
         // nor does it stop to make a plan any more, and a file that says how is no mistake
         for service in ["openai", "deepseek", "custom"] {
             Config::parse(&format!("[provider.{service}]\nthink = \"none\""), None).unwrap();
+        }
+    }
+
+    /// Three switches of the trial versions are gone. A file that has them opens as it is, whatever they say, and they change nothing.
+    #[test]
+    fn a_file_with_the_switches_of_a_trial_version_still_opens() {
+        let new = include_str!("../defaults/settings.toml");
+        for (guess_on, way, quarters) in [("false", "\"\"", "false"), ("true", "\"auto\"", "true"), ("true", "\"7\"", "true")] {
+            let old = ["openai", "deepseek", "custom"].iter().fold(with_line(&with_line(new, "model", "guess_on", guess_on).unwrap(), "model", "way", way).unwrap(), |t, name| {
+                with_line(&t, &format!("provider.{name}"), "quarters", quarters).unwrap()
+            });
+            assert!(old.contains("guess_on") && old.contains("way = ") && old.matches("quarters").count() == 3 && !new.contains("quarters"));
+            for name in [OPENAI, DEEPSEEK] {
+                let settled = |text: &str| format!("{:?}", Config::parse(text, Some(name)).unwrap().settle(None).unwrap().provider);
+                assert_eq!(settled(&old), settled(new), "{name}");
+            }
         }
     }
 
@@ -1291,7 +1334,6 @@ mod tests {
         assert_eq!(is(&with(&include_str!("../defaults/settings.toml").replace("ultra = false", "ultra = true"))), quick);
         let own = with("[model]\nultra = true\n[mouse]\nfast_ms = [100, 100, 100]\n[screen]\nquiet_ms = 200\n[provider.openai]\nkeep_tokens = 50000");
         assert_eq!(is(&own), ([100.0; 3], quick.1, 200, 50000));
-        assert!(!with("[model]\nultra = true").looks_for_a_way());
         // others are not touched
         let other = "[model]\nprovider = \"deepseek\"\n";
         assert_eq!(is(&with(&format!("{other}ultra = true"))), is(&with(other)));

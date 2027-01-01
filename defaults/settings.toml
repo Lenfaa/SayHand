@@ -15,10 +15,8 @@ film = true                        # the model may ask what came and went on the
 max_parallel = 1                   # how many requests may run at once while the user is speaking
 ultra = false                      # openai with an API key: guess what is wanted while the user is still talking, and begin before they have finished. Experimental
 guess = true                       # with ultra: false leaves the guessing out and keeps everything else that is quicker
-guess_on = false                   # with ultra: also guess in the middle of a task, whenever nobody is at work; it hardly ever helps there
 stay_large = 2                     # with ultra: after the model has asked for a screenshot in full size, the next ones are sent like that as well, this many. 0: only the one
 afresh = true                      # with GPT only if ultra is on: when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts
-way = ""                           # with ultra: "auto" tries a few ways to OpenAI's machines at the start and uses the quickest; it costs a few cents and did not last in tests. Anything else: always this one
 hedge_ms = 2500                    # send a second request when one shows no activity for this long, and further ones later and later
 
 [provider.openai]
@@ -39,7 +37,6 @@ show_press = true                  # after a click without visible change, attac
 second_look = true                 # before clicking something narrow, such as an icon, look at an enlarged crop of that spot; about 1 s more
 second_look_times = 1              # ask that so many times at once (1-5); with more than one the first answer counts that agrees with the first look or with another one, and it costs that many times as much
 by_words = true                    # put a click right by the words on what it is after, as they stand on the screen; read on this PC, about 10 ms, no request. If they are not found nearby the click goes where the model said
-quarters = false                   # attach four overlapping parts of the screen in its full sharpness to every request, so that small things are hit more often; the tokens of a screenshot are 2.5 times as many on 1920x1080 and 3.5 times on 2560x1440. Nothing is attached where the whole screenshot is as sharp
 precise = false                    # "Precise clicking" in the settings window. true: check the spot on an enlarged crop before every press of a mouse button, whatever the model says about it; about 1 s more each time
 red_cross = true                   # a click that changed nothing or aimed at something small: mark its place on the next screenshot for the model, not on your screen
 keep_tokens = 48000                # the whole conversation is sent every time: more makes every step a little slower, less makes it forget what it has read and read it again

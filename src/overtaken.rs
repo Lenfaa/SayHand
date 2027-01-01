@@ -51,18 +51,18 @@ impl Agent {
 
     /// A look at our own marks is nothing the user is waiting for. The next question brings the marks along, so it takes the place of the look.
     /// Where several questions are asked at a time nobody has to wait for it.
-    pub(super) fn can_wait(&self, why: &str) -> bool {
-        self.cfg.model.max_parallel == 1 && matches!(why, REVIEW | TIDY)
+    pub(super) fn can_wait(&self, why: Reason) -> bool {
+        self.cfg.model.max_parallel == 1 && matches!(why, Reason::Review | Reason::Tidy)
     }
 
     /// Something is to be asked while the answer to another question is still on its way. True: that one was only about our marks, and it was
     /// given up.
-    pub(super) fn give_way(&mut self, why: &'static str) -> bool {
+    pub(super) fn give_way(&mut self, why: Reason) -> bool {
         let only_looks = self.nothing_yet() && self.flights.values().all(|f| self.can_wait(f.why));
-        if !only_looks || self.acting.is_some() || after_marks(why) || self.picture().is_none() {
+        if !only_looks || self.acting.is_some() || why.after_marks() || self.picture().is_none() {
             return false;
         }
-        if self.flights.values().any(|f| f.why == TIDY) {
+        if self.flights.values().any(|f| f.why == Reason::Tidy) {
             // nobody has looked, so there is one look more left
             self.tidy.0 = (self.tidy.0 + 1).min(TIDY_AFTER.len());
         }

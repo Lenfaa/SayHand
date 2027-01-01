@@ -27,7 +27,6 @@ const TWICE: &str = "second_look";
 const PRECISE: &str = "precise";
 const WORDS: &str = "words";
 const NO_WORDS: &str = "no_words";
-const QUARTERS: &str = "quarters";
 const AHEAD: &str = "ahead";
 const FILM: &str = "film";
 const ASK_FIRST: &str = "ask_first";
@@ -44,13 +43,19 @@ const LINES: &str = "lines";
 const ASK_ONCE: &str = "ask_once";
 
 /// Lines of the TOML files that nobody reads any more. Whoever has edited a file of an earlier version still has them.
-const GONE: [&str; 14] = [
-    "watched", "hard", "think", "meant", "clear", "quick_open_app", "quick_open_app_name", "quick_wait", "quick_erase", "quick_erase_id", "quick_erase_only", "quick_show_again", "quick_show_again_id", "quick_show_again_only",
+const GONE: [&str; 15] = [
+    "picture", "watched", "hard", "think", "meant", "clear", "quick_open_app", "quick_open_app_name", "quick_wait", "quick_erase", "quick_erase_id", "quick_erase_only", "quick_show_again", "quick_show_again_id", "quick_show_again_only",
 ];
+
+/// The same for the parts of the prompts: they are never sent.
+const GONE_PARTS: [&str; 1] = ["quarters"];
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
-    if api == Api::OpenAi { &FOR_OPENAI } else { &FOR_DEEPSEEK }
+    match api {
+        Api::OpenAi => &FOR_OPENAI,
+        Api::DeepSeek | Api::Custom => &FOR_DEEPSEEK,
+    }
 }
 
 /// One of ours, as it was delivered.
@@ -73,8 +78,6 @@ pub struct Case {
     pub precise: bool,
     /// It writes down the words that stand on what it presses.
     pub words: bool,
-    /// Four clear parts of the screen may go along, and a press may be told on one of them.
-    pub quarters: bool,
     /// The user wants to be asked before what cannot be undone.
     pub ask_first: bool,
     /// This program runs as administrator.
@@ -107,11 +110,10 @@ impl Case {
         let p = &cfg.provider;
         Self {
             small: p.small_height > 0,
-            parts: p.api != Api::OpenAi,
+            parts: !p.api.traits().aims,
             twice: p.second_look,
             precise: p.precise,
             words: p.by_words,
-            quarters: p.quarters,
             ask_first: cfg.session.ask_first,
             whole: cfg.whole(),
             ahead: cfg.whole(),
@@ -121,7 +123,7 @@ impl Case {
             records: cfg.memory.keep_days > 0,
             english: cfg.lang() == crate::config::Lang::En,
             short_wait: cfg.looks_early(),
-            wipe_step: cfg.wipes_along(),
+            wipe_step: p.api.traits().one_call,
             lines: cfg.ultra() && std::env::var_os("SAYHAND_FUNCTIONS").is_none(),
             ..Self::default()
         }
@@ -163,7 +165,7 @@ fn check_parts(file: &str, text: &str, known: &[&str]) -> Result<()> {
     for (n, l) in text.lines().enumerate().map(|(i, l)| (i + 1, l)).filter(|(_, l)| !l.trim_start().starts_with("//")) {
         match (marker(l), open) {
             (None, _) => {}
-            (Some((name, _)), _) if !known.contains(&name) => bail!("{file}:{n}：未知标记 {{{{{name}}}}}，可用：{}", known.join("、")),
+            (Some((name, _)), _) if !known.contains(&name) && !GONE_PARTS.contains(&name) => bail!("{file}:{n}：未知标记 {{{{{name}}}}}，可用：{}", known.join("、")),
             (Some((name, false)), None) => open = Some((name, n)),
             (Some((name, false)), Some((o, at))) => bail!("{file}:{n}：{{{{{name}}}}} 之前缺少 {{{{/{o}}}}}（第 {at} 行开始）"),
             (Some((name, true)), Some((o, _))) if o == name => open = None,
@@ -235,7 +237,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, WORDS, NO_WORDS, QUARTERS, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG, LINES, ASK_ONCE])?,
+            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, WORDS, NO_WORDS, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG, LINES, ASK_ONCE])?,
             tools: named(provider, own, "tools.toml")?,
             notes: named(provider, own, "notes.toml")?,
         })
@@ -243,7 +245,7 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (QUARTERS, c.quarters), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step), (LINES, c.lines), (ASK_ONCE, c.lines && c.ask_first)])
+        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step), (LINES, c.lines), (ASK_ONCE, c.lines && c.ask_first)])
     }
 
     /// What the model reads about one of its functions, or about a field of one.
@@ -382,7 +384,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, words: false, quarters: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true, lines: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, words: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true, lines: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));
@@ -584,6 +586,10 @@ mod tests {
         // but a line that an earlier version had is no mistake
         write_text(&h.0.join(PROMPTS).join("deepseek").join("notes.toml"), "watched = \"a\"\nmeant = \"a\"\nthink = \"a\"\nwaiting = \"b\"").unwrap();
         assert_eq!(h.prompts("deepseek", Api::DeepSeek).unwrap().note("waiting", &[]), "b");
+        write_text(&h.0.join(PROMPTS).join("deepseek").join("tools.toml"), "picture = \"a\"\nclick = \"b\"").unwrap();
+        write_text(&h.0.join(PROMPTS).join("deepseek").join("system.md"), "a\n{{quarters}}\nfour\n{{/quarters}}\nb").unwrap();
+        let old = h.prompts("deepseek", Api::DeepSeek).unwrap();
+        assert_eq!((old.tool("click"), old.main(ALL)), ("b", "a\nb".into()));
         std::fs::write(h.0.join(PROMPTS).join("deepseek").join("notes.toml"), [0xC4, 0xE3]).unwrap();
         assert!(format!("{:#}", h.prompts("deepseek", Api::DeepSeek).unwrap_err()).contains("UTF-8"));
         std::fs::remove_dir_all(&h.0).unwrap();

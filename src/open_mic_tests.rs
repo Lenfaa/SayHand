@@ -69,7 +69,7 @@ async fn it_stands_by_after_the_end() {
     r.done(true);
     r.a.drop_flights(|_| true);
     (r.a.look, r.a.dirty) = (None, false);
-    r.a.ask("look");
+    r.a.ask(Reason::Screen);
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
     assert!(r.a.task.finished.is_some() && r.a.stands_by() && r.a.open());
@@ -77,7 +77,7 @@ async fn it_stands_by_after_the_end() {
     r.a.task.last_heard -= Duration::from_secs(3);
     r.said("再点一下旁边那个。", 900, false);
     assert!(!r.whys().is_empty() && r.a.task.id == task, "it goes on with the same task");
-    assert!(r.a.notes("silence", false).contains("秒前就办完了"), "{}", r.a.notes("silence", false));
+    assert!(r.a.notes(Reason::Silence, false).contains("秒前就办完了"), "{}", r.a.notes(Reason::Silence, false));
     let id = r.flight();
     r.reply(id, Action::Click { x: 300, y: 100 });
     assert_eq!(r.presses(), ["click(300, 100)"]);
@@ -95,7 +95,7 @@ async fn after_the_end_nothing_to_do_ends_the_standby_but_not_after_half_a_sente
         r.done(true);
         r.a.drop_flights(|_| true);
         (r.a.look, r.a.dirty) = (None, false);
-        r.a.ask("look");
+        r.a.ask(Reason::Screen);
         let id = r.flight();
         r.answers(id, vec![Action::Done]);
         assert!(r.a.stands_by());

@@ -14,7 +14,6 @@ use crate::conversation::{Answer, Line, ONCE, as_sent, post};
 use crate::prompts::{Case, Prompts};
 use crate::crops::{self, Limit, Strip, View, Whole};
 use crate::wire::{Answering, GRID, Places, Service, Talk, written};
-use crate::ways::marked;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use futures_util::StreamExt;
@@ -112,14 +111,12 @@ pub struct Ask {
     pub scale: f64,
     /// None: a question that stands for itself.
     pub link: Option<Link>,
-    /// The mark of the way it goes, see `ways`.
-    pub way: Option<Arc<str>>,
 }
 
 impl Ask {
     /// A question about this screen and nothing else.
     pub fn about(frame: Arc<Frame>, size: (u32, u32), text: String) -> Self {
-        Self { frame, cross: None, back: vec![], text, views: vec![], film: None, size, scale: 1.0, link: None, way: None }
+        Self { frame, cross: None, back: vec![], text, views: vec![], film: None, size, scale: 1.0, link: None }
     }
 }
 
@@ -189,15 +186,43 @@ pub struct Vision {
 }
 
 /// What a line of an event stream carries. The space after "data:" may be left out, as Alibaba Cloud Model Studio does.
-pub fn sse_json(line: &[u8]) -> Option<Value> {
+fn sse_json(line: &[u8]) -> Option<Value> {
     serde_json::from_slice(line.strip_prefix(b"data:")?).ok()
+}
+
+/// An answer to a single request as it streams in, taken apart into its events.
+pub struct Events {
+    buf: Vec<u8>,
+    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
+}
+
+impl Events {
+    pub fn of(r: reqwest::Response) -> Self {
+        Self { buf: vec![], stream: Box::pin(r.bytes_stream()) }
+    }
+
+    /// None: that was all.
+    pub async fn next(&mut self) -> Result<Option<Value>> {
+        loop {
+            while let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=p).collect();
+                if let Some(v) = sse_json(&line) {
+                    return Ok(Some(v));
+                }
+            }
+            match self.stream.next().await {
+                Some(chunk) => self.buf.extend_from_slice(&chunk?),
+                None => return Ok(None),
+            }
+        }
+    }
 }
 
 /// Where the pieces of an answer come from.
 enum Pieces {
     /// A service with a language of its own.
     Own(Box<Answering>),
-    Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
+    Http(Events),
     Line(Answer),
 }
 
@@ -207,18 +232,7 @@ impl Pieces {
         match self {
             Self::Own(a) => a.next().await,
             Self::Line(a) => Ok(Some(a.events.recv().await.context("连接已断开")?)),
-            Self::Http { buf, stream } => loop {
-                while let Some(p) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=p).collect();
-                    if let Some(v) = sse_json(&line) {
-                        return Ok(Some(v));
-                    }
-                }
-                match stream.next().await {
-                    Some(chunk) => buf.extend_from_slice(&chunk?),
-                    None => return Ok(None),
-                }
-            },
+            Self::Http(events) => events.next().await,
         }
     }
 }
@@ -245,8 +259,6 @@ pub struct Reader {
     lenient: bool,
     /// Something could not be read, and what follows would rely on it.
     broken: bool,
-    /// The four parts of the screen that went along, if they did, and the whole picture they are parts of.
-    quarters: Option<(Whole, Vec<View>)>,
     calls: Vec<Call>,
     /// Calls that bring a list of steps. Each step then counts as a call.
     lists: Vec<List>,
@@ -400,10 +412,7 @@ impl Reader {
     /// More of this call has arrived.
     fn advance(&mut self, k: usize, finished: bool, on: &mut impl FnMut(ModelEv)) -> Result<()> {
         let (c, lenient) = (&mut self.calls[k], self.lenient);
-        let mut all = fields(&c.args);
-        if let Some((whole, parts)) = &self.quarters {
-            on_whole(&mut all, whole, parts);
-        }
+        let all = fields(&c.args);
         let f = &all.closed;
         let n = |k: &str| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32);
         // for a mark, x and y say where to write, not where the pointer has to go
@@ -450,19 +459,6 @@ impl Reader {
     }
 }
 
-/// A place told on one of the four parts, now where it is on the whole picture.
-fn on_whole(all: &mut Fields, whole: &Whole, parts: &[View]) {
-    let n = |k: &str| all.closed.get(k).and_then(Value::as_f64);
-    let part = n("picture").and_then(|p| parts.iter().find(|v| v.quarter == Some(p as usize)));
-    if let (Some(part), Some(x), Some(y)) = (part, n("x"), n("y")) {
-        // whoever counts in thousandths does so on every picture
-        let k = |i: u32, side: u32| if whole.sent == GRID { side as f64 / i as f64 } else { 1.0 };
-        let (x, y) = whole.on_whole(part, (x * k(GRID.0, part.size.0), y * k(GRID.1, part.size.1)));
-        all.closed.insert("x".into(), json!(x));
-        all.closed.insert("y".into(), json!(y));
-    }
-}
-
 impl Vision {
     /// The size in which the model gets to see this. `small`: as small as is enough to find the way.
     pub fn size(&self, f: &Frame, small: bool) -> (u32, u32) {
@@ -495,7 +491,7 @@ impl Vision {
 
     /// It may write steps that do not exist, and can be told so.
     pub fn lenient(&self) -> bool {
-        self.provider.api != Api::OpenAi
+        !self.provider.api.traits().exact
     }
 
     /// It thinks before every answer, because it is told to or because it cannot be kept from it.
@@ -531,7 +527,7 @@ impl Vision {
         }
         let b = &self.provider;
         if let Ok(auth) = self.auth.header().await {
-            let _ = self.http.get(b.at(&if b.api == Api::OpenAi { format!("models/{}", b.model) } else { "models".into() })).header(AUTHORIZATION, auth).send().await;
+            let _ = self.http.get(b.at(&if b.api.traits().tells_of_one { format!("models/{}", b.model) } else { "models".into() })).header(AUTHORIZATION, auth).send().await;
         }
     }
 
@@ -586,7 +582,7 @@ impl Vision {
     fn body(&self, a: &Ask, see: &Pictures) -> Value {
         let m = &self.provider;
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
-        let remembers = m.api == Api::OpenAi;
+        let remembers = m.remembers();
         let effort = &m.effort;
         let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
@@ -617,8 +613,7 @@ impl Vision {
                 part
             })
         };
-        let (quarters, views): (Vec<_>, Vec<_>) = see.views.iter().partition(|v| v.0.quarter.is_some());
-        content.extend(views.into_iter().flat_map(shown));
+        content.extend(see.views.iter().flat_map(shown));
         if let Some((text, url)) = &see.film {
             content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
                 part[ONCE] = json!(true);
@@ -629,23 +624,14 @@ impl Vision {
         if let Some(url) = &see.now {
             content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
         }
-        // its parts come after it: they are left out the next time, and what stands before them is remembered by the other side
-        content.extend(quarters.into_iter().flat_map(shown));
         input.push(json!({"role": "user", "content": content}));
-        set("instructions", json!(marked(a.way.as_deref(), self.prompts.main(self.case))));
+        set("instructions", json!(self.prompts.main(self.case)));
         set("tools", tools(&self.prompts, self.case));
         set("input", json!(input));
         if self.case.lines {
             set("tool_choice", json!("auto"));
         }
         b
-    }
-
-    /// A question about nothing, with the same rules and functions as the real ones, to see how long they take.
-    pub fn tiny(&self, way: &str) -> Value {
-        let p = &self.provider;
-        json!({"model": p.model, "store": false, "service_tier": p.tier, "reasoning": {"effort": p.effort}, "tool_choice": if self.case.lines { "auto" } else { "required" }, "parallel_tool_calls": true,
-            "max_output_tokens": 16, "instructions": marked(Some(way), self.prompts.main(self.case)), "tools": tools(&self.prompts, self.case), "input": [{"role": "user", "content": [{"type": "input_text", "text": "Nothing is to be done now. Only wait."}]}]})
     }
 
     /// Ask for the fast tier again after it was refused. The sign-in and the connection from before may not know what the account has now, so
@@ -701,12 +687,12 @@ impl Vision {
     }
 
     async fn wished(&self, text: String, hold: Hold) -> Result<Change> {
-        let (m, openai) = (&self.provider, self.provider.api == Api::OpenAi);
+        let m = &self.provider;
         let model = writer(m, &self.auth);
         // the plan answers in no other way than piece by piece
         let mut body = json!({"model": model, "stream": true, "reasoning": {"effort": "none"}, "tool_choice": "required",
             "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text});
-        if openai {
+        if m.api.traits().stores {
             body["store"] = json!(false);
         }
         if let Some(p) = self.auth.plan() {
@@ -756,7 +742,7 @@ impl Vision {
     async fn in_pieces(&self, body: Value, mut see: impl FnMut(&Value)) -> Result<Value> {
         let mut pieces = match self.service() {
             Some(s) => self.send_own(s, &body).await?,
-            None => Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) },
+            None => Pieces::Http(Events::of(self.send(body).await?)),
         };
         while let Some(mut e) = pieces.next().await? {
             see(&e);
@@ -943,11 +929,10 @@ impl Vision {
         // what counts in thousandths does not care how large the picture is
         let encoded_in = if self.places() == Places::Thousandths { crops::kept(frame.w, frame.h, 1.0) } else { whole };
         // what a service of the user's own takes for a question nobody knows, so there it is up to the model to say what is small
-        let (times, rows) = (self.provider.second_look_times, self.provider.api == Api::DeepSeek);
+        let (times, rows) = (self.provider.second_look_times, self.provider.api.traits().near_is_small);
         // with a look before every press this one would be the second for the same thing
         let (shown, pressed) = (Whole { screen: (frame.w, frame.h), sent: whole, scale: a.scale, limit: self.limit() }, frame.clone());
         let (twice, by_words) = (self.provider.second_look && !self.provider.precise, self.provider.by_words);
-        let quarters: Vec<_> = views.iter().filter(|v| v.quarter.is_some()).cloned().collect();
         let see = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, data_url(jpeg))).collect(), ..Pictures::default() };
             let now = match cross {
@@ -988,13 +973,12 @@ impl Vision {
                     let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
                     server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
                     headers = Some(t0.elapsed().as_millis() as u64);
-                    Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
+                    Pieces::Http(Events::of(resp))
                 }
             }
         };
 
         let mut reader = if self.lenient() { Reader::lenient() } else { Reader { lines: self.case.lines, ..Reader::default() } };
-        reader.quarters = (!quarters.is_empty()).then_some((shown, quarters));
         let mut hold = Some(hold);
         loop {
             let next = tokio::select! {

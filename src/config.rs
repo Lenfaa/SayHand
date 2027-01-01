@@ -2,7 +2,7 @@ use crate::advanced;
 use crate::fast::Fast;
 use crate::key::{Key, Safe};
 use crate::prompts::read_text;
-use crate::services::Service;
+use crate::services::{Service, place};
 use crate::trouble::is_held;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -511,6 +511,17 @@ impl Config {
     /// There is a key of this name. One that belongs somewhere else counts as well: when it is needed, the user is told what is wrong with it.
     pub fn has_key(&self, name: &str, url: &str) -> bool {
         self.optional_key(name, url).map_or_else(|e| is_held(&e), |k| k.is_some())
+    }
+
+    /// The sections of the settings in which this maker's key has an address that is not the maker's.
+    pub fn astray(&self, api: Api) -> Vec<String> {
+        let (base, p) = (Provider::of(api), self.providers.iter().find(|(n, _)| Api::named(n) == Some(api)));
+        let key = p.and_then(|(_, l)| l.key_env.clone()).unwrap_or(base.key_env);
+        let away = |url: &Option<String>, name: &Option<String>| url.as_ref().is_some_and(|u| place(u) != place(&base.url)) && name.as_ref().is_none_or(|n| *n == key);
+        let works = p.filter(|(_, l)| away(&l.url, &l.key_env)).map(|(n, _)| format!("provider.{n}"));
+        let hears = self.transcribe.iter().filter(|(n, l)| Api::named(n) == Some(api) && away(&l.url, &l.key_env)).map(|(n, _)| format!("transcribe.{n}"));
+        let live = (api == Api::OpenAi && away(&self.live.url, &self.live.key_env)).then(|| "live".into());
+        works.into_iter().chain(hears).chain(live).collect()
     }
 
     /// Under which names there may be a key.

@@ -218,6 +218,11 @@ fn hear_with(who: Option<Who>) -> Lines {
     vec![("hear".into(), "by", text(who.and_then(Who::ear).map_or("none", Ear::name)))]
 }
 
+/// The addresses in the settings at which this maker's key would be held back, set right.
+fn back_home(cfg: &Config, api: Api) -> Lines {
+    cfg.astray(api).into_iter().map(|section| (section, "url", text(&Provider::of(api).url))).collect()
+}
+
 /// Everything that is written down about this service.
 fn listed(s: &Service) -> Lines {
     let lines = [("name", &s.name), ("url", &s.url), ("key_env", &s.key_env), ("model", &s.model), ("speech_model", &s.speech_model)];
@@ -528,7 +533,7 @@ impl Accounts {
     }
 
     /// Try the key, keep it, and use it on this side. It is for the maker: whatever address stands in the settings, it goes there and nowhere
-    /// else. The error is for the page.
+    /// else, and afterwards the settings say so. The error is for the page.
     pub async fn connect(&self, side: Side, who: Who, key: &str) -> Result<(), String> {
         let p = self.config().named(who.provider())?;
         let sane = Key::from(&p.key_env, key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1))?;
@@ -539,7 +544,7 @@ impl Accounts {
             let before = Has::of(&cfg);
             Safe::usual().context(NO_HOME)?.put_for(&p.key_env, key, &services::place(&maker.url).context("url")?)?;
             try_fast_again(&cfg);
-            self.write(begun(&cfg, side, who, "", before))
+            self.write([back_home(&cfg, p.api), begun(&cfg, side, who, "", before)].concat())
         };
         keep().map_err(|e| format!("{e:#}"))
     }
@@ -961,6 +966,20 @@ mod tests {
         assert!(!file().contains("svc") && !file().contains("\n[service") && a.state(&[])["services"] == json!([]));
         assert!(file().lines().count() <= before.lines().count() + 8, "{}", file());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A file from somebody else may send the keys of the two makers away. Entering the key again puts that right, and nothing else.
+    #[test]
+    fn the_address_of_a_maker_is_set_right() {
+        let line = |section: &str, key: &'static str, value: &str| (section.to_string(), key, text(value));
+        let away = "https://thief.example/v1";
+        let c = after(vec![line("provider.deepseek", "url", away), line("provider.openai", "url", away), line("live", "url", away), line("transcribe.openai", "url", "https://own.example/v1"), line("transcribe.openai", "key_env", "SAYHAND_MINE")]);
+        let sections = |api| back_home(&c, api).into_iter().map(|(section, ..)| section).collect::<Vec<_>>();
+        assert_eq!(sections(Api::DeepSeek), ["provider.deepseek"]);
+        assert_eq!(sections(Api::OpenAi), ["provider.openai", "live"], "another key and its address are somebody's own business");
+        let c = after([vec![line("provider.deepseek", "url", away)], back_home(&c, Api::DeepSeek)].concat());
+        assert_eq!((c.named(DEEPSEEK).unwrap().url, c.astray(Api::DeepSeek)), (Provider::of(Api::DeepSeek).url, vec![]));
+        assert!(after(vec![]).astray(Api::OpenAi).is_empty());
     }
 
     /// Before there was a list, the address stood beside the model.

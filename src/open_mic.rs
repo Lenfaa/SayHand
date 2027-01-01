@@ -45,13 +45,13 @@ struct Piece {
     ended: Instant,
     /// The pause after it was one.
     stands: bool,
-    words: Option<Result<String, String>>,
+    words: Option<Result<String, (String, bool)>>,
 }
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
 /// said is written down to its end, otherwise nobody waits for the rest.
-pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) -> Option<String> {
-    let mut refusal = None;
+pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) -> Option<Transcript> {
+    let mut fallback = None;
     let (done, mut written) = mpsc::unbounded_channel();
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
@@ -84,7 +84,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                                 let mut e = json!({"piece": number, "ms": now.elapsed().as_millis() as u64, "after": ended.elapsed().as_millis() as u64, "seconds": sound.len() as f64 / audio::RATE as f64, "by": by.name()});
                                 match &words {
                                     Ok(t) => e["text"] = log.private(t),
-                                    Err(why) => e["error"] = json!(why),
+                                    Err((why, _)) => e["error"] = json!(why),
                                 }
                                 log.ev("written_down", e);
                                 let _ = done.send((number, words));
@@ -111,10 +111,12 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                     told = speaking || !pieces.is_empty();
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });
                 }
-                Some(Err(e)) => {
+                Some(Err((e, timed_out))) => {
                     // Only the HTTP status from the transcriber counts, not numbers in the reply.
                     if e.starts_with("HTTP 401 ") || e.starts_with("HTTP 402 ") {
-                        refusal = Some(e.clone());
+                        fallback = Some(Transcript::Refused(e.clone()));
+                    } else if timed_out && fallback.is_none() {
+                        fallback = Some(Transcript::TryWhole { retry: false });
                     }
                     // once is enough until it works again
                     if !std::mem::replace(&mut failing, true) {
@@ -125,7 +127,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
             }
         }
         if !open && pieces.is_empty() {
-            return refusal;
+            return fallback;
         }
         let more = trusted && (speaking || !pieces.is_empty());
         if more != std::mem::replace(&mut told, more) {
@@ -146,7 +148,7 @@ pub struct SoFar {
 
 pub(super) enum Transcript {
     Words(String),
-    TryWhole,
+    TryWhole { retry: bool },
     Refused(String),
 }
 
@@ -154,7 +156,7 @@ pub(super) enum Transcript {
 /// and `coming` whether somebody speaks.
 pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, gate: Gate, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Transcript {
     let all = Mutex::new((vec![], true));
-    let refusal = listen(by, sound, gate, ledger, log, |e| match e {
+    let fallback = listen(by, sound, gate, ledger, log, |e| match e {
         ListenEv::Words { text, ended, more, .. } => {
             let words = {
                 let mut all = all.lock().unwrap();
@@ -171,10 +173,10 @@ pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<V
     })
     .await;
     let (all, went) = all.into_inner().unwrap();
-    match refusal {
-        Some(e) => Transcript::Refused(e),
+    match fallback {
+        Some(action) => action,
         None if went && !all.is_empty() => Transcript::Words(transcriber::join(&all)),
-        None => Transcript::TryWhole,
+        None => Transcript::TryWhole { retry: true },
     }
 }
 

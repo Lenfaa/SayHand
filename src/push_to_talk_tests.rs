@@ -399,8 +399,15 @@ async fn a_refused_key_or_empty_balance_waits_for_a_manual_retry() {
     record_and_retry(402, 1).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_timeout_the_whole_recording_is_sent_only_once() {
+    record_and_retry(0, 3).await;
+}
+
 async fn record_and_retry(status: u16, attempts: usize) {
     let (url, mut got) = service::stand_in(move |n, _| {
+        // First the piece times out, then the service answers but stays busy.
+        let status = if status == 0 && n > 0 { 503 } else { status };
         if n < attempts { (status, "refused".into()) } else { (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()) }
     }).await;
     let mut r = held(&format!("record-{status}"), Some(Transcriber::new(service::to(Api::DeepSeek, &url), Key::fake("k")).unwrap()));
@@ -408,10 +415,10 @@ async fn record_and_retry(status: u16, attempts: usize) {
     std::fs::write(&file, crate::transcriber::wav(&service::speech(3.0), crate::audio::RATE)).unwrap();
     r.a.opts.source = Source::Wav(file);
     let ms = Duration::from_millis;
-    async fn next(r: &mut Rig) {
+    async fn next(r: &mut Rig, limit: u64) {
         let t0 = Instant::now();
         while r.a.listening() {
-            assert!(t0.elapsed() < Duration::from_secs(8));
+            assert!(t0.elapsed() < Duration::from_secs(limit));
             tokio::time::sleep(Duration::from_millis(10)).await;
             while let Ok(e) = r._ev.try_recv() {
                 r.a.on(e);
@@ -426,7 +433,7 @@ async fn record_and_retry(status: u16, attempts: usize) {
     assert!(r.a.key_is_down() && r.a.listening_line().contains("录音"));
     r.a.on_guard(GuardEv::Talk(false));
     assert!(!r.a.key_is_down() && r.a.listening());
-    next(&mut r).await;
+    next(&mut r, if status == 0 { 30 } else { 8 }).await;
     assert_eq!(got.len(), attempts, "automatic requests after HTTP {status}");
     if status == 401 || status == 402 {
         assert!(r.written().contains(if status == 401 { "Key(DeepSeek)" } else { "Money(DeepSeek)" }));
@@ -443,7 +450,7 @@ async fn record_and_retry(status: u16, attempts: usize) {
     });
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
-    next(&mut r).await;
+    next(&mut r, 8).await;
     for _ in 0..attempts {
         assert_eq!(got.try_recv().unwrap().samples, first);
     }
@@ -452,7 +459,7 @@ async fn record_and_retry(status: u16, attempts: usize) {
     // nothing was said and nothing is left: that is no sentence
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
-    next(&mut r).await;
+    next(&mut r, 8).await;
     assert_eq!(r.a.task.heard, "打开记事本。");
     // a session that was closed is opened by the key, and what is being said goes with it when it is closed again
     r.a.on_guard(GuardEv::Talk(true));

@@ -39,7 +39,7 @@ show_press = true                  # after a click without visible change, attac
 second_look = true                 # before clicking something narrow, such as an icon, look at an enlarged crop of that spot; about 1 s more
 second_look_times = 1              # ask that so many times at once (1-5); with more than one the first answer counts that agrees with the first look or with another one, and it costs that many times as much
 by_words = true                    # put a click right by the words on what it is after, as they stand on the screen; read on this PC, about 10 ms, no request. If they are not found nearby the click goes where the model said
-precise = false                    # "Precise clicking" in the settings window. true: check the spot on an enlarged crop before every press of a mouse button, whatever the model says about it; about 1 s more each time
+precise = false                    # "Precise clicking" under Advanced in the settings window. true: check the spot on an enlarged crop before every press of a mouse button, whatever the model says about it; about 1 s more each time
 red_cross = true                   # a click that changed nothing or aimed at something small: mark its place on the next screenshot for the model, not on your screen
 keep_tokens = 48000                # the whole conversation is sent every time: more makes every step a little slower, less makes it forget what it has read and read it again
 url = "https://api.deepseek.com"
@@ -114,7 +114,7 @@ max_settle_ms = 1500               # take the screenshot after this long even if
 [session]
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
 go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
-stand_by_s = 60                    # with continuous listening, stay ready for this many seconds after a task: speech goes straight to the model (0-3600)
+stand_by_s = 60                    # with continuous listening, what is said within this many seconds after a task is taken as going on with it (0-3600)
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
 wait_screen_s = 600                # look again after waiting this long for the screen to change
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never. Only with GPT Live, silence costs nothing with the others

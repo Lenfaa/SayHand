@@ -14,7 +14,7 @@ After a mistake SayHand stops, and the top of the screen says "Couldn’t start"
 
 What not to do:
 
-- Never write an API key into `settings.toml`, and do not ask the user to send you one. They enter it themselves in the settings window under Account.
+- Never write an API key into `settings.toml`, and do not ask the user to send you one. They enter it themselves in the settings window under Action model and Speech model.
 - Do not edit the files in `defaults\`. They only serve to compare with what the user has changed.
 - `ask_first` and `[budget]` are about safety and cost. Change them only when the user clearly asks for it.
 
@@ -27,21 +27,20 @@ If something is broken: "Reset" in the settings window. The files as they were g
 | Start earlier | lower `[live] respond_ms` and `ask_every_ms` |
 | Wait until I have finished | `[live] ask_every_ms = 0`, `respond_ms = 1200` |
 | Cheaper (GPT) | `[provider.openai] tier = "default"`, which is "Normal" in the settings window: half the price per token, may be slower |
-| More careful, even if slower | `effort` of the model in use to `low` or higher |
+| More careful, even if slower | `effort` of the model in use to `low` or higher, which is "Reasoning" under Advanced |
 | A limit per day | `[budget] daily_usd` |
-| It does not react to me | lower the same one |
 | Certain names are misheard | put them into `[transcribe.openai] keywords` |
 | Do not go on by itself after I touched the mouse | `[session] go_on_s = 0` |
 | Do not record what I did with it | `[memory] keep_days = 0` |
 | Lines are broken when it draws | raise `[mouse] stroke_ms` |
 | The pointer should move a little faster or slower | `[mouse] fast_ms` or `slow_ms` |
 | Letters are lost or mixed up when it types | raise `[keyboard] letter_ms` |
-| It often clicks beside things | Turn on "Precise clicking" in the settings window; each click takes about 1 s longer |
+| It often clicks beside things | Turn on "Precise clicking" under Advanced; each click takes about 1 s longer |
 | It only misses small icons | `[provider.deepseek] second_look_times = 3`, which costs a little more |
 | Stay ready longer after a task with "Just talk" on | raise `[session] stand_by_s` |
 | It cannot connect without a proxy | `[app] proxy` |
 
-Wishes such as "talk less", "ask me more often" or which browser to use do not belong here. They go under Custom instructions in the settings window, or the user simply tells SayHand.
+What is changed most often is also under Advanced, at the bottom of the settings window; it is the same file. Wishes such as "talk less", "ask me more often" or which browser to use do not belong here. They go under Custom instructions in the settings window, or the user simply tells SayHand.
 
 ## All settings
 
@@ -50,7 +49,7 @@ Defaults are in brackets.
 ### [app]
 
 - `language` (`"auto"`): the language of the interface and of what it writes to the user. `auto` follows Windows, `zh`, `en`.
-- `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Loopback, the external browser and WebRTC media are excluded.
+- `proxy` (`""`): proxy setting. Empty follows the Windows system proxy; `"none"` connects directly; an HTTP proxy address (e.g. `127.0.0.1:7890` or `http://127.0.0.1:7890`) overrides the system proxy. Host and port only, no credentials or path, and no SOCKS addresses. A wrong port is accepted, but then nothing connects. Addresses on this PC and the external browser do not use it.
 - `check_updates` (`true`): after the start and then once a day, ask GitHub for the number of the newest version. Nothing about the user is sent and the new version is not downloaded. `false` turns it off.
 
 ### [memory]
@@ -68,6 +67,7 @@ Custom instructions are in `preferences.txt`, which can be changed with any text
 - `look_back_s` (20): how many seconds back the model can see what was on the screen, 10 to 60. Kept in memory only. 0 keeps nothing, and the model does not know of it.
 - `look_back_per_s` (10): how many pictures of the whole screen are kept each second while something on it changes. Each takes about 0.2 to 0.5 MB at 2560x1440, all of them never more than 512 MB.
 - `look_back_screens` (8): what changed in one place is shown on one sheet. If things have changed in many places, the model gets whole screens instead, this many at most. More show more and cost more.
+- `stay_large` (2): once the model has asked for a screenshot in full size, this many of the next ones are sent in full size as well. 0: only the one.
 - `max_parallel` (1): how many requests may run at once while the user is speaking.
 - `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. If that one stays silent as well, the next ones come later and later, until you say something new.
 
@@ -87,7 +87,7 @@ DeepSeek and your own services:
 - `by_words` (true): when it clicks something that has words on it, the model also writes these words down, the program looks for them near the place it named, and the click goes to the middle of them. Only the screenshot is read, on this PC, with the text reader that is part of Windows: no request, about 10 ms, and nothing is asked of windows or controls. If the words are not found, if they stand there several times, or if a digit or a Latin letter differs, the click goes where the model said. Icons without words are not affected. Without effect if Windows has no text reader for Chinese or your language.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
 - `second_look_times` (1): ask that question so many times at once, 1 to 5. With more than one, the first answer counts that agrees with the first look or with another one, so one that is off does no harm; this look costs that many times as much. Without effect if `second_look = false`.
-- `precise` (false): "Precise clicking" in the settings window. With true, the spot is checked on an enlarged picture of the screen as it is at that moment, before every press of a mouse button: click, double click, right click and the start of a drag. If it is a little off, the pointer moves there first; if the thing is not there, nothing is pressed and the model looks again. Each press usually takes about 1 s longer and costs a little more. If the request fails, gives no clear answer or takes longer than 3.5 s, the original spot is pressed. While it is on, `second_look` has no effect; `second_look_times` still counts. Turn it on if clicks often miss.
+- `precise` (false): "Precise clicking" under Advanced. With true, the spot is checked on an enlarged picture of the screen as it is at that moment, before every press of a mouse button: click, double click, right click and the start of a drag. If it is a little off, the pointer moves there first; if the thing is not there, nothing is pressed and the model looks again. Each press usually takes about 1 s longer and costs a little more. If the request fails, gives no clear answer or takes longer than 3.5 s, the original spot is pressed. While it is on, `second_look` has no effect; `second_look_times` still counts. Turn it on if clicks often miss.
 - `red_cross` (true): when a click changed nothing, or aimed at something small, the next screenshot for the model has a small red cross where the click went, so that it can correct itself. Only that picture has it; nothing is drawn on the screen, and it costs nothing. false: no cross, and it is harder for the model to know how far off it was.
 
 DeepSeek only:
@@ -164,7 +164,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 - `ask_first` (true): ask the user before sending, deleting or paying.
 - `go_on_s` (0.8): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
-- `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then goes to the model at once, without judging first whether it was meant for it. If it is long, talk that was not meant for it is taken for a request more easily. 0: over at once.
+- `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then is taken as going on with that task. If it is long, talk that was not meant for it is taken for that more easily. 0: over at once.
 - `task_clear_s` (45): a task without a name is over after so many idle seconds.
 - `wait_screen_s` (600): while waiting for the screen to change, look again after so many seconds at the latest.
 - `away_s` (1800): disconnect after so many seconds without speech or input. 0: never.

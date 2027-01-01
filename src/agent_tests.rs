@@ -2873,7 +2873,7 @@ async fn a_question_brings_only_what_is_new() {
     r.until("the third step", |r| r.a.task.acts() >= 3 && r.a.flights.is_empty()).await;
     let fourth = asked.recv().await.unwrap();
     assert!(texts(&fourth).starts_with("The user says: ，再点右边"), "{}", texts(&fourth));
-    assert!(texts(&fourth).contains("x600 pixels") || pictures(&fourth) == 0, "small again: {}", texts(&fourth));
+    assert!(texts(&fourth).contains("Screen now, 1920x1080 pixels"), "still full size with the default stay_large: {}", texts(&fourth));
 }
 
 #[tokio::test]

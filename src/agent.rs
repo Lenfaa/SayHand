@@ -836,6 +836,8 @@ struct Flight {
     got: bool,
     /// Its step was carried out; only more of them and the usage report are still to come.
     used: bool,
+    /// Done was accepted. Only notes and the end of the stream still count.
+    accepted_done: bool,
     hedged: bool,
     waits: Option<WaitFor>,
     /// One of its steps was not done and has to be decided anew, so there is nothing to wait for on the screen either.
@@ -956,7 +958,7 @@ struct Placed {
 impl Flight {
     fn new(why: Reason, basis: Basis, known: Known, abort: Option<AbortHandle>) -> Self {
         let now = Instant::now();
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, got: false, used: false, hedged: false, waits: None, left_out: false, alive: now, heard_of: now, misread: false, first: None, thoughts: String::new(), spoke: false, between: None }
+        Self { t0: now, why, basis, abort, cancel: None, known, won: false, got: false, used: false, accepted_done: false, hedged: false, waits: None, left_out: false, alive: now, heard_of: now, misread: false, first: None, thoughts: String::new(), spoke: false, between: None }
     }
 
     /// Only looks after the marks.

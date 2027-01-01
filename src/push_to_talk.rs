@@ -4,6 +4,7 @@
 //! all, so nobody has to wait for a pause, and what had been decided without the last words is not begun any more.
 use super::*;
 use crate::listener::Listener;
+use super::open_mic::Transcript;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
 use crate::voice::Gate;
@@ -241,11 +242,11 @@ impl Agent {
                 match said {
                     Ok(s) => {
                         log.ev("written_along", json!({"ms": s.ms, "seconds": s.seconds, "text": log.private(&s.text), "before": s.before.map(|b| log.private(&b))}));
-                        Some(s.text)
+                        if s.text.is_empty() { Transcript::TryWhole } else { Transcript::Words(s.text) }
                     }
                     Err(e) => {
                         log.ev("written_along", json!({"error": format!("{e:#}")}));
-                        None
+                        Transcript::TryWhole
                     }
                 }
             };
@@ -254,13 +255,13 @@ impl Agent {
             let (r, words) = tokio::select! {
                 r = &mut recorded => {
                     let r = r?;
-                    let words = if r.is_ok() { words.await } else { None };
+                    let words = if r.is_ok() { words.await } else { Transcript::TryWhole };
                     (r, words)
                 }
                 // it failed, so the whole recording is written down later
                 w = &mut words => (recorded.await?, w),
             };
-            Some(r.map(|sound| (sound, words.filter(|t| !t.is_empty()))))
+            Some(r.map(|sound| (sound, words)))
         });
     }
 
@@ -319,7 +320,7 @@ impl Agent {
     /// `sound`: the recording, and the words if they are known by then.
     fn write_down<S>(&mut self, transcriber: Arc<Transcriber>, held: Option<oneshot::Sender<()>>, sound: impl FnOnce(u64) -> S)
     where
-        S: Future<Output = Option<Result<(Vec<i16>, Option<String>), String>>> + Send + 'static,
+        S: Future<Output = Option<Result<(Vec<i16>, Transcript), String>>> + Send + 'static,
     {
         let (id, since) = (self.talk_begins(false, held, None), Instant::now());
         let sound = sound(id);
@@ -328,12 +329,14 @@ impl Agent {
         let (tx, ledger, log, again) = (self.tx.clone(), self.ledger.clone(), self.log.clone(), self.unwritten.take());
         let key = keys::pretty(&self.cfg.hotkeys.talk);
         tokio::spawn(async move {
+            let failed = |e: String, sound| (Err(ui::t(format!("转写失败：{e}\n  录音已保留，短按 {key} 重试"), format!("Could not write it down: {e}\n  The recording is kept. Tap {key} to try again"))), Some(sound));
             let (words, left) = match sound.await {
                 // not wanted any more, but what was left from before still is
                 None => (Err(String::new()), again),
                 Some(Err(e)) => (Err(e), again),
-                Some(Ok((_, Some(words)))) => (Ok(words), None),
-                Some(Ok((sound, None))) => {
+                Some(Ok((_, Transcript::Words(words)))) => (Ok(words), None),
+                Some(Ok((sound, Transcript::Refused(e)))) => failed(e, Arc::new(sound)),
+                Some(Ok((sound, Transcript::TryWhole))) => {
                     let (spoken, silent) = (transcriber::speaks(&sound), audio::peak(&sound) == 0.0);
                     match again.filter(|_| !spoken).or_else(|| spoken.then(|| Arc::new(sound))) {
                         None if since.elapsed() < TAP + TAIL => (Err(ui::t(format!("录音过短，请按住 {key} 说完再松开"), format!("Too short. Hold {key} while you speak"))), None),
@@ -342,7 +345,7 @@ impl Agent {
                         Some(sound) => match transcriber.write_down(&sound, &ledger, &log).await {
                             Ok(t) if t.is_empty() => (Err(ui::t("未识别出文字", "No words recognized").into()), None),
                             Ok(t) => (Ok(t), None),
-                            Err(e) => (Err(ui::t(format!("转写失败：{e}\n  录音已保留，短按 {key} 重试"), format!("Could not write it down: {e}\n  The recording is kept. Tap {key} to try again"))), Some(sound)),
+                            Err(e) => failed(e.to_string(), sound),
                         },
                     }
                 }

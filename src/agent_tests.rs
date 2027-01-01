@@ -797,6 +797,81 @@ async fn words_that_may_belong_to_a_dictation_keep_the_task_going() {
 }
 
 #[tokio::test]
+async fn after_done_neither_answer_can_click() {
+    for (winner, end_first) in [(0, true), (1, false)] {
+        let mut r = rig(&format!("done-twice-{winner}"));
+        r.hear("点一下中间");
+        // the first one is silent for so long that the same is asked once more
+        for f in r.a.flights.values_mut() {
+            let ago = Duration::from_millis(r.a.cfg.model.hedge_ms + 100);
+            (f.t0, f.heard_of) = (f.t0 - ago, f.heard_of - ago);
+        }
+        r.a.on_tick();
+        let ids: Vec<_> = r.a.flights.keys().copied().collect();
+        assert_eq!(ids.len(), 2);
+        let (first, late) = (ids[winner], ids[1 - winner]);
+        r.reply(first, Action::Done);
+        assert!(r.a.task.finished.is_some());
+        r.reply(first, Action::TakeNote { text: "已核对".into() });
+        if end_first {
+            r.end(first);
+        }
+        r.answers(late, vec![Action::Click { x: 90, y: 80 }]);
+        if !end_first {
+            r.reply(first, Action::Click { x: 120, y: 100 });
+            r.end(first);
+        }
+        assert!(r.presses().is_empty(), "the task was already finished");
+        assert_eq!(r.a.task.answers, 1, "only the winning answer was counted");
+        assert_eq!(r.a.task.steps.iter().filter_map(|s| s.words.as_deref()).collect::<Vec<_>>(), ["已核对"]);
+        assert!(r.a.flights.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn after_done_a_sentence_tail_does_not_get_another_turn() {
+    for parallel in [2, 1] {
+        let mut r = rig(&format!("done-tail-{parallel}"));
+        r.a.cfg.model.max_parallel = parallel;
+        r.hear("点一下中间");
+        let first = r.flight();
+        r.hear("吧。");
+        let last = r.flight();
+        assert_eq!(first == last, parallel == 1);
+        r.answers(first, vec![Action::Done]);
+        assert!(r.a.task.finished.is_some());
+        if last != first {
+            r.reply(last, Action::Click { x: 90, y: 80 });
+        }
+        assert!(r.presses().is_empty() && r.asked().is_none(), "parallel = {parallel}");
+    }
+}
+
+#[tokio::test]
+async fn after_done_only_a_new_command_may_need_a_retry() {
+    let disconnect = |r: &mut Rig, id| r.a.on_model(id, (1920, 1080), ModelEv::Failed("no network".into()));
+    for overlap in [false, true] {
+        let mut r = rig(&format!("done-retry-{overlap}"));
+        r.a.cfg.model.max_parallel = 2;
+        r.hear("点一下中间");
+        let id = r.flight();
+        r.reply(id, Action::Done);
+        if !overlap {
+            disconnect(&mut r, id);
+            assert!(r.a.flights.is_empty() && r.a.task.again.is_none());
+        }
+        r.hear("再点右边");
+        let next = r.flight();
+        disconnect(&mut r, next);
+        if overlap {
+            r.end(id);
+        }
+        assert_eq!(r.asked(), Some("retry"));
+        assert_eq!(r.a.flights.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn done_before_the_typing_shows_gets_another_look() {
     let mut r = rig("typing");
     r.hear("在记事本里写上你好");
@@ -2417,13 +2492,15 @@ fn with_a_hand_on(r: &mut Rig, desktop: &str, closer: Option<crate::executor::Cl
 
 /// The whole way but for the microphone: real executor on the pretend desktop, and answers that come over the wire the way OpenAI sends
 /// them, as slowly as measured: 850 ms for the first step, and about 13 tokens of 5 ms each for every further one.
-/// Returns the seconds from the first question to the end, and how many questions it took.
+/// Seconds to the goal and the number of questions needed for the steps.
+/// Multi-step tests account for the final result report separately.
 async fn keypad(name: &str, per_answer: usize, session: bool) -> (f64, usize) {
-    keypad_with(name, per_answer, session, &[]).await
+    keypad_with(name, per_answer, session, &[], None).await
 }
 
 /// `last`: what the model writes after the steps of each answer.
-async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)]) -> (f64, usize) {
+/// `gaps`: how long the hand waits before asking again, once it knows how the answer ends.
+async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'static str, Value)], mut gaps: Option<&mut Vec<Duration>>) -> (f64, usize) {
     const AT: [(i32, i32); 6] = [(740, 435), (970, 435), (1200, 435), (740, 575), (970, 575), (1200, 575)];
     let ms = Duration::from_millis;
     let mut r = rig(name);
@@ -2435,7 +2512,14 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     todo.extend([press((860, 726)), ("type_text", json!({"text": "收到"})), ("hotkey", json!({"keys": "enter"}))]);
     let script: Script = Arc::new(std::sync::Mutex::new(todo.chunks(per_answer).map(|c| [c, last].concat()).collect()));
     let mut questions = if session {
-        r.on_a_line(move |_| Some(stream(&script.lock().unwrap().pop_front().unwrap_or_else(waits), 850))).await
+        // When timing the pauses, a second request must not take the next step of the script.
+        let first = if gaps.is_some() {
+            r.a.cfg.model.hedge_ms = 30_000;
+            30
+        } else {
+            850
+        };
+        r.on_a_line(move |_| Some(stream(&script.lock().unwrap().pop_front().unwrap_or_else(waits), first))).await
     } else {
         let (url, questions) = pretend_openai(script).await;
         r.with_model(url, None);
@@ -2444,10 +2528,27 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     r.hear("按顺序点一遍");
     // one question at a time, or the answers would be handed out twice
     r.a.task.silence_looks = SILENCE_LOOKS;
+    let mut ready = Instant::now();
     let (t0, mut asked, mut took) = (Instant::now(), 0, None);
+    let mut checked = false;
     // a little longer, for the end of the last answer
     while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
+            if let Some(gaps) = &mut gaps {
+                // The press and the last bytes of the answer can arrive in either order.
+                // Stop at the next request, before encoding its picture or waiting for its answer.
+                match &e {
+                    Ev::Executed(o) => ready = ready.max(o.acted),
+                    Ev::Model(_, _, ModelEv::End { .. }) => ready = Instant::now(),
+                    Ev::Model(id, _, ModelEv::Call { action: Action::Click { .. } | Action::Type { .. } | Action::Hotkey { .. }, .. }) => {
+                        let f = &r.a.flights[id];
+                        if f.why == Reason::NextStep {
+                            gaps.push(f.t0.saturating_duration_since(ready));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if matches!(e, Ev::Executed(_) | Ev::Model(..)) {
                 r.a.on(e);
             }
@@ -2455,7 +2556,16 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
         while let Ok(q) = questions.try_recv() {
             assert_eq!(q["parallel_tool_calls"], true);
             assert_eq!(q["type"] == "response.create", session);
-            asked += 1;
+            // The final Enter changes the simulated screen before its outcome is delivered.
+            // A fast connection may already report that result during the 200 ms grace period.
+            if per_answer > 1 && reports_enter(&q, session) {
+                assert_eq!(sim.state(), "k_ok");
+                assert_eq!(asked, 9 / per_answer);
+                assert!(!checked, "duplicate post-goal request");
+                checked = true;
+            } else {
+                asked += 1;
+            }
         }
         if sim.state() == "k_ok" {
             took.get_or_insert(t0.elapsed());
@@ -2467,19 +2577,46 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: &[(&'st
     assert_eq!(sim.state(), "k_ok", "{}\n{}", r.log(), r.written());
     if per_answer > 1 {
         assert_eq!(r.a.rows, vec![per_answer; 9 / per_answer], "the count of steps is what the model sent");
+        println!("{name}: {asked} step requests, {} result reports", checked as usize);
     }
     (took.expect("it got there").as_secs_f64(), asked)
+}
+
+fn reports_enter(q: &Value, session: bool) -> bool {
+    if session {
+        outputs(q).iter().any(|result| result.ends_with("hotkey -> done"))
+    } else {
+        texts(q).lines().any(|line| line.ends_with("hotkey(enter) -> done"))
+    }
+}
+
+#[test]
+fn only_the_final_successful_hotkey_is_a_keypad_follow_up() {
+    let result = |s: &str| json!({"input":[{"type":"function_call_output","output":s}]});
+    assert!(reports_enter(&result("click, type_text, hotkey -> done"), true));
+    assert!(!reports_enter(&result("click, click, click -> done"), true));
+    assert!(!reports_enter(&result("hotkey -> failed"), true));
+    let prompt = |s: &str| json!({"input":[{"content":[{"text":s}]}]});
+    assert!(reports_enter(&prompt("9. hotkey(enter) -> done\n"), false));
+    assert!(!reports_enter(&prompt("9. hotkey(enter) -> started"), false));
 }
 
 /// Nothing waits for the end of a pause that nothing comes after, or only a wait.
 #[tokio::test]
 async fn a_pause_at_the_end_of_every_answer_costs_next_to_nothing() {
-    let (plain, _) = keypad("keypad-plain", 1, true).await;
+    async fn between_steps(name: &str, last: &[(&'static str, Value)]) -> Duration {
+        let mut gaps = vec![];
+        let (_, asked) = keypad_with(name, 1, true, last, Some(&mut gaps)).await;
+        assert!(asked >= 9);
+        assert_eq!(gaps.len(), 8, "{name}: {gaps:?}");
+        gaps.iter().sum()
+    }
+    let plain = between_steps("keypad-plain", &[]).await;
     let (pause, wait) = (("pause", json!({"ms": 1200})), ("wait", json!({"for": "screen"})));
     for (name, last) in [("keypad-pause", vec![pause.clone()]), ("keypad-wait", vec![wait.clone()]), ("keypad-pause-wait", vec![pause, wait])] {
-        let (s, asked) = keypad_with(name, 1, true, &last).await;
-        println!("{name}: {s:.1} s, without it {plain:.1} s");
-        assert!(asked >= 9 && s < plain + 3.0, "{s:.1} s, without it {plain:.1} s");
+        let elapsed = between_steps(name, &last).await;
+        println!("{name}: {elapsed:?} between steps, without it {plain:?}");
+        assert!(elapsed < plain + Duration::from_secs(3), "{name}: {elapsed:?} between steps, without it {plain:?}");
     }
 }
 

@@ -57,6 +57,9 @@ impl Agent {
         let in_sight = matches!(&e, ModelEv::Call { action, .. } if self.in_sight(id, action, size));
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
         f.heard_of = Instant::now();
+        if f.accepted_done && !matches!(e, ModelEv::End { .. } | ModelEv::Failed(_)) && !matches!(&e, ModelEv::Call { action, .. } if aside(&action.name())) {
+            return;
+        }
         if !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
             self.unheard = 0;
         }
@@ -258,6 +261,16 @@ impl Agent {
                     f.won = true;
                 } else if mine && !stale_words {
                     f.won = true;
+                    if !only_marks {
+                        // like a click, done settles the race, but there is no step to start
+                        (f.used, f.accepted_done) = (true, true);
+                        let task = f.known.task;
+                        // the end of a sentence may have started or queued another question
+                        if !newer {
+                            self.dirty = false;
+                        }
+                        self.drop_for("another came first", |o| !o.used && !o.looks() && o.between.is_none() && o.known.task == task && (!newer || o.known.heard <= words));
+                    }
                     // new words, and nothing more to do: they have ended it, and what comes next is not to stand there under its name
                     let ended = self.task.led < words;
                     self.task.led_to(words);
@@ -475,7 +488,7 @@ impl Agent {
         self.log.ev("ask_failed", json!({"id": id, "ms": ms, "error": err}));
         say!("模型请求失败：{err}");
         let Some(f) = self.flights.remove(&id) else { return };
-        let (why, looks, lined) = (f.why, f.looks(), f.abort.is_none());
+        let (why, looks, lined, done) = (f.why, f.looks(), f.abort.is_none(), f.accepted_done);
         drop(f);
         if lined {
             self.line_failed();
@@ -484,16 +497,20 @@ impl Agent {
             return; // marks can do without a second look
         }
         let known = Trouble::of(err, self.cfg.provider.api);
-        self.task.trouble = if known.is_some_and(Trouble::lasts) { RETRIES } else { self.task.trouble } + 1;
-        let acted = self.task.steps.iter().any(|s| s.flight == id);
-        // others are still on their way, but the user has watched nothing happen for long enough to be told
-        if let Some(x @ Trouble::Quiet(_)) = known && self.acting.is_none() && !self.flights.values().any(|f| f.got) {
-            self.trouble(x);
+        if !done {
+            self.task.trouble = if known.is_some_and(Trouble::lasts) { RETRIES } else { self.task.trouble } + 1;
+            // others are still on their way, but the user has watched nothing happen for long enough to be told
+            if let Some(x @ Trouble::Quiet(_)) = known && self.acting.is_none() && !self.flights.values().any(|f| f.got) {
+                self.trouble(x);
+            }
         }
+        // done leaves no step in the log, and a lost usage report must not repeat it
+        let acted = done || self.task.steps.iter().any(|s| s.flight == id);
         self.flight_over(id, why, None, None);
         if let Some((_, why)) = self.held.take() {
             self.ask(why);
-        } else if !acted && !looks && self.flights.is_empty() {
+        } else if !acted && !looks && self.flights.values().all(|f| f.accepted_done) {
+            // an earlier answer that is only coming to its end does not take the place of the new question
             self.once_more(Reason::Retry, "无法连接模型", known);
         }
     }

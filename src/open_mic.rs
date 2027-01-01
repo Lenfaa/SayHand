@@ -50,7 +50,8 @@ struct Piece {
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
 /// said is written down to its end, otherwise nobody waits for the rest.
-pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) {
+pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedReceiver<Vec<i16>>, mut gate: Gate, ledger: Ledger, log: Log, on: impl Fn(ListenEv)) -> Option<String> {
+    let mut refusal = None;
     let (done, mut written) = mpsc::unbounded_channel();
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
@@ -111,6 +112,10 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });
                 }
                 Some(Err(e)) => {
+                    // Only the HTTP status from the transcriber counts, not numbers in the reply.
+                    if e.starts_with("HTTP 401 ") || e.starts_with("HTTP 402 ") {
+                        refusal = Some(e.clone());
+                    }
                     // once is enough until it works again
                     if !std::mem::replace(&mut failing, true) {
                         on(ListenEv::Warn(crate::ui::t(format!("这句话没能转成文字：{e}"), format!("Could not write that down: {e}"))));
@@ -120,7 +125,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
             }
         }
         if !open && pieces.is_empty() {
-            return;
+            return refusal;
         }
         let more = trusted && (speaking || !pieces.is_empty());
         if more != std::mem::replace(&mut told, more) {
@@ -139,11 +144,17 @@ pub struct SoFar {
     pub(super) more: bool,
 }
 
+pub(super) enum Transcript {
+    Words(String),
+    TryWhole,
+    Refused(String),
+}
+
 /// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come,
-/// and `coming` whether somebody speaks. None: part of it could not be written down.
-pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, gate: Gate, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
+/// and `coming` whether somebody speaks.
+pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, gate: Gate, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Transcript {
     let all = Mutex::new((vec![], true));
-    listen(by, sound, gate, ledger, log, |e| match e {
+    let refusal = listen(by, sound, gate, ledger, log, |e| match e {
         ListenEv::Words { text, ended, more, .. } => {
             let words = {
                 let mut all = all.lock().unwrap();
@@ -160,7 +171,11 @@ pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<V
     })
     .await;
     let (all, went) = all.into_inner().unwrap();
-    went.then(|| transcriber::join(&all))
+    match refusal {
+        Some(e) => Transcript::Refused(e),
+        None if went && !all.is_empty() => Transcript::Words(transcriber::join(&all)),
+        None => Transcript::TryWhole,
+    }
 }
 
 impl Ears {

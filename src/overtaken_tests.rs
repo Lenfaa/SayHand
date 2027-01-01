@@ -385,6 +385,9 @@ async fn a_place_that_is_not_on_the_picture_is_not_pressed_at_its_edge() {
 async fn the_fast_tier_is_found_again_when_the_account_has_got_it() {
     use crate::fast::{Why, kept, settings_opened};
     let mut r = alone("fast-again");
+    // Only a tier refusal should repeat a request. Keep both the look after a pause and the hedge beyond Rig::until's 8 s limit.
+    r.a.cfg.live.pause_ms = 10_000;
+    r.a.cfg.model.hedge_ms = 10_000;
     // what is found out is kept for the whole test run
     r.a.cfg.provider.url = "https://fast-again.test/v1".into();
     let has = |why| kept(false, "https://fast-again.test/v1", "gpt-6.1-terra") == why;

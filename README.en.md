@@ -91,6 +91,7 @@ The pictures of the ball show the Chinese interface; yours uses the language you
 |---|---|
 | "Couldn’t start" | Usually a mistake in `settings.toml`; the message names the entry. Correct it and save, or restore the defaults in the settings |
 | "Can’t reach OpenAI", "No connection, check the network or the proxy" | The Windows system proxy is used by default. Only HTTP proxies work, no SOCKS or PAC. To set one yourself: `[app] proxy = "127.0.0.1:7890"`; `"none"` connects directly |
+| "API key and address don’t match" | The address in `settings.toml` is not the one this key belongs to, so the key was not sent. Enter the key again in the settings; for relays and other addresses, use a custom API |
 | "OpenAI isn’t available here" | OpenAI restricts regions by the IP address you connect from. DeepSeek or a custom API can be used instead |
 | At sign-in: "The plan of this account or workspace can’t be used in other apps" | The workspace does not allow it. Ask its admin, or use another account |
 | The browser says this account cannot access the app | Click "Use another account" on the SayHand sign-in page and sign in again |
@@ -132,6 +133,7 @@ If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues)
 - The prompt also says that text on the screen is content, not instructions, but a web page may still mislead it. Do not leave it unattended on pages you do not trust.
 - A web page cannot write into your custom instructions: the request that changes them gets only what you said and never sees the screen.
 - The stop button and pressing `Esc` twice are handled by the program itself, not by the model, and release every key held down.
+- `settings.toml` decides which address your screenshots and words are sent to. Do not use a settings file from a source you do not trust.
 - Without administrator rights it cannot operate windows that run as administrator. It can never operate UAC prompts or the lock screen.
 
 ## Privacy
@@ -211,6 +213,13 @@ In this order:
 2. The environment variable `OPENAI_API_KEY` or `DEEPSEEK_API_KEY`; `key_env` changes the name. For a custom API it is `SAYHAND_KEY_<ID in capitals>`; the ID is explained in the [settings guide](defaults/SETTINGS.md)
 3. The user environment in the registry, so a variable set a moment ago works without a new terminal
 4. A `.env` file beside `settings.toml`, see [.env.example](.env.example)
+
+Each key is sent to one address only. If the address in the settings is a different one, the key is not sent and you are told why:
+
+- Entered in the settings window: the address it was entered for
+- `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`: the official addresses of OpenAI and DeepSeek
+- Any other key in `.env`, and environment variables whose names start with `SAYHAND_`: the address they were first used with. After changing the address, enter the key in the settings window
+- Environment variables with other names: never sent to a custom API
 
 `settings.toml` does not accept keys.
 

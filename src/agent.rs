@@ -2,7 +2,7 @@
 use crate::action::{ACT, Action, Pen, WATCH, WaitFor, aside, beside, draws, ends_the_answer, fields};
 use crate::audio::{self, AudioEv, Source};
 use crate::capture;
-use crate::config::Config;
+use crate::config::{Config, Pace};
 use crate::vision::{Ask, Target as Pressed, Vision, Link, ModelEv, Place as From};
 use crate::frame::{FULL, Frame, FrameStore, Over, Rect, Settle};
 use crate::displays::{self, View};
@@ -980,6 +980,8 @@ struct Marking {
     reply: Option<(String, P)>,
     /// There is something new to see, worth a look whether it came out well.
     drew: bool,
+    /// All of that was a reply, which the program has found a place for itself.
+    only_replied: bool,
     /// Nothing but wiping so far.
     only_wiped: bool,
 }
@@ -1096,7 +1098,9 @@ pub struct Agent {
     /// So many of the next pictures are to be sharp: the model has asked for one, and whoever reads small print seldom needs it only once.
     sharp: u32,
     /// The part of the screen it wants to see enlarged, and the answer that asked for it.
-    closer: Option<(u64, [i32; 4])>,
+    closer: Option<(u64, Vec<[i32; 4]>)>,
+    /// So many parts of the screen have been shown enlarged: each has a number of its own, by which the model says that a place is on it.
+    enlarged: i64,
     /// The place it wanted to watch.
     filmed: Option<Filmed>,
     /// What the user reads at the top of the screen.
@@ -1269,6 +1273,7 @@ impl Agent {
             line_failed: Instant::now(),
             sharp: 0,
             closer: None,
+            enlarged: 0,
             filmed: None,
             name: None,
             bar: None,

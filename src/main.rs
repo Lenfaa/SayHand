@@ -293,6 +293,16 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
+/// Our own name is among the names OpenAI is to hear right. A service of the user's own may turn a list down that it does not know, so it gets
+/// only what the user has written down.
+fn with_our_name(mut to: config::Transcribe) -> config::Transcribe {
+    const OURS: &str = "SayHand";
+    if to.api == config::Api::OpenAi && !to.keywords.iter().any(|k| k.trim().eq_ignore_ascii_case(OURS)) {
+        to.keywords.push(OURS.into());
+    }
+    to
+}
+
 /// Whoever writes along hears names better that it knows. Those the user has written down come first, then what is in the start menu.
 fn with_programs(mut to: config::Transcribe) -> config::Transcribe {
     if to.streaming_model.is_empty() {
@@ -320,6 +330,7 @@ async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing
         println!("没有选择由谁听写，仅支持文字输入");
         return Ok(Hearing::Held(None));
     };
+    let to = with_our_name(to);
     if to.api == config::Api::Custom {
         let key = cfg.key(&to.key_env).unwrap_or_else(|_| key::Key::none());
         let own = own_ears(&to, &key, http).await?;

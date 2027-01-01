@@ -14,7 +14,7 @@ session = true                     # keep one conversation going; false: every r
 film = true                        # the model may ask what came and went on the screen, after a step or during the last 20 s; kept in memory only, up to 96 MB
 max_parallel = 1                   # how many requests may run at once while the user is speaking
 stay_large = 2                     # after the model has asked for a screenshot in full size, the next ones are sent like that as well, this many. 0: only the one
-afresh = true                      # not with a ChatGPT plan: when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts
+# afresh = true                    # when something new comes up after a step while the model is still thinking, ask about it at once and keep the older question; whichever does something first counts. Never with a ChatGPT plan. Without this line: yes, but not with speed = "normal"
 hedge_ms = 2500                    # send a second request when one shows no activity for this long, and further ones later and later
 
 [provider.openai]
@@ -30,6 +30,7 @@ key_env = "OPENAI_API_KEY"
 [provider.deepseek]
 model = "deepseek-flash"           # needs image input
 effort = "none"                    # none | low | high | max. Text-only requests always use none
+speed = "fast"                     # "Response speed" in the settings window. normal: ask once for every step and do not check a reply that is only words; costs less, some steps are a little slower
 small_height = 0                   # 0: the largest size DeepSeek does not scale down (1722x966 for 16:9)
 show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
 second_look = true                 # before clicking something narrow, such as an icon, look at an enlarged crop of that spot; about 1 s more
@@ -54,6 +55,7 @@ always = false                     # false: the microphone is open only while yo
 # speech_model = "name"            # the one that writes down what you say
 # [provider.custom]                # with [model] provider = "custom"
 # service = "example"              # which of them does the work
+# speed = "fast"                   # see [provider.deepseek]. Without this line: normal
 # precise = true                   # see [provider.deepseek]
 # [transcribe.custom]              # with [hear] by = "custom"
 # service = "example"              # which of them hears you

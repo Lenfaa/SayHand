@@ -11,11 +11,11 @@ impl Agent {
     pub(super) fn in_a_row(&mut self, action: Action, call: String, target: Option<Pressed>, size: (u32, u32), paused: bool) {
         let Some(a) = &mut self.acting else { return };
         let last = matches!(action, Action::Wait { .. });
-        if let (Action::LookCloser { part }, true, false) = (&action, self.vision.case.parts, a.closed || paused) {
+        if let (Action::LookCloser { parts }, true, false) = (&action, self.vision.case.parts, a.closed || paused) {
             // enlarged on the picture that shows what the steps before it did
-            let (flight, part) = (a.flight, *part);
+            let (flight, parts) = (a.flight, parts.clone());
             a.closed = true;
-            self.look_closer(flight, call, part);
+            self.look_closer(flight, call, parts);
         } else if matches!(action, Action::Erase { .. }) && !a.closed && !paused {
             // the hand is on its way and goes by the marks as they were; the steps that follow do not need it, and it is told that it was left
             self.log.ev("ignored", json!({"id": a.flight, "action": action.name()}));

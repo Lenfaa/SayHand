@@ -109,7 +109,7 @@ async fn whoever_has_not_seen_what_came_of_a_step_does_not_do_it_again() {
 #[tokio::test]
 async fn a_second_question_can_be_switched_off() {
     let (mut r, _) = after_a_click("beside-off");
-    r.a.cfg.model.afresh = false;
+    r.a.cfg.model.afresh = Some(false);
     r.comes_up(90);
     assert_eq!(r.whys(), ["next step"]);
 }
@@ -130,7 +130,7 @@ async fn a_picture_stays_large_for_a_while() {
                 ("Screen now", vec![("done", json!({}))]),
             ]))
             .await;
-        (r.a.cfg.model.max_parallel, r.a.cfg.model.afresh, r.a.cfg.model.stay_large) = (1, false, stay);
+        (r.a.cfg.model.max_parallel, r.a.cfg.model.afresh, r.a.cfg.model.stay_large) = (1, Some(false), stay);
         r.hear("一行一行地看过去");
         r.until("the end", |r| r.a.task.finished.is_some()).await;
         let mut all = vec![];

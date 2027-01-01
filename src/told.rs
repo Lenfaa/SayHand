@@ -3,18 +3,22 @@ use super::*;
 
 impl Agent {
     /// Parts of the screen that go along enlarged: what the model wanted to see, and the place it has pressed without anything happening there.
-    pub(super) fn views(&self, frame: &Frame, sent: (u32, u32)) -> Vec<crops::View> {
+    pub(super) fn views(&mut self, frame: &Frame, sent: (u32, u32)) -> Vec<crops::View> {
         if !self.vision.case.parts {
             return vec![];
         }
         let scale = self.view.scale(frame.display) as f64;
         let whole = Whole { screen: (frame.w, frame.h), sent, scale, limit: self.vision.limit() };
         let (mut views, b) = (vec![], &self.cfg.provider);
-        views.extend(self.closer.map(|(_, part)| whole.closer(part)));
+        views.extend(self.closer.iter().flat_map(|(_, parts)| parts).map(|p| whole.closer(*p)));
         // only what the newest answer did last: later ones have seen what came of it
         let last = self.task.steps.iter().rfind(|s| !s.mark).filter(|s| s.unmoved && self.head.as_ref().is_none_or(|h| h.flight == s.flight));
         let at = last.and_then(|s| s.point).map(|(x, y)| (x - frame.x, y - frame.y)).filter(|&(x, y)| x >= 0 && y >= 0 && x < frame.w as i32 && y < frame.h as i32);
         views.extend(at.filter(|_| b.show_press).map(|p| whole.pressed(p)));
+        for v in &mut views {
+            self.enlarged += 1;
+            v.numbered(self.enlarged);
+        }
         views
     }
 

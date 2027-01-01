@@ -99,8 +99,8 @@ pub enum Action {
     PastDays { from: String, to: String },
     /// The user has said how they want things from now on. What of it is kept is found out from their own words alone, so nothing is said here.
     Remember,
-    /// See the screen sharply once; or only the part between two corners, as large as it can be shown.
-    LookCloser { part: Option<[i32; 4]> },
+    /// See the screen sharply once; or only the parts between two corners each, as large as they can be shown.
+    LookCloser { parts: Vec<[i32; 4]> },
     /// With the next screenshot, see how the part between two corners has looked meanwhile.
     Watch { part: [i32; 4] },
     /// What the user reads at the top of the screen while this task goes on; None: nothing in particular.
@@ -162,13 +162,21 @@ pub fn is_step(name: &str) -> bool {
     STEPS.contains(&name)
 }
 
+/// So many parts of the screen are enlarged at once.
+pub const MOST_PARTS: usize = 4;
+
+/// What may be placed on an enlarged part of the screen instead of the whole: `on` says on which one.
+pub fn placed_on_parts(name: &str) -> bool {
+    ["click", "double_click", "right_click", "move", "drag", "draw", "label"].contains(&name)
+}
+
 /// How each step is written, for a model that has written one that cannot be read.
 const WRITTEN: [&str; 17] = [
-    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80}"#,
-    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"x":60,"y":120}"#,
-    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"x":700,"y":80}"#,
-    r#"{"do":"move","x":700,"y":80}"#,
-    r#"{"do":"drag","x":200,"y":300,"to_x":600,"to_y":300}"#,
+    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"on":0,"x":700,"y":80}"#,
+    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"on":0,"x":60,"y":120}"#,
+    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"on":0,"x":700,"y":80}"#,
+    r#"{"do":"move","on":0,"x":700,"y":80}"#,
+    r#"{"do":"drag","on":0,"x":200,"y":300,"to_x":600,"to_y":300}"#,
     r#"{"do":"hold","keys":"ctrl"}"#,
     r#"{"do":"release"}"#,
     r#"{"do":"scroll","x":700,"y":500,"direction":"down","notches":5}"#,
@@ -187,7 +195,11 @@ const WRITTEN: [&str; 17] = [
 pub fn how_to_write(name: &str, tools: &Value) -> String {
     let offered = |name: &str| name != WATCH || tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().is_some_and(|s| s.iter().any(|s| s["properties"]["do"]["enum"][0] == name));
     if let Some(i) = STEPS.iter().position(|s| *s == name && offered(name)) {
-        return format!("something in it is missing or of the wrong kind; this one is written like {}", WRITTEN[i]);
+        let on = if placed_on_parts(name) { ". \"on\" is 0 for the whole screen, or the number of an enlarged picture that came with this very screenshot, and then x and y have to be on that picture" } else { "" };
+        return format!("something in it is missing or of the wrong kind; this one is written like {}{on}", WRITTEN[i]);
+    }
+    if name == "look_closer" {
+        return r#"something in it is missing or of the wrong kind; it is written like {"parts":[{"x":100,"y":200,"to_x":500,"to_y":400}]}"#.into();
     }
     let function = tools.as_array().into_iter().flatten().find(|f| f["name"] == name && name != ACT);
     if let Some(p) = function.map(|f| &f["parameters"]["properties"]) {
@@ -254,9 +266,15 @@ impl Action {
             "past_days" => Self::PastDays { from: s("from")?, to: s("to")? },
             "remember" => Self::Remember,
             "look_closer" => {
-                let corners = ["x", "y", "to_x", "to_y"].map(n);
-                let part = corners.iter().all(Option::is_some).then(|| corners.map(|v| v.unwrap_or_default()));
-                Self::LookCloser { part: if corners.iter().any(Option::is_some) { Some(part?) } else { None } }
+                let corners = |f: &Map<String, Value>| ["x", "y", "to_x", "to_y"].map(|k| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32));
+                let part = |c: [Option<i32>; 4]| c.iter().all(Option::is_some).then(|| c.map(Option::unwrap_or_default));
+                let parts = match f.get("parts") {
+                    Some(all) => all.as_array()?.iter().map(|p| part(corners(p.as_object()?))).collect::<Option<Vec<_>>>()?,
+                    // whoever writes only one may leave the list out
+                    None if corners(f).iter().any(Option::is_some) => vec![part(corners(f))?],
+                    None => vec![],
+                };
+                Self::LookCloser { parts: parts.into_iter().take(MOST_PARTS).collect() }
             }
             WATCH => Self::Watch { part: [n("x")?, n("y")?, n("to_x")?, n("to_y")?] },
             "task" => Self::Task { name: maybe("name")?, lasting: f.get("lasting").and_then(Value::as_bool).unwrap_or(false) },
@@ -466,7 +484,7 @@ impl Action {
             Self::LookBack { .. } => "查看之前的画面".into(),
             Self::PastDays { .. } => "查看使用记录".into(),
             Self::Remember => "修改自定义指令".into(),
-            Self::LookCloser { part: None } => "请求清晰截图".into(),
+            Self::LookCloser { parts } if parts.is_empty() => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
             Self::Watch { .. } => "留意一处的变化".into(),
             Self::Task { name, .. } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
@@ -510,8 +528,8 @@ impl Action {
             Self::LookBack { pages } => format!("look_back({})", pages.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")),
             Self::PastDays { from, to } => format!("past_days({from} to {to})"),
             Self::Remember => "remember".into(),
-            Self::LookCloser { part: None } => "look_closer".into(),
-            Self::LookCloser { part: Some([x, y, a, b]) } => format!("look_closer({x}, {y} to {a}, {b})"),
+            Self::LookCloser { parts } if parts.is_empty() => "look_closer".into(),
+            Self::LookCloser { parts } => format!("look_closer({})", parts.iter().map(|[x, y, a, b]| format!("{x}, {y} to {a}, {b}")).collect::<Vec<_>>().join("; ")),
             Self::Watch { part: [x, y, a, b] } => format!("watch({x}, {y} to {a}, {b})"),
             Self::Task { name, lasting } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?}{})", if *lasting { ", lasting" } else { "" })),
             Self::TakeNote { text } => format!("take_note({text:?})"),
@@ -651,7 +669,19 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     let size = json!({"type": "string", "enum": annotate::SIZES});
     let stay = json!({"type": "string", "enum": annotate::STAYS, "description": p.tool("stay")});
     let mark = json!({"type": "string", "description": p.tool("mark_id")});
-    let xy = json!({"x": int, "y": int});
+    // on which picture a place is comes before the place, so that nobody has to wait for it
+    let on = json!({"type": "integer", "description": p.tool("on")});
+    let placed = |props: Value| {
+        let mut all = Map::new();
+        for (k, v) in props.as_object().expect("object") {
+            if case.parts && ["x", "points"].contains(&k.as_str()) {
+                all.insert("on".into(), on.clone());
+            }
+            all.insert(k.clone(), v.clone());
+        }
+        Value::Object(all)
+    };
+    let xy = placed(json!({"x": int, "y": int}));
     // a model that finds small things only at the second look says what it is after, and whether it is small. In words first: that alone
     // makes it hit more often
     let pressed = if case.parts {
@@ -659,6 +689,7 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let mut more = |k: &str, on: bool, v: Value| drop(on.then(|| all.insert(k.into(), v)));
         more("text", case.words, json!({"type": "string", "description": p.tool("target_text")}));
         more("small", case.twice, json!({"type": "boolean", "description": p.tool("small")}));
+        more("on", true, on.clone());
         more("x", true, int.clone());
         more("y", true, int.clone());
         Value::Object(all)
@@ -674,9 +705,10 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let fields = match name {
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
             // what is looked at before every press has to have a name
-            "drag" if case.precise => json!({"target": {"type": ["string", "null"], "description": p.tool("grabbed")}, "x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" if case.precise => placed(json!({"target": {"type": ["string", "null"], "description": p.tool("grabbed")}, "x": int, "y": int, "to_x": int, "to_y": int})),
             "hold" if case.precise => json!({"keys": string, "target": {"type": ["string", "null"], "description": p.tool("grabbed")}}),
-            "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" => placed(json!({"x": int, "y": int, "to_x": int, "to_y": int})),
+            WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
             "hotkey" | "hold" => json!({"keys": string}),
             "open_app" => json!({"name": string}),
@@ -707,7 +739,8 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     // the steps are written as plain text then, and that everything is done as well
     let mut all = if case.lines { vec![] } else { vec![act] };
     if case.parts {
-        let mut look = f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int}));
+        let part = json!({"type": "object", "properties": {"x": int, "y": int, "to_x": int, "to_y": int}, "required": ["x", "y", "to_x", "to_y"], "additionalProperties": false});
+        let mut look = f("look_closer", json!({"parts": {"type": "array", "items": part}}));
         if case.twice {
             look["description"] = json!(format!("{}{}", p.tool("look_closer"), p.tool("look_closer_second_look")));
         }
@@ -716,14 +749,14 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         all.push(f("look_closer", json!({})));
     }
     all.extend([
-        f("draw", json!({"id": mark, "shape": {"type": "string", "enum": ["line", "arrow", "circle", "box"]},
+        f("draw", placed(json!({"id": mark, "shape": {"type": "string", "enum": ["line", "arrow", "circle", "box"]},
             "text": {"type": ["string", "null"], "description": p.tool("draw_text")},
             "color": color, "fill": plate, "stay": stay,
-            "points": {"type": "array", "items": {"type": "array", "items": int}, "description": p.tool("draw_points")}})),
-        f("label", json!({"id": mark, "x": int, "y": int,
+            "points": {"type": "array", "items": {"type": "array", "items": int}, "description": p.tool("draw_points")}}))),
+        f("label", placed(json!({"id": mark, "x": int, "y": int,
             "with": {"type": ["string", "null"], "description": p.tool("label_with")},
             "size": size, "color": color, "plate": plate, "stay": stay,
-            "text": {"type": "string", "description": p.tool("label_text")}})),
+            "text": {"type": "string", "description": p.tool("label_text")}}))),
         f("edit_text", json!({"id": mark, "line": int, "text": string})),
         f("move_mark", json!({"id": mark, "x": int, "y": int})),
         f("restyle", json!({"id": mark, "size": size, "color": color, "plate": plate})),
@@ -1037,18 +1070,18 @@ mod tests {
         // whoever can have parts enlarged says what it presses, before it says where
         let d = &Prompts::of(crate::config::Api::DeepSeek);
         let needs = |twice, i: usize| tools(d, Case { parts: true, twice, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "x", "y"]) && needs(false, i) == json!(["do", "target", "x", "y"])));
-        assert_eq!(needs(true, 3), json!(["do", "x", "y"]));
+        assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "on", "x", "y"]) && needs(false, i) == json!(["do", "target", "on", "x", "y"])));
+        assert_eq!(needs(true, 3), json!(["do", "on", "x", "y"]));
         described(&tools(d, Case { parts: true, twice: true, ..case(true) }));
         // what is looked at before every press needs a name, also where something is dragged from; otherwise nobody is asked for it
         let precise = |on, i: usize| tools(d, Case { parts: true, precise: on, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
-        assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
+        assert_eq!([precise(true, 4), precise(true, 5)], [json!(["do", "target", "on", "x", "y", "to_x", "to_y"]), json!(["do", "keys", "target"])]);
+        assert_eq!([precise(false, 4), precise(false, 5)], [json!(["do", "on", "x", "y", "to_x", "to_y"]), json!(["do", "keys"])]);
         described(&tools(d, Case { parts: true, precise: true, ..case(true) }));
         // the words on it come before the place too, and only a click has them
         let words = |i: usize| tools(d, Case { parts: true, twice: true, words: true, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
-        assert!((0..3).all(|i| words(i) == json!(["do", "target", "text", "small", "x", "y"])));
-        assert_eq!(words(3), json!(["do", "x", "y"]));
+        assert!((0..3).all(|i| words(i) == json!(["do", "target", "text", "small", "on", "x", "y"])));
+        assert_eq!(words(3), json!(["do", "on", "x", "y"]));
         described(&tools(d, Case { parts: true, twice: true, words: true, ..case(true) }));
         let p = d;
         assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));

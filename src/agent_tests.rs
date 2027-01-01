@@ -2045,7 +2045,7 @@ async fn an_answer_is_sent_back_only_once_in_a_row_because_its_target_changed() 
         assert_eq!(r.asked(), Some("stale"));
         // a closer look in between does not use it up
         let id = r.flight();
-        r.answers(id, vec![Action::LookCloser { part: None }]);
+        r.answers(id, vec![Action::LookCloser { parts: vec![] }]);
         // the next one is carried out, all of it
         let id = r.flight();
         r.answers(id, vec![Action::Move { x: 300, y: 300 }, click(310, 300), key("w")]);

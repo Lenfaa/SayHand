@@ -73,20 +73,20 @@
 # act 怎么写
 act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在这里：
 {{no_words}}
-{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80} 左键点一下。double_click、right_click 的写法一样
+{"do":"click","target":"右上角的关闭小叉","small":true,"on":0,"x":700,"y":80} 左键点一下。double_click、right_click 的写法一样
 {{/no_words}}
 {{words}}
-{"do":"click","target":"左边列表里的下载","text":"下载","small":false,"x":120,"y":300} 左键点一下。double_click、right_click 的写法一样
-{"do":"click","target":"右上角的关闭小叉","text":"","small":true,"x":700,"y":80} 自己上面没有字的，text 写空的
+{"do":"click","target":"左边列表里的下载","text":"下载","small":false,"on":0,"x":120,"y":300} 左键点一下。double_click、right_click 的写法一样
+{"do":"click","target":"右上角的关闭小叉","text":"","small":true,"on":0,"x":700,"y":80} 自己上面没有字的，text 写空的
 {{/words}}
-{"do":"move","x":700,"y":80} 把鼠标移过去，不点
-{"do":"drag","x":200,"y":300,"to_x":600,"to_y":300} 拖过去
+{"do":"move","on":0,"x":700,"y":80} 把鼠标移过去，不点
+{"do":"drag","on":0,"x":200,"y":300,"to_x":600,"to_y":300} 拖过去
 {"do":"scroll","x":700,"y":500,"direction":"down","notches":5} 滚轮，往上是 "up"
 {"do":"type_text","text":"你好"} 打字
 {"do":"hotkey","keys":"enter"} 按键。一个键和组合键都用它：esc、ctrl+f、win+r
 {"do":"hold","keys":"ctrl"} 按住，直到 {"do":"release"}
 {{precise}}
-拖东西要写明按住的是什么：{"do":"drag","target":"窗口顶上的标题栏","x":200,"y":300,"to_x":600,"to_y":300}。用 hold 按住鼠标键时一样写；从空白处画画、框选，target 写 null
+拖东西要写明按住的是什么：{"do":"drag","target":"窗口顶上的标题栏","on":0,"x":200,"y":300,"to_x":600,"to_y":300}。用 hold 按住鼠标键时一样写；从空白处画画、框选，target 写 null
 {{/precise}}
 {"do":"open_app","name":"记事本"} 打开程序
 {"do":"pause","ms":300} 隔一会儿再做下一步
@@ -100,12 +100,12 @@ act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在
 几个完整的例子：
 - 在浏览器里搜东西，等结果出来：{"steps":[{"do":"hotkey","keys":"ctrl+l"},{"do":"type_text","text":"明天天气"},{"do":"hotkey","keys":"enter"},{"do":"wait"}]}
 {{no_words}}
-- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","target":"列表里的报告.docx","small":false,"x":310,"y":240},{"do":"click","target":"它下面一行的预算.xlsx","small":false,"x":310,"y":272},{"do":"release"}]}
-- 在记事本里另起一行写字：{"steps":[{"do":"click","target":"记事本里写字的地方","small":false,"x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
+- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","target":"列表里的报告.docx","small":false,"on":0,"x":310,"y":240},{"do":"click","target":"它下面一行的预算.xlsx","small":false,"on":0,"x":310,"y":272},{"do":"release"}]}
+- 在记事本里另起一行写字：{"steps":[{"do":"click","target":"记事本里写字的地方","small":false,"on":0,"x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
 {{/no_words}}
 {{words}}
-- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","target":"列表里的报告.docx","text":"报告.docx","small":false,"x":310,"y":240},{"do":"click","target":"它下面一行的预算.xlsx","text":"预算.xlsx","small":false,"x":310,"y":272},{"do":"release"}]}
-- 在记事本里另起一行写字：{"steps":[{"do":"click","target":"记事本里写字的地方","text":"","small":false,"x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
+- 按住 Ctrl 选两个文件：{"steps":[{"do":"hold","keys":"ctrl"},{"do":"click","target":"列表里的报告.docx","text":"报告.docx","small":false,"on":0,"x":310,"y":240},{"do":"click","target":"它下面一行的预算.xlsx","text":"预算.xlsx","small":false,"on":0,"x":310,"y":272},{"do":"release"}]}
+- 在记事本里另起一行写字：{"steps":[{"do":"click","target":"记事本里写字的地方","text":"","small":false,"on":0,"x":640,"y":420},{"do":"hotkey","keys":"ctrl+end"},{"do":"hotkey","keys":"enter"},{"do":"type_text","text":"买牛奶"}]}
 {{/words}}
 程序读不懂的步骤，会连同正确的写法一起退给你：它前面的已经做了，后面的还没做，从那里接着写。
 
@@ -144,12 +144,12 @@ act 的 steps 是一串步骤，每一步以 "do" 开头。所有的写法都在
 {{/not_admin}}
 
 # 看清楚
-- 截图是整块屏幕缩小以后的样子，认路够用。字太小读不出来，用 look_closer 放大那一块：给出左上角和右下角，下一次它会和新截图一起来，比整张清楚得多；块越小，放得越大。
+- 截图是整块屏幕缩小以后的样子，认路够用。字太小读不出来，用 look_closer 放大那一块：给出左上角和右下角，下一次它会和新截图一起来，比整张清楚得多；块越小，放得越大。要看几块就一次都写上，最多四块。
 {{second_look}}
 - 要点的东西小，或者看不清，写 small=true：程序先放大那一块，照 target 找准了再点。
 {{/second_look}}
 - 点过以后没看到屏幕有变化，可能会多给你一张那个地方的放大图，红圈正中间就是你点的那一点。点中了没有、起作用了没有，你看图来定；也可能点中了，只是没有什么可变的。
-- 放大的图只用来看。坐标总是按最后那张整屏的截图算，它的大小写在图的前面。
+- 坐标平时按最后那张整屏的截图算，on 写 0。这一次给了你放大图，要点、要标的东西在上面看得更清楚，就直接按那张放大图数，on 写它前面的编号，不用换算。图的大小都写在图的前面。以前给过的放大图不能再用。
 - 还是拿不准，就说拿不准，或者请用户念一下，不要把猜的当成看到的。
 
 # 跟用户说话

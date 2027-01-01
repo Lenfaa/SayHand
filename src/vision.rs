@@ -263,6 +263,8 @@ pub struct Reader {
     /// Calls that bring a list of steps. Each step then counts as a call.
     lists: Vec<List>,
     all: Vec<(String, String)>,
+    /// The enlarged parts of the screen that went along with the question: a place may be on one of them.
+    parts: Option<(Whole, Vec<View>)>,
     /// Steps may come as lines of plain text as well: what there is of a line, and those that are none.
     lines: bool,
     line: String,
@@ -412,7 +414,10 @@ impl Reader {
     /// More of this call has arrived.
     fn advance(&mut self, k: usize, finished: bool, on: &mut impl FnMut(ModelEv)) -> Result<()> {
         let (c, lenient) = (&mut self.calls[k], self.lenient);
-        let all = fields(&c.args);
+        let mut all = fields(&c.args);
+        if let Some((whole, views)) = &self.parts {
+            whole.read(views, &c.name, &mut all, finished);
+        }
         let f = &all.closed;
         let n = |k: &str| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32);
         // for a mark, x and y say where to write, not where the pointer has to go
@@ -427,7 +432,7 @@ impl Reader {
         }
         if !c.sent {
             let read = Action::from_fields(&c.name, f).or_else(|| lenient.then(|| Action::mended(&c.name, f))?);
-            match read.filter(|a| !lenient || *a != Action::LookCloser { part: None }) {
+            match read.filter(|a| !lenient || !matches!(a, Action::LookCloser { parts } if parts.is_empty())) {
                 // these have no fields, so only trust them once their (empty) arguments are complete
                 Some(action) if finished || !matches!(action, Action::Done | Action::LookCloser { .. } | Action::Release | Action::Remember) => {
                     c.sent = true;
@@ -933,6 +938,7 @@ impl Vision {
         // with a look before every press this one would be the second for the same thing
         let (shown, pressed) = (Whole { screen: (frame.w, frame.h), sent: whole, scale: a.scale, limit: self.limit() }, frame.clone());
         let (twice, by_words) = (self.provider.second_look && !self.provider.precise, self.provider.by_words);
+        let parts = self.case.parts.then(|| (shown, views.clone()));
         let see = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, data_url(jpeg))).collect(), ..Pictures::default() };
             let now = match cross {
@@ -979,6 +985,7 @@ impl Vision {
         };
 
         let mut reader = if self.lenient() { Reader::lenient() } else { Reader { lines: self.case.lines, ..Reader::default() } };
+        reader.parts = parts;
         let mut hold = Some(hold);
         loop {
             let next = tokio::select! {

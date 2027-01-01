@@ -327,9 +327,9 @@ impl Agent {
                     self.past_days(id, call, from, to);
                 }
             }
-            Action::LookCloser { part } => {
+            Action::LookCloser { parts } => {
                 if self.goes_to_look(p) {
-                    self.look_closer(id, call, part);
+                    self.look_closer(id, call, parts);
                     self.ask(Reason::LookCloser);
                 }
             }
@@ -691,22 +691,23 @@ impl Agent {
     }
 
     /// The model wants to read something it cannot make out.
-    pub(super) fn look_closer(&mut self, flight: u64, call: String, part: Option<[i32; 4]>) {
+    pub(super) fn look_closer(&mut self, flight: u64, call: String, parts: Vec<[i32; 4]>) {
         self.counter += 1;
-        let (id, a) = (self.counter as usize, Action::LookCloser { part });
+        let (id, a) = (self.counter as usize, Action::LookCloser { parts: parts.clone() });
         let sharp = self.flights.get(&flight).is_some_and(|f| f.known.sharp);
         let result = match () {
-            _ if self.vision.case.parts => "done, that part comes enlarged with the next screenshot",
+            _ if self.vision.case.parts => "done, what you wanted to see comes enlarged with the next screenshot",
             _ if sharp => "the last screenshot was sharp already, there is no sharper one",
             _ => "done, the next screenshot is sharp",
         };
-        self.log.ev("look_closer", json!({"id": flight, "sharp_already": sharp, "part": part}));
+        self.log.ev("look_closer", json!({"id": flight, "sharp_already": sharp, "parts": parts}));
         say!("→ {}", a.label());
         self.task.steps.push(Step { flight, call, mark: true, ..Step::plain(id, &a.describe(), "", Came::Done, result) });
-        match part {
-            Some(p) if self.vision.case.parts => self.closer = Some((flight, p)),
+        if self.vision.case.parts && !parts.is_empty() {
+            self.closer = Some((flight, parts));
+        } else {
             // the answer that has seen a sharp one is still to be counted
-            _ => self.sharp = 1 + self.cfg.model.stay_large,
+            self.sharp = 1 + self.cfg.model.stay_large;
         }
         (self.task.engaged, self.task.touched) = (true, Instant::now());
     }

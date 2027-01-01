@@ -17,7 +17,7 @@ impl Agent {
             {
                 self.log.ev("first_act", v);
             }
-            self.marking = Some(Marking { flight, why, open: None, reply: None, drew: false, only_wiped: true });
+            self.marking = Some(Marking { flight, why, open: None, reply: None, drew: false, only_replied: true, only_wiped: true });
         }
         if matches!(a, Action::Reply { near: None, .. }) {
             frame = self.store.latest().unwrap_or(frame);
@@ -92,7 +92,9 @@ impl Agent {
                 }
             }
         }
-        m.drew |= put.is_some() && effect.is_some() || effect == Some(Effect::Changed) && !matches!(a, Action::Erase { .. });
+        let drew = put.is_some() && effect.is_some() || effect == Some(Effect::Changed) && !matches!(a, Action::Erase { .. });
+        m.drew |= drew;
+        m.only_replied &= !drew || matches!(a, Action::Reply { .. });
         let (came, result) = match effect {
             None if shut => (Came::Not, "skipped: the user has closed it"),
             None => (Came::Not, "failed: it needs two different points"),
@@ -165,7 +167,7 @@ impl Agent {
             self.task.step = waits == Some(WaitFor::Step) || self.task.step && m.why.after_marks() && self.task.finished.is_none() && waits.is_none();
             self.rest();
             // whether everything can be read and is in the right place is for the model to see, also after it has corrected something
-            if m.drew && self.look.is_none() {
+            if m.drew && self.look.is_none() && !(m.only_replied && self.cfg.provider.pace == Pace::Normal) {
                 self.look = Some((Instant::now(), Reason::Review));
             }
         } else if waits == Some(WaitFor::Screen) {

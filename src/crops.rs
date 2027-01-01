@@ -1,9 +1,11 @@
 //! What DeepSeek gets to see. Its servers make every picture smaller until it fits in, so a bigger one shows no more: to show small things
 //! clearly, a part of the screen has to be sent as a picture of its own. Where to press is always said in pixels of the whole screen.
+use crate::action::{Fields, placed_on_parts};
 use crate::frame::{Frame, FrameStore, encode, resized};
 use crate::replay;
 use crate::wire::GRID;
 use anyhow::Result;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// From the calculator in DeepSeek's documentation (docs "Token Usage"): a picture is laid out in cells of 42x42 pixels and is made
@@ -84,6 +86,10 @@ pub struct View {
     /// Where to draw the ring, in pixels of the screen.
     pub ring: Option<(i32, i32)>,
     pub text: String,
+    /// The model names it by this number. 0: it has none, and stands for the whole screen.
+    pub number: i64,
+    /// What the model counts in on it.
+    pub counts: (u32, u32),
     /// Nobody asked for it: it goes along with this question only, and is left out when the conversation is told again.
     pub once: bool,
 }
@@ -126,16 +132,11 @@ impl Whole {
         let (w, h) = (area[2] - area[0], area[3] - area[1]);
         let (size, k) = (self.limit.size(w, h, ZOOM), self.k());
         let on = |v: u32, k: f64| (v as f64 * k).round() as i32;
-        let (x, y) = (on(area[0], k.0), on(area[1], k.1));
         // whoever counts in thousandths does so on every picture
-        let sides = if self.sent == GRID { GRID } else { size };
-        // for one pixel of this picture, so many of the whole one
-        let (a, b) = (w as f64 * k.0 / sides.0 as f64, h as f64 * k.1 / sides.1 as f64);
-        let text = format!(
-            "{what} It shows ({x}, {y}) to ({}, {}) of the whole screen below: the point (u, v) on it is ({x} + {a:.3} u, {y} + {b:.3} v) there. x and y in your answer always count on the whole screen. {}x{} pixels:",
-            on(area[2], k.0), on(area[3], k.1), sides.0, sides.1
-        );
-        View { area, size, ring, text, once: true }
+        let counts = if self.sent == GRID { GRID } else { size };
+        // how to work out a place on the whole screen is not said: told so, the model did it, slowly, and was further off than without
+        let text = format!("{what} It shows ({}, {}) to ({}, {}) of the whole screen below.", on(area[0], k.0), on(area[1], k.1), on(area[2], k.0), on(area[3], k.1));
+        View { area, size, ring, text, number: 0, counts, once: true }
     }
 
     /// This much around a point, or as much as there is; at the edge it is moved so that it stays on the screen.
@@ -167,7 +168,8 @@ impl Whole {
         // far below what DeepSeek makes smaller, so it need not fit its cells
         let k = (NEARER / self.scale).max(1.0);
         let side = |i: usize| ((area[i + 2] - area[i]) as f64 * k).round() as u32;
-        View { area, size: (side(0), side(1)), ring: None, text: String::new(), once: true }
+        let size = (side(0), side(1));
+        View { area, size, ring: None, text: String::new(), number: 0, counts: size, once: true }
     }
 
     /// The middle of this pixel of the picture, in pixels of the screen.
@@ -187,6 +189,47 @@ impl Whole {
         let k = self.k();
         let side = |i: usize, at: f64, size: u32, k: f64| ((v.area[i] as f64 + at * (v.area[i + 2] - v.area[i]) as f64 / size as f64) * k).round() as i32;
         (side(0, at.0, v.size.0, k.0), side(1, at.1, v.size.1, k.1))
+    }
+
+    /// Places the model has written on one of these enlarged parts, as places on the whole picture. One that is on no such part, or beside
+    /// it, is taken away: nobody can know where it is meant to be. `complete`: nothing more is to come of this call.
+    pub fn read(&self, views: &[View], name: &str, f: &mut Fields, complete: bool) {
+        if views.is_empty() && f.closed.get("on").is_none() || !placed_on_parts(name) {
+            return;
+        }
+        let number = f.closed.get("on").and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        // whoever leaves it out means the whole screen, but it may still be on its way
+        if number == Some(0) || number.is_none() && complete {
+            return;
+        }
+        let view = views.iter().find(|v| number == Some(v.number));
+        let place = |x: f64, y: f64| {
+            let v = view.filter(|v| (0.0..=v.counts.0 as f64).contains(&x) && (0.0..=v.counts.1 as f64).contains(&y))?;
+            Some(self.on_whole(v, (x * v.size.0 as f64 / v.counts.0 as f64, y * v.size.1 as f64 / v.counts.1 as f64)))
+        };
+        for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+            let (Some(a), Some(b)) = (f.closed.get(x).and_then(Value::as_f64), f.closed.get(y).and_then(Value::as_f64)) else {
+                // one of them alone cannot be worked out
+                f.closed.remove(x);
+                f.closed.remove(y);
+                continue;
+            };
+            match place(a, b) {
+                Some(at) => {
+                    f.closed.insert(x.into(), at.0.into());
+                    f.closed.insert(y.into(), at.1.into());
+                }
+                None => {
+                    f.closed.remove(x);
+                    f.closed.remove(y);
+                }
+            }
+        }
+        if let Some(Value::Array(all)) = f.closed.get_mut("points").or(f.open.as_mut().filter(|o| o.0 == "points").map(|o| &mut o.1)) {
+            for p in all {
+                *p = p.get(0).and_then(Value::as_f64).zip(p.get(1).and_then(Value::as_f64)).and_then(|(x, y)| place(x, y)).map_or(Value::Null, |(x, y)| json!([x, y]));
+            }
+        }
     }
 
     /// How a place has looked since then, in one picture that shows it as large as the screen does. Of a large part of the screen only that
@@ -233,6 +276,12 @@ impl Whole {
 }
 
 impl View {
+    /// From now on the model can say that a place is on this one.
+    pub fn numbered(&mut self, number: i64) {
+        self.number = number;
+        self.text = format!("Enlarged picture {number}. {} To point at something you see on it, write \"on\":{number} and count x and y on this picture, {}x{} pixels:", self.text, self.counts.0, self.counts.1);
+    }
+
     pub fn jpeg(&self, f: &Frame, quality: u8) -> Result<Vec<u8>> {
         let mut px = f.part(self.area, self.size)?;
         if let Some(at) = self.ring {
@@ -349,12 +398,14 @@ mod tests {
     /// Whoever says in thousandths where something is does so on a part of the screen as well.
     #[test]
     fn thousandths_on_a_part_of_the_screen() {
-        let v = Whole { sent: GRID, ..DESK }.closer([500, 500, 700, 700]);
+        let mut v = Whole { sent: GRID, ..DESK }.closer([500, 500, 700, 700]);
+        v.numbered(1);
         let on = |at: u32, all: u32| (at as f64 * 1000.0 / all as f64).round();
         assert!(v.text.contains(&format!("It shows ({}, {}) to ({}, {})", on(v.area[0], 2560), on(v.area[1], 1440), on(v.area[2], 2560), on(v.area[3], 1440))), "{}", v.text);
         assert!(v.text.ends_with("1000x1000 pixels:") && v.size != GRID, "{}", v.text);
         // its far corner is the far corner of the part
-        assert!(v.text.contains(&format!("+ {:.3} u", (v.area[2] - v.area[0]) as f64 / 2560.0)), "{}", v.text);
+        let there = placed(Whole { sent: GRID, ..DESK }, &v, (1000.0, 1000.0));
+        assert_eq!((there.0 as f64, there.1 as f64), (on(v.area[2], 2560), on(v.area[3], 1440)));
     }
 
     #[test]
@@ -378,28 +429,25 @@ mod tests {
 
     const DESK: Whole = Whole { screen: (2560, 1440), sent: (1722, 966), scale: 1.0, limit: Limit::Known };
 
-    /// Work out the point on the whole picture the way the text tells the model to.
-    fn told(v: &View, (u, n): (f64, f64)) -> (f64, f64) {
-        let sum = v.text.split(" on it is (").nth(1).unwrap().split(") there").next().unwrap();
-        let axis = |s: &str| {
-            let (from, k) = s.split_once(" + ").unwrap();
-            (from.parse::<f64>().unwrap(), k.split(' ').next().unwrap().parse::<f64>().unwrap())
-        };
-        let (x, y) = sum.split_once(", ").unwrap();
-        (axis(x).0 + axis(x).1 * u, axis(y).0 + axis(y).1 * n)
+    /// A press the model has placed on this part, as a place on the whole picture.
+    fn placed(whole: Whole, v: &View, (x, y): (f64, f64)) -> (i64, i64) {
+        let mut f = crate::action::fields(&json!({"on": v.number, "x": x, "y": y}).to_string());
+        whole.read(std::slice::from_ref(v), "click", &mut f, true);
+        (f.closed["x"].as_i64().unwrap(), f.closed["y"].as_i64().unwrap())
     }
 
     #[test]
     fn a_point_on_a_part_is_found_on_the_whole_screen() {
-        let views = [DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))];
-        for v in &views {
+        let mut views = [DESK.closer([700, 340, 900, 700]), DESK.closer([0, 0, 1722, 30]), DESK.closer([1700, 960, 1722, 966]), DESK.pressed((951, 871)), DESK.pressed((2, 1438))];
+        for (n, v) in (1..).zip(&mut views) {
+            v.numbered(n);
             let [x0, y0, x1, y1] = v.area;
             assert!(x0 < x1 && y0 < y1 && x1 <= 2560 && y1 <= 1440, "{v:?}");
-            // corners and middle: from the part by the words of the text to the whole picture, and from there to the screen as a click goes
+            // corners and middle: from the part to the whole picture, and from there to the screen as a click goes
             for (a, b) in [(0.02, 0.02), (0.5, 0.5), (0.98, 0.97)] {
                 let real = (x0 as f64 + (x1 - x0) as f64 * a, y0 as f64 + (y1 - y0) as f64 * b);
-                let on = told(v, (v.size.0 as f64 * a, v.size.1 as f64 * b));
-                let click = crate::frame::to_native(on.0.round() as i32, on.1.round() as i32, DESK.sent, DESK.screen);
+                let on = placed(DESK, v, (v.size.0 as f64 * a, v.size.1 as f64 * b));
+                let click = crate::frame::to_native(on.0 as i32, on.1 as i32, DESK.sent, DESK.screen);
                 assert!((click.0 as f64 - real.0).abs() <= 2.5 && (click.1 as f64 - real.1).abs() <= 2.5, "{real:?} became {click:?}: {}", v.text);
             }
         }

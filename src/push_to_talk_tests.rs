@@ -1102,7 +1102,7 @@ async fn a_part_of_the_screen_is_enlarged_when_it_asks_for_it() {
     assert!(at < whole && whole == t.len() - 1, "the picture to press on comes last: {t:?}");
     assert!(t[at].contains("(100, 100) to (500, 400) of the whole screen below"), "{}", t[at]);
     assert!(!news(&all[3]).iter().any(|t| t.contains("you wanted to see")), "only once");
-    assert_eq!(outputs(&all[1]).last().unwrap(), &"done, that part comes enlarged with the next screenshot");
+    assert_eq!(outputs(&all[1]).last().unwrap(), &"done, what you wanted to see comes enlarged with the next screenshot");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

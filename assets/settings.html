@@ -296,7 +296,7 @@ const tell = (what, more) => host && host.postMessage({ do: what, ...more });
 // What the program says. lang: zh, en. work, hear: whose account does the work (plan, api, deepseek, custom) and whose writes down what is said (api, deepseek, custom); "" none.
 // acc: the accounts there are: plan: { mail }, api, deepseek: { tail }; null: not connected.
 // services: the user's own ones, [{ id, name, url, host, key: there is one, tail, work, hear: the model chosen there for each, "" none yet, full: { work, hear: what the service calls it, "" where its id says it all }, after: { work, hear: null: it does nothing there, or who takes over if it is deleted, { who, id }, who "": nobody } }]. service: { work, hear: the id of the one that is used, "" none of them }.
-// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done; ear, live or letters: who of OpenAI hears the user while no key is held.
+// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done; ear, live or letters: who of OpenAI hears the user while no key is held.
 // page: the one to begin with, if there is one. talk: { mode: key | open, key: "f8", name: "F8", mic: "", mics: ["…"], looking: the microphones are still being looked for }. prefs: { lines: ["…"], most, log }: one of them may have several paragraphs; most is how long all of them together may be; log: there is something to clear.
 let state = null;
 // Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
@@ -666,8 +666,8 @@ function pick(side, x) {
   tell("pick", { side, id: x.id });
 }
 // What fast takes more of: with a plan it is not money.
-const more = (tab) => w("more-" + (owner("work", tab) || "api"));
-const speed = (tab) => state.rows.filter((r) => tab === "gpt" && r.id === "speed").map((r) => choice(r, more(tab)));
+const more = (tab) => w(owner("work", tab) === "plan" ? "more-plan" : "more-api");
+const speed = (tab) => state.rows.filter((r) => r.id === (tab === "gpt" ? "speed" : "speed-" + tab)).map((r) => choice(r, more(tab)));
 const ear = () => state.rows.filter((r) => r.id === "ear").map((r) => choice(r));
 const precise = (tab) => state.rows.filter((r) => r.id === "precise-" + tab).map(explained);
 // Those that are there, each with the model this side uses of it. A press changes to it; one that has no model for this side yet is asked for it first.

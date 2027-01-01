@@ -285,6 +285,8 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("work", _) => use_it(Who::named(value)?),
         ("hear", _) => hear_with(Some(Who::named(value).filter(|w| w.ear().is_some())?)),
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
+        (SPEED_DEEPSEEK, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::DeepSeek)), "speed", value),
+        (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
         (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
         (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
@@ -317,6 +319,9 @@ fn try_fast_again(cfg: &Config) {
     }
 }
 
+/// How fast the others are. For them that is no tier of their own but how often they are asked.
+const SPEED_DEEPSEEK: &str = "speed-deepseek";
+const SPEED_CUSTOM: &str = "speed-custom";
 /// The switches of the others for a look at every place before it is pressed. GPT has none.
 const PRECISE_DEEPSEEK: &str = "precise-deepseek";
 const PRECISE_CUSTOM: &str = "precise-custom";
@@ -391,7 +396,8 @@ impl Accounts {
         let tier = cfg.named(gpt(&cfg)).map(|p| p.tier).unwrap_or_default();
         // what was chosen stays in the settings; shown is the speed there really is, and why it is another one
         let why = without_fast(&cfg).filter(|_| is_fast(&tier));
-        let mut speed = gives("speed", "speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]);
+        let paces = |id: &str, value: &str| gives(id, "speed", value, [["normal", "normal"], ["fast", "quick"]]);
+        let mut speed = paces("speed", if is_fast(&tier) && why.is_none() { "fast" } else { "normal" });
         speed["why"] = why.unwrap_or("").into();
         let precise = |id: &str, api: Api| gives(id, "precise", if cfg.precise(used_as(&cfg, api), api) { "on" } else { "off" }, [["off", "off"], ["on", "on"]]);
         let rows = [
@@ -400,6 +406,8 @@ impl Accounts {
             precise(PRECISE_DEEPSEEK, Api::DeepSeek),
             precise(PRECISE_CUSTOM, Api::Custom),
             gives(EAR, EAR, if cfg.live.model.trim().is_empty() { "letters" } else { "live" }, [["live", "live"], ["letters", "letters"]]),
+            paces(SPEED_DEEPSEEK, cfg.pace(used_as(&cfg, Api::DeepSeek), Api::DeepSeek).name()),
+            paces(SPEED_CUSTOM, cfg.pace(used_as(&cfg, Api::Custom), Api::Custom).name()),
         ];
         let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
@@ -703,8 +711,15 @@ mod tests {
         a.set("speed", "normal").unwrap();
         assert_eq!(speed(&a), ("normal".into(), String::new()), "nobody asks for it");
         a.write(vec![("provider.openai".into(), "auth", text("api_key")), ("provider.openai".into(), "tier", text(FAST)), ("provider.openai".into(), "model", text("gpt-6.1-terra"))]).unwrap();
-        // nobody else has such a tier
-        assert!(["speed-deepseek", "speed-custom"].iter().all(|id| a.set(id, "fast").is_err()));
+        // the others have no such tier. How often they are asked is chosen for each of them
+        let paces = |a: &Accounts| { let s = a.state(&[]); [5, 6].map(|i| format!("{} {}", s["rows"][i]["id"].as_str().unwrap(), s["rows"][i]["value"].as_str().unwrap())) };
+        assert_eq!(paces(&a), ["speed-deepseek fast", "speed-custom normal"]);
+        a.set("speed-deepseek", "normal").unwrap();
+        a.set("speed-custom", "fast").unwrap();
+        assert_eq!(paces(&a), ["speed-deepseek normal", "speed-custom fast"]);
+        assert!(a.config().provider.tier == FAST && a.config().afresh() && a.set("speed-custom", "x").is_err(), "GPT stays as it is");
+        a.set("speed-deepseek", "fast").unwrap();
+        a.set("speed-custom", "normal").unwrap();
         // a look before every press: off until somebody wants it, each for itself, and GPT has none
         let precise = |a: &Accounts| {
             let s = a.state(&[]);

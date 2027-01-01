@@ -196,8 +196,14 @@ mod tests {
         }
 
         fn home(&self, name: &str) -> Home {
-            std::fs::create_dir_all(self.0.join(name)).unwrap();
-            Home(self.0.join(name))
+            let mut dir = self.0.clone();
+            // Keep every ancestor searched by `beside` inside this fixture.
+            for _ in 1..UP {
+                dir.push("installations");
+            }
+            let dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Home(dir)
         }
 
         fn safe(&self) -> Safe {
@@ -280,6 +286,19 @@ mod tests {
         assert!(!new.0.join(".env").exists(), "it lies nowhere where others can read it");
         // the old one still works as it did
         is_as_before(&old);
+    }
+
+    #[test]
+    fn a_test_installation_does_not_migrate_from_a_neighboring_fixture() {
+        let neighbor = Place::new("outside-search");
+        let foreign = Home(neighbor.0.join("sayhand-old"));
+        used(&foreign);
+
+        let p = Place::new("inside-search");
+        let new = p.home("sayhand-new");
+        p.begin(&new);
+
+        assert_eq!(cfg(&new).hotkeys.talk, Config::delivered().hotkeys.talk);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub fn memory((w, h): (u32, u32)) -> ([f64; 2], f64) {
 pub struct Still {
     pub at: Instant,
     pub jpeg: Arc<[u8]>,
+    pub size: (u32, u32),
+    pub quality: u8,
     /// Where it differs from the one before: squares of the screen, and in how many pixels of each.
     pub changed: Arc<[(usize, u32)]>,
 }
@@ -75,12 +77,13 @@ impl Film {
         if changed.as_ref().is_some_and(|c| c.iter().map(|c| c.1).sum::<u32>() <= WORTH) {
             return;
         }
-        let Ok(jpeg) = frame.jpeg_in(QUALITY, (frame.w, frame.h)) else { return };
+        let size = (frame.w, frame.h);
+        let Ok(jpeg) = frame.jpeg_in(QUALITY, size) else { return };
         let mut kept = self.kept.lock().unwrap();
         if changed.is_none() {
             *kept = Kept::default();
         }
-        kept.add(Still { at: frame.at, jpeg: jpeg.into(), changed: changed.unwrap_or_default().into() });
+        kept.add(Still { at: frame.at, jpeg: jpeg.into(), size, quality: QUALITY, changed: changed.unwrap_or_default().into() });
         kept.newest = Some(frame);
         kept.forget(self.reach, Instant::now(), BYTES);
     }
@@ -158,7 +161,7 @@ mod tests {
     fn kept(at: &[u64]) -> (Kept, Instant) {
         let (mut k, t0) = (Kept::default(), Instant::now());
         for (i, s) in at.iter().enumerate() {
-            k.add(Still { at: t0 + Duration::from_secs(*s), jpeg: [0; 100].into(), changed: [(i, 1)].into() });
+            k.add(Still { at: t0 + Duration::from_secs(*s), jpeg: [0; 100].into(), size: (640, 480), quality: QUALITY, changed: [(i, 1)].into() });
         }
         (k, t0)
     }

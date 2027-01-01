@@ -953,7 +953,7 @@ impl Vision {
             };
             see.now = Some(data_url(&now));
             see.views = views.into_iter().map(|v| v.jpeg(&frame, quality).map(|j| (v, data_url(&j)))).collect::<Result<_>>()?;
-            let film = film.map(|f| f.pictures(quality)).transpose()?.unwrap_or_default();
+            let film = film.as_ref().map(|f| f.pictures(quality)).transpose()?.unwrap_or_default();
             see.film = film.into_iter().map(|(text, jpeg)| (text, jpeg.map(|j| data_url(&j)))).collect();
             anyhow::Ok(see)
         })

@@ -253,7 +253,7 @@ impl Agent {
             self.task.steps.push(Step { theirs: Some(vec![]), ..Step::plain(id, what, "", Came::Other, "the screen may be different now") });
             self.log.ev("takeover", json!({"what": format!("{touch:?}"), "at": did.and_then(|d| d.1)}));
             let how = if matches!(self.hearing, Hearing::Held(_)) { format!("{}继续", self.how_to_talk()) } else { "说话继续".into() };
-            let alone = self.pause().map_or(String::new(), |p| format!("停手 {} 秒后接着做，或", p.as_secs_f64()));
+            let alone = self.goes_on_after().map_or(String::new(), |d| format!("停手 {} 秒后接着做，或", d.as_secs_f64()));
             say!("‖ 已暂停（{touch}），{alone}{how}");
         }
         if self.paused.is_some() && let Some(d) = did && let Some(s) = self.task.steps.iter_mut().rfind(|s| s.theirs.is_some()) {

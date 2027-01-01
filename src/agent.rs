@@ -1492,7 +1492,7 @@ impl Agent {
     /// It is our turn, or the user is to do a step that belongs to it.
     fn at_work(&self) -> bool {
         let t = &self.task;
-        (!t.resting || t.waiting.is_some() || t.step) && (self.paused.is_none() || self.pause().is_some())
+        (!t.resting || t.waiting.is_some() || t.step) && (self.paused.is_none() || self.goes_on_after().is_some())
     }
 
     /// The model has taken the task up.
@@ -1940,7 +1940,7 @@ impl Agent {
 
     /// How long the user has to keep still before it goes on by itself; None: it waits for their words. Whoever takes over again and again
     /// has something of their own to do, so it takes longer every time.
-    fn pause(&self) -> Option<Duration> {
+    fn goes_on_after(&self) -> Option<Duration> {
         let s = self.cfg.session.go_on_s;
         (s > 0.0).then(|| Duration::from_secs_f64(s) * (1 << self.task.taken.saturating_sub(1).min(3)))
     }
@@ -1951,7 +1951,7 @@ impl Agent {
         if self.paused.is_some() && (self.drags)() {
             self.touch = Instant::now();
         }
-        let still = self.paused.is_some() && self.pause().is_some_and(|p| self.touch.elapsed() >= p);
+        let still = self.paused.is_some() && self.goes_on_after().is_some_and(|d| self.touch.elapsed() >= d);
         // whoever is speaking may be saying that it is over
         let speaks = crate::type_box::is_open() || self.listening() || quiet < self.cfg.live.pause();
         if !still || speaks || self.acting.is_some() || self.confirm.is_some() || self.session.as_ref().is_none_or(|s| !s.up) {

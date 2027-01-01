@@ -309,6 +309,7 @@ impl Agent {
         let front = self.foreground();
         if self.acting.is_none() && self.flights.values().any(|f| !f.got && f.basis.foreground != front) {
             self.log.ev("picture_outdated", json!({}));
+            let old = self.flights.values().map(|f| &f.basis.frame).max_by_key(|f| f.at).cloned();
             let looks = self.flights.values().find(|f| f.looks()).map(|f| f.why);
             self.drop_for(overtaken::WINDOW, |_| true);
             if let Some(why) = looks {
@@ -316,9 +317,11 @@ impl Agent {
                 return true;
             }
             let (store, tx, task) = (self.store.clone(), self.tx.clone(), self.task.id);
-            let q = Duration::from_millis(self.cfg.screen.quiet_ms);
-            // the window of a program that is just starting is there before anything is painted in it
-            let first = if self.task.steps.iter().any(|s| s.behind.is_some()) { q.max(Duration::from_millis(self.cfg.screen.first_change_ms)) } else { q };
+            let [q, late] = [self.cfg.screen.quiet_ms, self.cfg.screen.first_change_ms].map(Duration::from_millis);
+            // the window is often known to be there before there is a picture of it, and in one that is just starting nothing is painted yet
+            let starting = self.task.steps.iter().any(|s| s.behind.is_some());
+            let new = old.zip(self.store.latest()).is_some_and(|(o, l)| self.store.differs(&o, &l, now));
+            let first = if new && !starting { q } else { q + late };
             std::thread::spawn(move || {
                 store.settle(Instant::now() - q, Settle { first, quiet: q, max: q * 6 }, || false);
                 let _ = tx.send(Ev::ScreenWaited(task));

@@ -420,3 +420,41 @@ async fn the_fast_tier_is_found_again_when_the_account_has_got_it() {
     let all = all_of(&mut asked);
     assert!(all.len() == 1 && tiers(&all) == [fast()] && all[0]["previous_response_id"].is_null(), "{}", r.written());
 }
+
+/// It is often known that another window is in front before there is a picture of it. Asked at once, the old picture would go out once more.
+#[tokio::test]
+async fn another_window_is_asked_about_with_a_picture_of_it() {
+    // so many milliseconds after the news the picture is there; None: never, as with a window that nobody can see
+    for (name, comes) in [("late", Some(120)), ("before", Some(0)), ("never", None)] {
+        let mut r = rig(&format!("another-window-{name}"));
+        let screen = &r.a.cfg.screen;
+        let (quiet, late) = (Duration::from_millis(screen.quiet_ms), Duration::from_millis(screen.first_change_ms));
+        r.hear("点一下确定");
+        let id = r.flight();
+        if comes == Some(0) {
+            r.a.store.push(flat(1920, 1080, 90));
+            std::thread::sleep(quiet + Duration::from_millis(30));
+        }
+        r.a.flights.get_mut(&id).unwrap().basis.foreground = 1;
+        let t0 = Instant::now();
+        r.a.on_tick();
+        assert!(r.a.flights.is_empty());
+        if let Some(ms @ 1..) = comes {
+            std::thread::sleep(Duration::from_millis(ms));
+            r.a.store.push(flat(1920, 1080, 90));
+        }
+        while r.a.flights.is_empty() {
+            let e = tokio::time::timeout(Duration::from_secs(5), r._ev.recv()).await.expect("it is asked again").unwrap();
+            if matches!(e, Ev::ScreenWaited(_)) {
+                r.a.on(e);
+            }
+        }
+        let (took, shade) = (t0.elapsed(), r.a.flights.values().next().unwrap().basis.frame.bgra[0]);
+        assert_eq!((r.asked(), shade), (Some("screen"), if comes.is_some() { 90 } else { 200 }), "{name}");
+        match name {
+            "before" => assert!(took < late, "what is there already is not waited for: {took:?}"),
+            "late" => assert!(took >= Duration::from_millis(120) + quiet, "until it stands still: {took:?}"),
+            _ => assert!(took >= late && took < late * 3, "not for long: {took:?}"),
+        }
+    }
+}

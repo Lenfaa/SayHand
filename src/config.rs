@@ -211,6 +211,8 @@ lines!(ProviderLines {
     speed: Pace,
     small_height: u32,
     halves: bool,
+    quarters: bool,
+    by_words: bool,
     show_press: bool,
     second_look: bool,
     second_look_times: usize,
@@ -254,6 +256,11 @@ pub struct Provider {
     pub small_height: u32,
     /// Both halves of the screen go along with every picture, larger.
     pub halves: bool,
+    /// Four parts of the screen that overlap go along with every picture, as clear as the screen is, and a press may be told on one of them.
+    /// Not where the whole picture is as clear. Never with OpenAI.
+    pub quarters: bool,
+    /// The model writes down the words that stand on what it presses, and the press is put right by them, see `by_words`. Never with OpenAI.
+    pub by_words: bool,
     /// After a click that changed nothing on the screen, the place goes along with the next picture, enlarged.
     pub show_press: bool,
     /// Before something small is pressed, the place is looked at once more, enlarged. Never with OpenAI, which is not asked what is small.
@@ -299,16 +306,16 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, quarters: false, by_words: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, quarters: false, by_words: true, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             // where it is and what it is called has to be entered
             Api::Custom => Self {
-                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
+                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, quarters: false, by_words: true, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
                 url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
         }
@@ -636,6 +643,8 @@ impl Config {
             pace,
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
+            quarters: l.quarters.unwrap_or(base.quarters) && api != Api::OpenAi,
+            by_words: l.by_words.unwrap_or(base.by_words) && api != Api::OpenAi,
             show_press: l.show_press.unwrap_or(base.show_press),
             second_look: l.second_look.unwrap_or(base.second_look) && api != Api::OpenAi,
             second_look_times: l.second_look_times.unwrap_or(base.second_look_times),
@@ -1063,6 +1072,9 @@ mod tests {
         for (name, can) in [(OPENAI, false), (DEEPSEEK, true), (CUSTOM, true)] {
             let c = read(&format!("[provider.{name}]\nprecise = true")).unwrap();
             assert!(!Provider::of(Api::named(name).unwrap()).precise && c.named(name).unwrap().precise == can, "{name}");
+            // the words on the screen count unless the user does not want it, the four parts only if he does; OpenAI knows neither
+            let of = |text: &str| read(&format!("[provider.{name}]\n{text}")).unwrap().named(name).map(|p| (p.by_words, p.quarters)).unwrap();
+            assert_eq!([of(""), of("by_words = false"), of("by_words = true\nquarters = true")], [(can, false), (false, false), (can, can)], "{name}");
         }
         let c = read(&format!("{calm}\ntwice = true\nplain_after_ms = 3000\n[live]\nask_every_ms = 1500")).unwrap();
         assert_eq!((c.provider.twice, c.provider.plain_after_ms, c.live.ask_every_ms, c.model.max_parallel), (true, 3000, 1500, 1), "what is written down wins");

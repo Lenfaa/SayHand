@@ -1,6 +1,7 @@
 //! Requests to the model: what is new and a screenshot in, streamed function calls out. They go on one from the other over the
 //! connection of `conversation.rs`. Without it every request stands for itself and brings along all that is known.
 use crate::afterwards::{Over, note, writer};
+use crate::by_words;
 use crate::action::{ACT, Action, Fields, WATCH, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, second_look_tools, steps, tools, wish_tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
@@ -59,6 +60,8 @@ pub enum ModelEv {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub what: String,
+    /// The words that stand on it. Empty: it has none, or none were asked for.
+    pub words: String,
     /// So small that it may well miss it at the first look.
     pub small: bool,
     /// The second look has said clearly that nothing of the kind is at that place.
@@ -70,7 +73,8 @@ impl Target {
         let what = f.closed.get("target").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty())?;
         // the last two only have it when every press is checked
         let presses = ["click", "double_click", "right_click", "drag", "hold"].contains(&name);
-        presses.then(|| Self { what: what.into(), gone: false, small: f.closed.get("small").and_then(Value::as_bool).unwrap_or(false) })
+        let words = f.closed.get("text").and_then(Value::as_str).filter(|_| name != "drag").unwrap_or_default();
+        presses.then(|| Self { what: what.into(), words: words.trim().into(), gone: false, small: f.closed.get("small").and_then(Value::as_bool).unwrap_or(false) })
     }
 }
 
@@ -155,7 +159,7 @@ const AGREE: i32 = 6;
 type Later = FuturesOrdered<BoxFuture<'static, ModelEv>>;
 /// While a second look goes on, so often it is said that more of the answer is to come. Otherwise its steps count as all there are.
 const BEAT: Duration = Duration::from_millis(150);
-/// What came of the second looks, for the log.
+/// What came of the second looks, or of the words on the screen, for the log.
 type Looked = Arc<std::sync::Mutex<Vec<Value>>>;
 
 /// Rules and functions as sent with every request, for inspection.
@@ -254,6 +258,8 @@ pub struct Reader {
     lenient: bool,
     /// Something could not be read, and what follows would rely on it.
     broken: bool,
+    /// The four parts of the screen that went along, if they did, and the whole picture they are parts of.
+    quarters: Option<(Whole, Vec<View>)>,
     calls: Vec<Call>,
     /// Calls that bring a list of steps. Each step then counts as a call.
     lists: Vec<List>,
@@ -366,7 +372,10 @@ impl Reader {
     /// More of this call has arrived.
     fn advance(&mut self, k: usize, finished: bool, on: &mut impl FnMut(ModelEv)) -> Result<()> {
         let (c, lenient) = (&mut self.calls[k], self.lenient);
-        let all = fields(&c.args);
+        let mut all = fields(&c.args);
+        if let Some((whole, parts)) = &self.quarters {
+            on_whole(&mut all, whole, parts);
+        }
         let f = &all.closed;
         let n = |k: &str| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32);
         // for a mark, x and y say where to write, not where the pointer has to go
@@ -406,6 +415,19 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+/// A place told on one of the four parts, now where it is on the whole picture.
+fn on_whole(all: &mut Fields, whole: &Whole, parts: &[View]) {
+    let n = |k: &str| all.closed.get(k).and_then(Value::as_f64);
+    let part = n("picture").and_then(|p| parts.iter().find(|v| v.quarter == Some(p as usize)));
+    if let (Some(part), Some(x), Some(y)) = (part, n("x"), n("y")) {
+        // whoever counts in thousandths does so on every picture
+        let k = |i: u32, side: u32| if whole.sent == GRID { side as f64 / i as f64 } else { 1.0 };
+        let (x, y) = whole.on_whole(part, (x * k(GRID.0, part.size.0), y * k(GRID.1, part.size.1)));
+        all.closed.insert("x".into(), json!(x));
+        all.closed.insert("y".into(), json!(y));
     }
 }
 
@@ -469,6 +491,9 @@ impl Vision {
 
     /// Open the TLS connection ahead of the first request.
     pub async fn warm(&self) {
+        if self.provider.by_words {
+            tokio::task::spawn_blocking(by_words::ready);
+        }
         if let Some(s) = self.service() {
             return s.warm(&self.http).await;
         }
@@ -560,14 +585,16 @@ impl Vision {
         for (id, url) in &see.back {
             content.extend(picture(format!("Earlier screen {id}, only to look at:"), url));
         }
-        for (view, url) in &see.views {
-            content.extend(picture(view.text.clone(), url).map(|mut part| {
+        let shown = |(view, url): &(View, String)| {
+            picture(view.text.clone(), url).map(|mut part| {
                 if view.once {
                     part[ONCE] = json!(true);
                 }
                 part
-            }));
-        }
+            })
+        };
+        let (quarters, views): (Vec<_>, Vec<_>) = see.views.iter().partition(|v| v.0.quarter.is_some());
+        content.extend(views.into_iter().flat_map(shown));
         if let Some((text, url)) = &see.film {
             content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
                 part[ONCE] = json!(true);
@@ -578,6 +605,8 @@ impl Vision {
         if let Some(url) = &see.now {
             content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
         }
+        // its parts come after it: they are left out the next time, and what stands before them is remembered by the other side
+        content.extend(quarters.into_iter().flat_map(shown));
         input.push(json!({"role": "user", "content": content}));
         set("instructions", json!(self.prompts.main(self.case)));
         set("tools", tools(&self.prompts, self.case));
@@ -786,6 +815,29 @@ impl Vision {
         Ok(Some(places.pixel(on("x", across).zip(on("y", down)).context("no clear answer")?, (w, h))))
     }
 
+    /// The same step, but on the words that stand on its target, if they are close to the place; and with a second look, if there is to be one.
+    async fn press_on(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, target: Target, holds: Option<Vec<Hold>>, looked: Looked, read: Looked) -> ModelEv {
+        let action = match action.point() {
+            Some(at) if self.provider.by_words && !target.words.is_empty() => {
+                let (f, t, t0) = (frame.clone(), target.clone(), Instant::now());
+                let reading = tokio::task::spawn_blocking(move || by_words::put_right(&f, whole.on_screen(at), &t.words, &t.what, whole.scale));
+                let (to, why) = match tokio::time::timeout(by_words::PATIENCE, reading).await {
+                    Ok(Ok((_, why, _))) if why != "moved" => (at, why),
+                    Ok(Ok((to, why, _))) => (whole.on_picture(to), why),
+                    Ok(Err(_)) => (at, "failed"),
+                    Err(_) => (at, "too_slow"),
+                };
+                read.lock().unwrap().push(json!({"why": why, "moved": [to.0 - at.0, to.1 - at.1], "ms": t0.elapsed().as_millis() as u64}));
+                action.moved_to(to)
+            }
+            _ => action,
+        };
+        match holds {
+            Some(holds) => self.look_twice(whole, frame, action, call, target, holds, looked).await,
+            None => ModelEv::Call { action, call, target: Some(target) },
+        }
+    }
+
     /// The same step, but at the place where a second look finds its target.
     async fn look_twice(self, whole: Whole, frame: Arc<Frame>, action: Action, call: String, mut target: Target, holds: Vec<Hold>, looked: Looked) -> ModelEv {
         let at = action.point().unwrap_or_default();
@@ -863,8 +915,8 @@ impl Vision {
     }
 
     async fn run(&self, a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv)) -> Result<()> {
-        let (mut later, looked) = (Later::new(), Looked::default());
-        let mut end = self.read(a, hold, size, on, &mut later, &looked).await;
+        let (mut later, looked, words) = (Later::new(), Looked::default(), Looked::default());
+        let mut end = self.read(a, hold, size, on, &mut later, &looked, &words).await;
         // whatever became of the rest, what is there of it counts
         while !later.is_empty() {
             tokio::select! {
@@ -872,18 +924,20 @@ impl Vision {
                 () = tokio::time::sleep(BEAT) => on(*size, ModelEv::Coming),
             }
         }
-        let looked = std::mem::take(&mut *looked.lock().unwrap());
-        if let Ok(ModelEv::End { usage, .. }) = &mut end
-            && !looked.is_empty()
-        {
-            usage["second_looks"] = json!(looked);
+        for (name, found) in [("second_looks", looked), ("by_words", words)] {
+            let found = std::mem::take(&mut *found.lock().unwrap());
+            if let Ok(ModelEv::End { usage, .. }) = &mut end
+                && !found.is_empty()
+            {
+                usage[name] = json!(found);
+            }
         }
         on(*size, end?);
         Ok(())
     }
 
     /// Reads one answer and gives back its end.
-    async fn read(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv), later: &mut Later, looked: &Looked) -> Result<ModelEv> {
+    async fn read(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv), later: &mut Later, looked: &Looked, words: &Looked) -> Result<ModelEv> {
         let mut row = Row::default();
         let t0 = Instant::now();
         let (quality, frame, cross, back, views, film) = (self.quality, a.frame.clone(), a.cross, std::mem::take(&mut a.back), std::mem::take(&mut a.views), a.film.take());
@@ -895,7 +949,9 @@ impl Vision {
         // what a service of the user's own takes for a question nobody knows, so there it is up to the model to say what is small
         let (times, rows) = (self.provider.second_look_times, self.provider.api == Api::DeepSeek);
         // with a look before every press this one would be the second for the same thing
-        let twice = frame.clone().filter(|_| self.provider.second_look && !self.provider.precise).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale, limit: self.limit() }, f));
+        let seen = frame.clone().map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale, limit: self.limit() }, f));
+        let (twice, by_words) = (self.provider.second_look && !self.provider.precise, self.provider.by_words);
+        let quarters: Vec<_> = views.iter().filter(|v| v.quarter.is_some()).cloned().collect();
         let see = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {
@@ -944,6 +1000,7 @@ impl Vision {
         };
 
         let mut reader = if self.lenient() { Reader::lenient() } else { Reader::default() };
+        reader.quarters = seen.as_ref().map(|s| s.0).filter(|_| !quarters.is_empty()).map(|w| (w, quarters));
         let mut hold = Some(hold);
         loop {
             let next = tokio::select! {
@@ -1022,11 +1079,11 @@ impl Vision {
                             ModelEv::Call { action, target: Some(t), .. } => t.small | (rows && row.close(action.point(), size.0)) | in_menu_bar(&t.what),
                             _ => false,
                         };
-                        match (e, twice.as_ref().filter(|_| small)) {
-                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..times).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
-                            {
-                                later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
+                        let once_more = |hold: &Hold| (0..times).filter_map(|_| hold.another(&self.provider.model, "", 0)).collect::<Vec<_>>();
+                        let holds = hold.as_ref().filter(|_| small && twice && seen.is_some()).map(once_more).filter(|h| !h.is_empty());
+                        match (e, &seen) {
+                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f))) if holds.is_some() || by_words && !t.words.is_empty() && action.point().is_some() => {
+                                later.push_back(Box::pin(self.clone().press_on(*whole, f.clone(), action, call, t, holds, looked.clone(), words.clone())));
                             }
                             // the pointer is on its way to the step before
                             (ModelEv::Aim { .. }, _) if !later.is_empty() => {}

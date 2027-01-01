@@ -2344,7 +2344,7 @@ impl Agent {
     }
 
     /// Parts of the screen that go along enlarged: what the model wanted to see, the place it has pressed without anything happening there,
-    /// and the halves if the user wants them.
+    /// and the halves or the four parts if the user wants them.
     fn views(&self, frame: &Frame, sent: (u32, u32)) -> Vec<crops::View> {
         if !self.vision.case.parts {
             return vec![];
@@ -2360,6 +2360,9 @@ impl Agent {
         let last = self.task.steps.iter().rfind(|s| !s.mark).filter(|s| s.unmoved && self.head.as_ref().is_none_or(|h| h.flight == s.flight));
         let at = last.and_then(|s| s.point).map(|(x, y)| (x - frame.x, y - frame.y)).filter(|&(x, y)| x >= 0 && y >= 0 && x < frame.w as i32 && y < frame.h as i32);
         views.extend(at.filter(|_| b.show_press).map(|p| whole.pressed(p)));
+        if b.quarters {
+            views.extend(whole.quarters());
+        }
         views
     }
 

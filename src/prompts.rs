@@ -29,6 +29,9 @@ const SETTINGS_TEXT: &str = include_str!("../defaults/settings.toml");
 const SMALL: &str = "small_image";
 const TWICE: &str = "second_look";
 const PRECISE: &str = "precise";
+const WORDS: &str = "words";
+const NO_WORDS: &str = "no_words";
+const QUARTERS: &str = "quarters";
 const AHEAD: &str = "ahead";
 const FILM: &str = "film";
 const ASK_FIRST: &str = "ask_first";
@@ -67,6 +70,10 @@ pub struct Case {
     pub twice: bool,
     /// It gets one before every press.
     pub precise: bool,
+    /// It writes down the words that stand on what it presses.
+    pub words: bool,
+    /// Four clear parts of the screen may go along, and a press may be told on one of them.
+    pub quarters: bool,
     /// The user wants to be asked before what cannot be undone.
     pub ask_first: bool,
     /// This program runs as administrator.
@@ -202,7 +209,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG])?,
+            main: prompt(provider, own, "system.md", &[SMALL, TWICE, PRECISE, WORDS, NO_WORDS, QUARTERS, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, AHEAD, FILM, OPEN_TASK, NO_OPEN_TASK, MEMORY, CHINESE, ENGLISH, WIPE_ALONG])?,
             quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
             watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
             listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
@@ -214,7 +221,7 @@ impl Prompts {
 
     pub fn main(&self, c: Case) -> String {
         let open = c.open_task && !c.whole;
-        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)])
+        pick(&self.main, &[(SMALL, c.small), (TWICE, c.twice), (PRECISE, c.precise), (WORDS, c.words), (NO_WORDS, !c.words), (QUARTERS, c.quarters), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (AHEAD, c.whole && c.ahead), (FILM, c.film), (OPEN_TASK, open), (NO_OPEN_TASK, !open), (MEMORY, c.memory), (CHINESE, !c.english), (ENGLISH, c.english), (WIPE_ALONG, c.wipe_step)])
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -368,7 +375,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true };
+    const ALL: Case = Case { screens: true, small: true, parts: false, twice: false, precise: false, words: false, quarters: false, ask_first: true, elevated: false, whole: false, ahead: false, film: false, open_task: false, memory: true, records: true, english: false, short_wait: false, wipe_step: true };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("sayhand-{name}-{}", std::process::id()));

@@ -369,7 +369,7 @@ async fn a_press_that_may_have_missed_is_marked_for_the_model() {
 #[tokio::test]
 async fn the_mark_is_where_the_press_went_and_only_right_after_it() {
     let mut r = at_own("cross-at");
-    let small = |small: bool| Some(Pressed { what: "任务栏上的图标".into(), small, gone: false });
+    let small = |small: bool| Some(Pressed { what: "任务栏上的图标".into(), words: String::new(), small, gone: false });
     let press = |r: &mut Rig, y: i32, sm: bool, changed: bool| {
         r.type_in("切过去");
         let id = r.flight();
@@ -401,6 +401,93 @@ async fn a_word_in_a_menu_bar_is_looked_at_once_more_too() {
         r.type_in("点一下");
         assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, [if twice { "click(1008, 540)" } else { "click(960, 540)" }], "{what}");
     }
+}
+
+/// A click on something with these words on it.
+fn on_words(what: &str, text: &str, small: bool, (x, y): (i32, i32)) -> Reply {
+    calls(&[("act", json!({"steps": [{"do": "click", "target": what, "text": text, "small": small, "x": x, "y": y}]}))])
+}
+
+/// The screen shows a menu bar at its upper left corner: 文件 编辑 视图 插入 格式 工具, and 启动 twice, one above the other.
+fn with_a_menu(r: &mut Rig) {
+    let bar = Frame::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/menu.png")).unwrap();
+    let mut f = flat(1920, 1080, 243);
+    for y in 0..bar.h as usize {
+        let row = bar.w as usize * 4;
+        f.bgra[y * 1920 * 4..][..row].copy_from_slice(&bar.bgra[y * row..][..row]);
+    }
+    r.a.store.push(f);
+}
+
+/// The model reads well and points badly, so what is pressed are the words, if they are near.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_click_goes_to_the_words_it_is_after() {
+    if !crate::by_words::ready() {
+        return println!("this Windows has no text reader");
+    }
+    // in thousandths: (72, 30) is (138, 32) on the screen, between 编辑 with its middle at 96 and 视图 at 158
+    for (name, what, text, at, to) in [
+        ("beside", "顶上那排里的编辑", "编辑", (72, 30), Some((96, 32))),
+        ("on", "顶上那排里的视图", "视图", (84, 30), None),
+        ("icon", "软盘图标", "", (72, 30), None),
+        ("other", "顶上那排里的帮助", "帮助", (72, 30), None),
+        ("alike", "启动", "启动", (300, 40), None),
+        ("arrow", "编辑旁边的小箭头", "编辑", (72, 30), None),
+    ] {
+        let mut r = held(&format!("own-words-{name}"), None);
+        with_a_menu(&mut r);
+        let asked = own(&mut r, Places::Thousandths, vec![on_words(what, text, false, at), done()], says("")).await;
+        assert!(r.a.cfg.provider.by_words && !r.a.cfg.provider.quarters, "without having to ask for it");
+        r.type_in("点一下");
+        let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+        let (x, y) = did[0].trim_start_matches("click(").trim_end_matches(')').split_once(", ").map(|(x, y)| (x.parse::<i32>().unwrap(), y.parse::<i32>().unwrap())).unwrap();
+        let there = to.unwrap_or_else(|| crate::frame::to_native(at.0, at.1, (1000, 1000), (1920, 1080)));
+        assert!(did.len() == 1 && (x - there.0).abs() <= 4 && (y - there.1).abs() <= 5, "{name}: {did:?} instead of {there:?}");
+        assert_eq!(questions(&asked).len(), 2, "nobody is asked for that");
+        let log = r.written();
+        assert!(log.contains("\"by_words\":[") != text.is_empty() && !log.contains("\"why\":\"moved\"") == to.is_none(), "{name}: {log}");
+    }
+}
+
+/// The words first, and only then the enlarged look, around the place where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_look_is_at_the_words() {
+    if !crate::by_words::ready() {
+        return println!("this Windows has no text reader");
+    }
+    let mut r = held("own-words-twice", None);
+    with_a_menu(&mut r);
+    // no clear answer: then the place it was asked about counts
+    let asked = own(&mut r, Places::Thousandths, vec![on_words("编辑", "编辑", true, (72, 30)), calls(&[("point", json!({"x": 6000, "y": 500}))]), done()], says("")).await;
+    r.type_in("点一下");
+    let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+    assert!(did.len() == 1 && did[0].starts_with("click(9"), "{did:?}");
+    assert_eq!(questions(&asked).len(), 3);
+}
+
+/// Four clear parts go along if the user wants them, a place may be told on one of them, and they are not told again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_place_may_be_told_on_one_of_the_four_parts() {
+    let mut r = held("own-four", None);
+    let click = |picture: i32, x: i32, y: i32| calls(&[("act", json!({"steps": [{"do": "click", "target": "小图标", "text": "", "small": false, "picture": picture, "x": x, "y": y}]}))]);
+    let sent = crate::crops::for_anybody(1920, 1080, 1.0);
+    let part = crate::crops::Whole { screen: (1920, 1080), sent, scale: 1.0, limit: crate::crops::Limit::Anybody }.quarters().remove(3);
+    let asked = own(&mut r, Places::Pixels, vec![click(4, 500, 300), click(0, 100, 100), done()], says("")).await;
+    let v = Arc::get_mut(&mut r.a.vision).unwrap();
+    (v.provider.quarters, r.a.cfg.provider.quarters) = (true, true);
+    r.type_in("点右下角的小图标");
+    let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+    let whole = crate::frame::to_native(100, 100, sent, (1920, 1080));
+    let first: Vec<i32> = did[0].trim_start_matches("click(").trim_end_matches(')').split(", ").map(|n| n.parse().unwrap()).collect();
+    let there = [part.area[0] as i32 + 500, part.area[1] as i32 + 300];
+    assert!(there[0] > 1300 && (first[0] - there[0]).abs() <= 2 && (first[1] - there[1]).abs() <= 2, "{did:?} instead of {there:?}");
+    assert_eq!(did[1], format!("click({}, {})", whole.0, whole.1));
+    let q = looking(&asked);
+    let pictures = |q: &Value| q["messages"].to_string().matches("data:image/jpeg;base64,").count();
+    assert_eq!([pictures(&q[0]), pictures(&q[1])], [5, 6], "only the whole picture is kept");
+    let said = newest(&q[0]);
+    assert!(said.find("Screen now").unwrap() < said.find("Picture 1, the upper left part").unwrap() && said.contains("Picture 4, the lower right part"), "{said}");
+    assert!(!q[1]["messages"][1].to_string().contains("Picture 1, "), "the old parts are gone with their names");
 }
 
 /// What the model calls small is looked at once more, enlarged, and that is asked once.

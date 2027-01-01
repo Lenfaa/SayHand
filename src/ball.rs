@@ -7,7 +7,7 @@ use crate::annotate::{Draw, Measure, Rgb};
 use crate::annotate_window::{D2, Dib};
 use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
 use crate::trouble::Trouble;
-use crate::type_box::{self, Room, Said, Sizes, TypeBox};
+use crate::type_box::{self, Room, Said, Size, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
 use anyhow::{Context, Result};
 use std::cell::Cell;
@@ -44,12 +44,13 @@ const ROOM: f32 = 8.0;
 const WORDS: f32 = 57.0;
 const WIDE: f32 = 250.0;
 const NOTE_WIDE: f32 = 300.0;
-/// The strip while the user types, short and long; what is beside the text at the right; and how many lines there are before it scrolls.
-const SHORT: f32 = 214.0;
-const LONG: f32 = 392.0;
+/// What is beside the text at the right while the user types. And the text itself: how wide, how high its letters, and how many lines there may be
+/// before it goes on with the next of these. The last ones take what the screen has.
 const SIDE: f32 = 45.0;
-const ROWS: u32 = 5;
+const TYPED: [(f32, f32, u32); 7] = [(112.0, FONT, 1), (290.0, FONT, 8), (520.0, FONT, 14), (820.0, FONT, 999), (1120.0, FONT, 999), (1120.0, 12.0, 999), (1500.0, 10.5, 999)];
 const FONT: f32 = 14.0;
+/// Free space between the ball and the edges of the screen at the sides, and below the longest text.
+const GAP: f32 = 16.0;
 /// Free space for the shadow.
 const SHADOW: f32 = 44.0;
 /// More of a text than this is not shown.
@@ -307,7 +308,7 @@ struct Layout {
 /// `k`: pixels per unit; texts are measured as they will be drawn.
 fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     if let Some(r) = &l.typing {
-        let (w, h) = (if r.long { LONG } else { SHORT }, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
+        let (w, h) = (WORDS + r.wide as f32 / k + SIDE, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
         let mic = l.mic.then_some([w - 7.0 - MIC, h - 7.0 - MIC, MIC, MIC]);
         return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: String::new(), note_at: [0.0; 4], mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
     }
@@ -370,6 +371,19 @@ impl Layout {
         let mic = self.mic.map(|[l, t, w, h]| (Press::Mic, on([l - 4.0, t - 4.0, w + 8.0, h + 8.0])));
         cross.into_iter().chain(mic).chain(self.buttons.iter().map(|(p, r, _)| (*p, on(*r)))).chain([whole]).collect()
     }
+}
+
+/// The sizes for what is typed on a screen that is so large in pixels.
+fn sizes([w, h]: [i32; 2], k: f32) -> Sizes {
+    let most = w as f32 / k - 2.0 * GAP - WORDS - SIDE;
+    let mut all: Vec<Size> = vec![];
+    for (wide, font, rows) in TYPED {
+        let s = Size { wide: (wide.min(most) * k) as i32, font: font * k, rows };
+        // on a small screen two of them may be the same
+        all.pop_if(|l| l.wide == s.wide && l.font == s.font && l.rows > 1);
+        all.push(s);
+    }
+    Sizes { all, below: h - ((TOP + HIGH + GAP) * k) as i32 }
 }
 
 /// Where the text is to be seen, on the desktop, in a strip with its corner here (pixels) that is so large (units): between the ball and the
@@ -583,25 +597,35 @@ fn strip(w: usize, h: usize, r: [f32; 4], k: f32, alpha: f32) -> (Picture, Vec<u
     }
     // how dark a blurred edge is at this distance from it
     let soft = |d: f32, blur: f32| 1.0 / (1.0 + (1.7 * d / (blur / 2.0 * k)).exp());
+    let round = HIGH / 2.0 * k;
+    let one = |x: usize, y: usize| {
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let d = rounded(r, round, fx, fy);
+        let cover = (0.5 - d).clamp(0.0, 1.0);
+        let dark = if cover >= 1.0 {
+            0.0
+        } else {
+            let near = 0.2 * (0.5 - d + 0.5 * k).clamp(0.0, 1.0);
+            let low = 0.1 * soft(rounded(r, round, fx, fy - 2.0 * k), 5.0);
+            let far = 0.2 * soft(rounded(r, round, fx, fy - 10.0 * k), 28.0);
+            1.0 - (1.0 - near) * (1.0 - low) * (1.0 - far)
+        };
+        let under = dark * (1.0 - cover);
+        let c = |s: u8| ((255.0 * cover + s as f32 * under) * alpha).round() as u8;
+        ([c(SHADE.2), c(SHADE.1), c(SHADE.0), ((cover + under) * alpha * 255.0).round() as u8], (cover * alpha * 255.0).round() as u8)
+    };
+    // between the round corners all of a line is the same, and with a long text that is most of the picture
+    let (from, to) = (((r[0] + round).ceil().max(0.0) as usize).min(w), ((r[0] + r[2] - round).floor().max(0.0) as usize).min(w));
     for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = rounded(r, HIGH / 2.0 * k, fx, fy);
-            let cover = (0.5 - d).clamp(0.0, 1.0);
-            let dark = if cover >= 1.0 {
-                0.0
-            } else {
-                let near = 0.2 * (0.5 - d + 0.5 * k).clamp(0.0, 1.0);
-                let low = 0.1 * soft(rounded(r, HIGH / 2.0 * k, fx, fy - 2.0 * k), 5.0);
-                let far = 0.2 * soft(rounded(r, HIGH / 2.0 * k, fx, fy - 10.0 * k), 28.0);
-                1.0 - (1.0 - near) * (1.0 - low) * (1.0 - far)
-            };
-            let i = y * w + x;
-            let under = dark * (1.0 - cover);
-            let c = |s: u8| ((255.0 * cover + s as f32 * under) * alpha).round() as u8;
-            p.px[i * 4..][..4].copy_from_slice(&[c(SHADE.2), c(SHADE.1), c(SHADE.0), ((cover + under) * alpha * 255.0).round() as u8]);
-            mask[i] = (cover * alpha * 255.0).round() as u8;
+        let mut put = |x: usize, (c, m): ([u8; 4], u8)| {
+            p.px[(y * w + x) * 4..][..4].copy_from_slice(&c);
+            mask[y * w + x] = m;
+        };
+        if from < to {
+            let same = one(from, y);
+            (from..to).for_each(|x| put(x, same));
         }
+        (0..from).chain(to.max(from)..w).for_each(|x| put(x, one(x, y)));
     }
     (p, mask)
 }
@@ -1209,7 +1233,7 @@ impl Stage {
             }
             Cmd::Room(r) => {
                 if let Some(was) = self.state.typing.replace(r) {
-                    self.wobbled = Some((now, r.long != was.long));
+                    self.wobbled = Some((now, r.wide != was.wide));
                 } else {
                     self.state.typing = None;
                 }
@@ -1230,16 +1254,17 @@ impl Stage {
         }
         let own = self.own.clone();
         let hint = if self.state.face.live && self.state.face.mic { t("说话或输入", "Talk or type") } else { t("输入", "Type") };
-        let (k, wide) = (self.k, self.screen[2] as f32 / self.k - 24.0);
-        let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
-        let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        let k = self.k;
+        let sizes = sizes([self.screen[2], self.screen[3]], k);
+        let short = WORDS + TYPED[0].0 + SIDE;
+        let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - short / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
         let said = move |s| {
             let _ = own.send(match s {
                 Said::Room(r) => Cmd::Room(r),
                 Said::Line(l) => Cmd::Typed(l),
             });
         };
-        match type_box::open(at, sizes, FONT * k, hint, said) {
+        match type_box::open(at, sizes, hint, said) {
             Ok((b, room)) => (self.typing, self.state.typing) = (Some(b), Some(room)),
             Err(e) => self.state.told(Front::Note(format!("{e:#}"))),
         }
@@ -1547,7 +1572,7 @@ mod tests {
         assert!(l.bare() && l.pose == Pose::Rest, "with a key to talk there is only the ball");
         let l = look(Face { open: true, up: true, hears: true, mic: true, ..Default::default() });
         assert_eq!((l.text.as_str(), &l.right, l.pose), ("聆听中", &Right::Stop, Pose::Hear), "until the key is held");
-        let types = |face: Face| State { typing: Some(Room { long: false, rows: 1, row: 19 }), ..state(face) }.look(Instant::now()).unwrap().mic;
+        let types = |face: Face| State { typing: Some(Room { wide: 112, rows: 1, row: 19 }), ..state(face) }.look(Instant::now()).unwrap().mic;
         assert!(types(Face { mic: false, ..live.clone() }) && !types(live.clone()), "while they type the microphone can be opened, if it is not open");
         assert!(!types(Face { typed_only: true, open: true, up: true, ..Default::default() }), "and if there is somebody who writes down what is said");
         assert_eq!(look(Face::default()), Look::ball(Pose::Off), "and it is grey while that is paused");
@@ -1640,8 +1665,8 @@ mod tests {
         assert!(areas[1].1[2] == areas[2].1[2] && areas[0].1[0] < areas[1].1[2] && corner(&areas).0 > 0);
         let listens = corner(&areas);
         // where the user types lies inside the strip, and beside the microphone, however much they have typed
-        for (long, rows) in [(false, 1), (true, 1), (true, 5)] {
-            let l = layout(&Look { typing: Some(Room { long, rows, row: 19 }), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
+        for (wide, rows) in [(112, 1), (290, 1), (290, 5), (820, 40)] {
+            let l = layout(&Look { typing: Some(Room { wide, rows, row: 19 }), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
             assert_eq!(corner(&l.areas([0, 0, 1920, 1080], 1.0, true, true)), listens, "in the same place while they type");
             let areas = l.areas([0, 0, 1920, 1080], 1.0, true, false);
             let f = field((960.0 - l.w / 2.0, TOP), (l.w, l.h), 19, 1.0);
@@ -1675,6 +1700,10 @@ mod tests {
         let (near, far) = (px(100, 60)[3], px(100, 95)[3]);
         assert!((20..110).contains(&near) && far < near && px(3, 3)[3] < 8, "{near} {far}");
         assert!(strip(20, 20, [0.0, 0.0, 20.0, 20.0], 1.0, 0.0).0.px.iter().all(|v| *v == 0));
+        // the same at both ends, also where a line is filled at once
+        for y in 0..130 {
+            assert!((0..100).all(|x| px(x, y) == px(199 - x, y)), "{y}");
+        }
     }
 
     #[test]
@@ -1765,9 +1794,9 @@ mod tests {
                 s.state.face = live.clone();
                 take(&mut s);
                 s.state.face = Face { open: false, up: false, mic: false, ..live.clone() };
-                s.state.typing = Some(Room { long: false, rows: 1, row: (19.0 * k) as i32 });
+                s.state.typing = Some(Room { wide: (112.0 * k) as i32, rows: 1, row: (19.0 * k) as i32 });
                 take(&mut s);
-                s.state.typing = Some(Room { long: true, rows: 2, row: (19.0 * k) as i32 });
+                s.state.typing = Some(Room { wide: (290.0 * k) as i32, rows: 2, row: (19.0 * k) as i32 });
                 take(&mut s);
                 s.state.typing = None;
                 take(&mut s);
@@ -1831,7 +1860,7 @@ mod tests {
             let all = there() + n;
             (0..n).for_each(|_| send(e, WM_CHAR, '字' as usize));
             // the two seconds for the focus come first
-            assert!(until(&|| (there() == all).then(HWND::default)).is_some());
+            assert!((0..6).any(|_| until(&|| (there() == all).then(HWND::default)).is_some()));
             std::thread::sleep(Duration::from_millis(400));
             size(e)
         };
@@ -1839,9 +1868,23 @@ mod tests {
         let long = typed(8);
         assert!(long.0 > 2 * short.0 && long.1 == short.1, "{short:?} {long:?}");
         assert_eq!(typed(20), (long.0, 2 * long.1));
-        assert_eq!(typed(200), (long.0, ROWS as i32 * long.1), "after that it scrolls");
+        // however long it gets, all of it can be read without the wheel
+        let first = || unsafe { SendMessageW(e, windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, None, None) }.0;
+        let lines = |high: i32| {
+            let n = unsafe { SendMessageW(e, windows::Win32::UI::Controls::EM_GETLINECOUNT, None, None) }.0 as i32;
+            assert!(first() == 0 && high % n == 0, "{n} lines in {high}");
+            high / n
+        };
+        let mut last = long;
+        for (n, wider) in [(200, true), (600, true), (2000, false)] {
+            let t = Instant::now();
+            let now = typed(n);
+            println!("{n} more: {now:?}, {} high each, {:.1} ms a letter", lines(now.1), t.elapsed().as_secs_f32() * 1000.0 / n as f32);
+            assert!((now.0 > last.0) == wider && now.1 > last.1, "{last:?} {now:?}");
+            last = now;
+        }
         send(e, WM_KEYDOWN, 0x0D);
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Wish::Line(l) if l.chars().count() == 231));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Wish::Line(l) if l.chars().count() == 2831));
         assert!(until(&|| line().map_or(Some(HWND::default()), |_| None)).is_some());
         // Esc says nothing
         ball.pressed(Press::Ball);

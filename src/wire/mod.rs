@@ -385,6 +385,11 @@ pub enum Places {
 pub const GRID: (u32, u32) = (1000, 1000);
 
 impl Places {
+    /// How far the numbers go on a picture of this size.
+    pub fn reach(self, size: (u32, u32)) -> (u32, u32) {
+        if self == Self::Thousandths { GRID } else { size }
+    }
+
     /// The pixel of a picture of this size.
     pub fn pixel(self, (x, y): (f64, f64), size: (u32, u32)) -> (f64, f64) {
         match self {
@@ -399,6 +404,8 @@ impl Places {
 pub struct Service {
     pub address: String,
     pub places: Places,
+    /// The same on an enlarged part of the screen, where a second look is taken: some count in another way there.
+    pub near: Places,
     /// A picture of the size `crops::TRIED` arrives as it was sent.
     pub large: bool,
     /// It thinks before every answer, whatever it is told.
@@ -410,7 +417,11 @@ pub struct Service {
 
 impl Service {
     pub fn new(address: &str, manner: Manner, (places, large): (Places, bool), thinks: bool, ms: u64) -> Self {
-        Self { address: address.into(), places, large, thinks, ms: ms.into(), manner: Mutex::new(manner) }
+        Self { address: address.into(), places, near: places, large, thinks, ms: ms.into(), manner: Mutex::new(manner) }
+    }
+
+    pub fn nearby(self, near: Places) -> Self {
+        Self { near, ..self }
     }
 
     pub fn pace(&self) -> Duration {

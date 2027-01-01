@@ -46,11 +46,11 @@ fn on(what: &str, small: bool, x: i32, y: i32) -> Reply {
 
 /// It gives these answers to what comes with a picture, one after the other, and this one to everything else.
 async fn own(r: &mut Rig, places: Places, script: Vec<Reply>, aside: Reply) -> Heard {
-    own_sized(r, (places, false), script, aside).await
+    own_sized(r, (places, false), places, script, aside).await
 }
 
-/// The same; the second of them says whether large pictures arrive there as they are.
-async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, aside: Reply) -> Heard {
+/// The same; the second of them says whether large pictures arrive there as they are. `near`: how it counts on an enlarged part.
+async fn own_sized(r: &mut Rig, places: (Places, bool), near: Places, script: Vec<Reply>, aside: Reply) -> Heard {
     let script = Mutex::new(VecDeque::from(script));
     let (url, asked) = service(move |a| match a.body["tools"].is_array() {
         true => script.lock().unwrap().pop_front().unwrap_or_else(|| (500, "text/plain", "it was not to be asked so often".into())),
@@ -61,7 +61,7 @@ async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, asid
     std::fs::write(&file, format!("[model]\nprovider = \"custom\"\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     assert_eq!((cfg.provider.api, cfg.provider.small_height), (Api::Custom, 0));
-    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100);
+    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100).nearby(near);
     let (provider, auth, http) = (cfg.provider.clone(), Auth::Key(Key::fake("test")), crate::vision::client().unwrap());
     let line = Line::telling_all(provider.clone(), auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(found)));
     let case = Case { small: false, parts: true, twice: false, whole: true, short_wait: true, wipe_step: true, ..r.a.vision.case };
@@ -114,7 +114,7 @@ async fn a_model_that_counts_in_thousandths_presses_the_right_place() {
 async fn a_model_that_counts_in_pixels_gets_a_picture_that_nobody_makes_smaller() {
     for (large, (w, h)) in [(false, crate::crops::for_anybody(1920, 1080, 1.0)), (true, crate::crops::TRIED)] {
         let mut r = held(&format!("own-pixels-{large}"), None);
-        let asked = own_sized(&mut r, (Places::Pixels, large), vec![clicks(&[(w as i32 / 2, h as i32 / 2)]), calls(&[("done", json!({}))])], says("")).await;
+        let asked = own_sized(&mut r, (Places::Pixels, large), Places::Pixels, vec![clicks(&[(w as i32 / 2, h as i32 / 2)]), calls(&[("done", json!({}))])], says("")).await;
         r.type_in("点一下中间");
         let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
         let middle = crate::frame::to_native(w as i32 / 2, h as i32 / 2, (w, h), (1920, 1080));
@@ -443,6 +443,23 @@ async fn a_small_target_is_looked_at_once_more_before_it_is_pressed() {
     own(&mut r, Places::Thousandths, all, says("")).await;
     r.type_in("存一下");
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
+}
+
+/// 千问 on 百炼, as somebody has told: pixels on the screen, thousandths on the enlarged part. What it says there was taken for pixels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_an_enlarged_part_it_may_count_in_another_way() {
+    let (w, h) = crate::crops::for_anybody(1920, 1080, 1.0);
+    for (near, found, told) in [(Places::Thousandths, (600, 500), "1000x1000 pixels:"), (Places::Pixels, (576, 270), "960x540 pixels:")] {
+        let mut r = held("own-near", None);
+        let steps = vec![on("保存图标", true, w as i32 / 2, h as i32 / 2), calls(&[("point", json!({"x": found.0, "y": found.1}))]), done()];
+        let asked = own_sized(&mut r, (Places::Pixels, false), near, steps, says("")).await;
+        r.type_in("存一下");
+        let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
+        let (x, y) = did[0].trim_start_matches("click(").trim_end_matches(')').split_once(", ").unwrap();
+        // a tenth of 480 pixels to the right of the middle
+        assert!((x.parse::<i32>().unwrap() - 1008).abs() < 3 && (y.parse::<i32>().unwrap() - 540).abs() < 3, "{near:?}: {did:?}");
+        assert!(newest(&questions(&asked)[1]).contains(told), "{}", newest(&questions(&asked)[1]));
+    }
 }
 
 /// Something else would be pressed, so the model is told and looks again. If it is certain all the same, it may.

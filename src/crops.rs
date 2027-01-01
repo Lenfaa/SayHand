@@ -20,6 +20,8 @@ const LEAST: (f64, f64) = (240.0, 180.0);
 /// so many times larger. Tried on 36 targets: larger still, or less of the screen, did not hit more often.
 const NEAR: (f64, f64) = (480.0, 270.0);
 const NEARER: f64 = 2.0;
+/// That is how large the picture of it is, unless the screen is scaled to more than 200 %.
+pub const CLOSE: (u32, u32) = ((NEAR.0 * NEARER) as u32, (NEAR.1 * NEARER) as u32);
 
 /// The largest size in which a picture of this shape arrives as it was sent, at most `zoom` times as large as it is.
 pub fn kept(w: u32, h: u32, zoom: f64) -> (u32, u32) {

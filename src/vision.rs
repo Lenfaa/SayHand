@@ -2,7 +2,7 @@
 //! connection of `conversation.rs`. Without it every request stands for itself and brings along all that is known.
 use crate::afterwards::{Over, note, writer};
 use crate::by_words;
-use crate::action::{ACT, Action, Fields, WATCH, WaitFor, aside, draws, ends_the_answer, fields, how_to_write, is_step, second_look_tools, steps, tools, wish_tools};
+use crate::action::{ACT, Action, Fields, POINT, WATCH, WaitFor, aside, draws, ends_the_answer, fields, how_to_write, is_step, second_look_tools, steps, tools, wish_tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
 use crate::executor::{Closer, Seen};
@@ -465,6 +465,14 @@ impl Reader {
     }
 }
 
+/// Where on this enlarged part of the screen is the thing? `reach`: how far the numbers go. Also asked when a service is tried out.
+pub fn second_look(p: &Prompts, model: &str, picture: &str, reach: (u32, u32), what: &str) -> Value {
+    let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{}x{} pixels:", reach.0, reach.1)},
+        {"type": "input_image", "image_url": picture, "detail": "original"}]);
+    json!({"model": model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
+        "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]})
+}
+
 impl Vision {
     /// The size in which the model gets to see this. `small`: as small as is enough to find the way.
     pub fn size(&self, f: &Frame, small: bool) -> (u32, u32) {
@@ -788,17 +796,12 @@ impl Vision {
 
     /// Where on this enlarged part of the screen the thing really is. None: it says that it is not there.
     async fn find(&self, picture: &str, (w, h): (u32, u32), what: &str, hold: Hold) -> Result<Option<(f64, f64)>> {
-        let p = &self.prompts;
-        let places = self.places();
-        let (across, down) = if places == Places::Thousandths { GRID } else { (w, h) };
-        let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{across}x{down} pixels:")},
-            {"type": "input_image", "image_url": picture, "detail": "original"}]);
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
-            "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
-        let r = self.whole_answer(body).await?;
+        let places = self.service().map_or(Places::Pixels, |s| s.near);
+        let (across, down) = places.reach((w, h));
+        let r = self.whole_answer(second_look(&self.prompts, &self.provider.model, picture, (across, down), what)).await?;
         hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
         let called = |name: &str| r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == name);
-        let Some(call) = called("point") else {
+        let Some(call) = called(POINT) else {
             return if called("not_here").is_some() { Ok(None) } else { bail!("no clear answer") };
         };
         let f = fields(call["arguments"].as_str().unwrap_or("")).closed;

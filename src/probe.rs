@@ -5,9 +5,13 @@
 //! All of that is seen from a few real questions with a picture made for it, like those it will get later. Nothing of the user's screen is in
 //! them. What came of it is kept beside the address, so this is done once and again only when the address or the model changes.
 use crate::auth::Auth;
-use crate::crops::TRIED;
+use crate::action::POINT;
+use crate::config::Api;
+use crate::crops::{CLOSE, TRIED};
 use crate::key::Safe;
+use crate::prompts::Prompts;
 use crate::ui::t;
+use crate::vision::second_look;
 use crate::wire::{self, Answering, BadAddress, Depth, Extra, Format, Manner, Service as Working, Talk};
 pub use crate::offers::for_work as offers;
 use crate::offers::{alike, models};
@@ -36,7 +40,8 @@ const SIZE: (u32, u32) = (1067, 600);
 const HALF: i32 = 26;
 /// The blocks on it: what color they have, how it looks in blue, green and red, and where the middle is. Somebody who cannot see them would
 /// guess at red, green and blue. In pixels and in thousandths the places lie far apart.
-const BLOCKS: [(&str, [u8; 3], (i32, i32)); 3] = [("yellow", [0, 205, 250], (212, 118)), ("purple", [190, 40, 140], (871, 243)), ("black", [20, 20, 20], (498, 507))];
+const BLOCKS: [(&str, [u8; 3], (i32, i32)); 3] = [("yellow", [0, 205, 250], (212, 118)), ("purple", [190, 40, 140], (871, 243)), (BLACK, [20, 20, 20], (498, 507))];
+const BLACK: &str = "black";
 const COLORS: [&str; 7] = ["red", "green", "blue", "yellow", "purple", "orange", "black"];
 
 /// How to work with it.
@@ -46,10 +51,11 @@ pub struct Found {
     pub address: String,
     pub manner: Manner,
     pub places: Places,
+    /// The same on an enlarged part of the screen. What was found out before this was asked is found out anew.
+    pub near: Places,
     /// It has hit all of the blocks.
     pub aims: bool,
     /// On the large picture as well: nobody has made that one smaller.
-    #[serde(default)]
     pub large: bool,
     /// It thinks before it answers, whatever it is told.
     pub thinks: bool,
@@ -61,7 +67,7 @@ pub struct Found {
 
 impl Found {
     pub fn service(&self) -> Working {
-        Working::new(&self.address, self.manner.clone(), (self.places, self.large), self.thinks, self.ms)
+        Working::new(&self.address, self.manner.clone(), (self.places, self.large), self.thinks, self.ms).nearby(self.near)
     }
 
     /// What came of it, for whoever has asked for it.
@@ -518,6 +524,9 @@ impl Service<'_> {
         let mut steps = vec![];
         for c in &calls {
             let args: Value = c["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+            if c["name"] == POINT && let (Some(x), Some(y)) = (n(&args["x"]), n(&args["y"])) {
+                steps.push((BLACK.into(), (x, y)));
+            }
             // some write the list down as a text inside of the arguments
             let list = args["steps"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(args["steps"].clone());
             for s in list.as_array().into_iter().flatten() {
@@ -604,9 +613,25 @@ impl Service<'_> {
         // the better one of two shows what it can do; if they are the same, the first, whose picture nobody has made smaller
         let aims = [&next, &seen].into_iter().filter_map(Seen::aim).max_by_key(|a| a.1);
         let (places, aims) = aims.unwrap_or_default();
+        // whoever counts in thousandths is told so, and does it everywhere
+        let near = if places == Places::Pixels { self.near(address, &m).await.unwrap_or(places) } else { places };
         let large = next.size == TRIED && next.aim().is_some_and(|a| a.1);
         let thinks = next.thought.is_some();
-        Ok(Found { address: address.into(), manner: m, places, aims, large, thinks, line: false, ms: pace(&seen, &next) })
+        Ok(Found { address: address.into(), manner: m, places, near, aims, large, thinks, line: false, ms: pace(&seen, &next) })
+    }
+
+    /// In which numbers it says where the black block is when it is asked as in a second look. None: there is nothing to go by.
+    async fn near(&self, address: &str, m: &Manner) -> Option<Places> {
+        let mut body = second_look(&Prompts::of(Api::Custom), self.model, &picture(CLOSE).ok()?, CLOSE, "黑色的方块");
+        body["stream"] = json!(true);
+        // once can be chance
+        for _ in 0..2 {
+            let seen = self.ask(address, m, &m.whole(&body)).await.ok().map(|s| Seen { size: CLOSE, ..s });
+            if let Some((places, true)) = seen.and_then(|s| s.aim()) {
+                return Some(places);
+            }
+        }
+        None
     }
 
     /// It has not thought about so easy a question. About a harder one it might, so it is told not to, if it listens to any of the words.

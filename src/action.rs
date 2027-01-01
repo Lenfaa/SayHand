@@ -150,6 +150,8 @@ const STEPS: [&str; 17] =
 const LOOK_AGAIN: &str = "look_again";
 /// Only offered if the settings say so.
 pub const WATCH: &str = "watch";
+/// The answer to a second look: there it is.
+pub const POINT: &str = "point";
 
 /// What is to be pressed may be called one of several things: `"关闭续费" | "管理续费"`, the likeliest first.
 pub fn names(s: &str) -> Vec<String> {
@@ -799,7 +801,7 @@ pub fn second_look_tools(p: &Prompts) -> Value {
         json!({"type": "function", "name": name, "description": p.tool(&format!("second_{name}")), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    json!([f("point", json!({"x": int, "y": int}), json!(["x", "y"])), f("not_here", json!({}), json!([]))])
+    json!([f(POINT, json!({"x": int, "y": int}), json!(["x", "y"])), f("not_here", json!({}), json!([]))])
 }
 
 /// What the user's lasting wishes are answered with: lines to take away, by their numbers, and lines to add. What is not named stays as it is.

@@ -108,8 +108,8 @@ pub fn pictures(dir: &str) -> Result<()> {
                 Cue::Mouse(p) => (mouse, moved) = (p, true),
             }
         }
-        sc.hover(mouse, std::mem::take(&mut moved), now, &d2);
         let mut draws = sc.draws(now, &d2);
+        sc.hover(mouse, std::mem::take(&mut moved), now, &d2);
         // on a real screen the next two are windows of their own
         if let Some((_, r)) = sc.button(now, &d2) {
             draws.extend(annotate::cross(r, false));
@@ -130,7 +130,7 @@ pub fn pictures(dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// The script on the primary display. The mouse works as usual, except on the small cross of a text.
+/// The script on the primary display. The mouse works as usual, except on a mark or its close button.
 pub fn on_screen() -> Result<()> {
     let all = crate::displays::list();
     let d = all.iter().find(|d| d.primary).or(all.first()).context("未找到显示器")?;
@@ -140,10 +140,10 @@ pub fn on_screen() -> Result<()> {
     let st = Stage { origin: (d.x as f32, d.y as f32 + (d.h as f32 - STAGE.1 * k) / 2.0), k, place };
     let ink = Ink::start(|| Ok(Box::new(Canvas::new()?) as Box<dyn annotate::Painter>), |_| (), Tip::new(Overlay::start(Default::default(), 20, Duration::from_secs(4))?, Duration::from_secs(4)))?;
     let keys = crate::config::Hotkeys::default();
-    let core = input_hook::Core::new(Combo::parse(&keys.toggle)?, Combo::parse(&keys.confirm)?, Default::default(), ink.watch.clone(), Default::default());
+    let core = input_hook::Core::new(Combo::parse(&keys.toggle)?, Combo::parse(&keys.confirm)?, Default::default(), Some(ink.clone()), Default::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let _hooks = input_hook::start(core, Default::default(), move |g| drop(tx.send(g)))?;
-    println!("标注演示，约 21 秒，连按两次 Esc 结束。标注位置对应一张示例图片，与屏幕内容无关。");
+    println!("标注演示，按住标注可拖动，悬停可关闭，约 21 秒，连按两次 Esc 结束。标注位置对应一张示例图片，与屏幕内容无关。");
     let t0 = Instant::now();
     let mut cues = script(&st).into_iter().peekable();
     while t0.elapsed().as_secs_f32() < LENGTH {
@@ -189,6 +189,7 @@ mod tests {
                 Cue::Do(Cmd::Fade { after }) => sc.fade_at(now + after, now),
                 Cue::Do(c) => assert_eq!(annotate::apply(&mut sc, c, None, now, &Unseen), Effect::Changed, "at {at}"),
                 Cue::Mouse(p) => {
+                    sc.draws(now, &Unseen);
                     sc.hover(p, true, now, &Unseen);
                     assert!(at > 12.0 || sc.button(now, &Unseen).is_some(), "the mouse is on the text");
                 }

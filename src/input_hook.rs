@@ -1,6 +1,6 @@
 //! Watches the real mouse and keyboard. Moving the mouse is always free, because we have a pointer of our own.
 //! A real click, a turn of the wheel or a key press means the user takes over: the executor stops before the next event.
-use crate::annotate::Watch;
+use crate::annotate::{Cmd, Hit, Ink};
 use crate::chord::Chord;
 use crate::keys::{ALT, CTRL, Combo, Hold, ESC, MOUSE4, MOUSE5, RIGHT_ALT, SHIFT, modifier};
 use crate::pointer_lease::{Lease, Verdict};
@@ -24,7 +24,7 @@ const TO_READ: Duration = Duration::from_millis(700);
 const NOT_TYPING: Duration = Duration::from_millis(1000);
 const TAB: u16 = 0x09;
 
-/// Whoever moves the mouse further than this with the button down means to move the ball, in pixels.
+/// Whoever moves the mouse further than this with the button down means to move the ball or a mark, in pixels.
 const DRAGS: i32 = 4;
 
 /// Volume and media keys.
@@ -61,8 +61,10 @@ pub enum GuardEv {
     NoTalk,
     /// The key of the session hotkey with the wrong modifiers: which are missing, which are too many.
     Miss { missing: u8, extra: u8 },
-    /// The button that closes the text with this id was pressed. No takeover: the click never reaches another program.
+    /// The button that closes the mark with this id was pressed. No takeover: the click never reaches another program.
     Close(String),
+    /// The user finished dragging the mark with this id.
+    DropMark(String),
     /// The stop button beside our pointer was pressed. No takeover either.
     Halt,
     /// No to a question.
@@ -84,12 +86,32 @@ pub enum Mouse {
     Wheel,
 }
 
+/// A mark the user is holding with the left mouse button to drag.
+struct MarkDrag {
+    hit: Hit,
+    last: (i32, i32),
+    moved: bool,
+}
+
+impl MarkDrag {
+    /// Go straight to the painter even when the agent is busy. Include the release point
+    /// in case Windows delivered no move there. Ignore jitter until the threshold is crossed.
+    fn update(&mut self, ink: &Ink, at: (i32, i32), done: bool) {
+        let (dx, dy) = (at.0 - self.last.0, at.1 - self.last.1);
+        self.moved |= dx.abs().max(dy.abs()) > DRAGS;
+        if self.moved && (done || self.last != at) {
+            ink.post(Cmd::Drag { hit: self.hit.clone(), by: (dx as f32, dy as f32), at: Some((at.0 as f32, at.1 as f32)), done });
+            self.last = at;
+        }
+    }
+}
+
 /// Pure decision logic, so it can be tested without hooks.
 pub struct Core {
     toggle: Combo,
     confirm: Combo,
     lease: Arc<Lease>,
-    marks: Watch,
+    marks: Option<Ink>,
     stop: StopButton,
     last_esc: Option<Instant>,
     swallowed: Option<u16>,
@@ -104,13 +126,15 @@ pub struct Core {
     hidden: u8,
     /// The button went down on the ball: where the user's mouse was then, and whether it has gone further than a press needs.
     grabbed: Option<((i32, i32), bool)>,
+    /// The left button went down on a mark to drag it.
+    mark_drag: Option<MarkDrag>,
     /// This press is on a menu that belongs to what the user types for us.
     on_our_menu: bool,
 }
 
 impl Core {
-    pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, grabbed: None, on_our_menu: false }
+    pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Option<Ink>, stop: StopButton) -> Self {
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, grabbed: None, mark_drag: None, on_our_menu: false }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -253,13 +277,16 @@ impl Core {
             Mouse::Move(dx, dy) => {
                 let v = self.lease.on_move((dx, dy), now);
                 // while the pointer is on loan it is not where the user's mouse is
-                if !v.hide {
-                    self.marks.mouse_at(at.0, at.1);
+                if !v.hide && let Some(ink) = &self.marks {
+                    ink.watch.mouse_at(at.0, at.1);
                 }
                 let hand = v.warp.or(self.lease.home()).unwrap_or(at);
                 self.stop.hand_at(Some(hand));
                 if let Some((from, far)) = &mut self.grabbed {
                     *far |= (hand.0 - from.0).abs().max((hand.1 - from.1).abs()) > DRAGS;
+                }
+                if let (Some(d), Some(ink)) = (&mut self.mark_drag, &self.marks) {
+                    d.update(ink, hand, false);
                 }
                 (None, v)
             }
@@ -269,6 +296,10 @@ impl Core {
                 if !hide {
                     // whoever has dragged something is done only now
                     self.lease.touched(false, now);
+                }
+                if let (Some(mut d), Some(ink)) = (self.mark_drag.take_if(|_| b == 0), &self.marks) {
+                    d.update(ink, self.lease.home().unwrap_or(at), true);
+                    return (d.moved.then_some(GuardEv::DropMark(d.hit.id)), Verdict { hide, warp: None });
                 }
                 let held = self.grabbed.take_if(|_| b == 0);
                 (held.map(|(_, far)| GuardEv::Front(if far { Press::Drop } else { Press::Ball })), Verdict { hide, warp: None })
@@ -280,7 +311,25 @@ impl Core {
                 }
                 // while the pointer is on loan the user's mouse is where it was borrowed
                 let hand = self.lease.home().unwrap_or(at);
-                if b <= 1 && let Some(p) = self.stop.at(hand.0, hand.1) {
+                // Marks and their close controls are above the ball and its native edit.
+                // A click in covered controls must not fall through to the window below.
+                let control = (b <= 1).then(|| self.stop.at(hand.0, hand.1)).flatten();
+                if (b == 0 || control.is_some()) && let Some(ink) = &self.marks {
+                    if let Some(id) = ink.watch.button_at(hand.0, hand.1) {
+                        self.hidden |= 1 << b;
+                        return ((b == 0).then_some(GuardEv::Close(id)), Verdict { hide: true, warp: None });
+                    }
+                    if let Some(hit) = ink.watch.mark_at(hand.0, hand.1) {
+                        if b == 0 {
+                            self.hidden |= 1;
+                            self.mark_drag = Some(MarkDrag { hit, last: hand, moved: false });
+                            return (None, Verdict { hide: true, warp: None });
+                        }
+                        self.hidden |= 1 << b;
+                        return (None, Verdict { hide: true, warp: None });
+                    }
+                }
+                if let Some(p) = control {
                     if p == Press::Field {
                         return (None, Verdict::default());
                     }
@@ -298,12 +347,6 @@ impl Core {
                         p => GuardEv::Front(p),
                     };
                     return (Some(ev), Verdict { hide: true, warp: None });
-                }
-                if b == 0 && self.lease.home().is_none()
-                    && let Some(id) = self.marks.button_at(at.0, at.1)
-                {
-                    self.hidden |= 1;
-                    return (Some(GuardEv::Close(id)), Verdict { hide: true, warp: None });
                 }
                 let mut v = self.lease.on_press(now);
                 v.hide |= self.lease.keys_held();
@@ -460,23 +503,23 @@ mod tests {
         }
     }
 
-    fn with_marks(marks: Watch) -> Desk {
+    fn with_marks(marks: Option<Ink>) -> Desk {
         with(marks, StopButton::default())
     }
 
-    fn with(marks: Watch, stop: StopButton) -> Desk {
+    fn with(marks: Option<Ink>, stop: StopButton) -> Desk {
         let c = Core::new(Combo::parse("ctrl+alt+shift+f9").unwrap(), Combo::parse("ctrl+alt+shift+enter").unwrap(), Arc::default(), marks, stop);
         Desk { c, held: 0 }
     }
 
     fn core() -> Desk {
-        with_marks(Watch::default())
+        with_marks(None)
     }
 
     #[test]
     fn the_stop_button_swallows_its_click_and_nothing_else() {
         let stop = StopButton::default();
-        let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
+        let (mut c, t) = (with(None, stop.clone()), Instant::now());
         let (press, release) = (Mouse::Button(0, true), Mouse::Button(0, false));
         let normal = |x, y| (Some(GuardEv::Takeover(Touch::Button, Some((x, y)))), Verdict::default());
         assert_eq!(c.c.mouse(press, (110, 110), false, t), normal(110, 110), "no button there");
@@ -502,7 +545,7 @@ mod tests {
     fn a_press_on_the_ball_is_one_only_if_it_is_not_moved() {
         let stop = StopButton::default();
         stop.set_all(vec![(Press::Ball, [100, 0, 144, 44])]);
-        let (mut c, t) = (with(Watch::default(), stop.clone()), Instant::now());
+        let (mut c, t) = (with(None, stop.clone()), Instant::now());
         let hidden = || Verdict { hide: true, warp: None };
         for (way, meant) in [(vec![(1, 1), (3, -2)], Press::Ball), (vec![(9, 0), (-9, 0)], Press::Drop)] {
             let mut at = (120, 20);
@@ -528,7 +571,7 @@ mod tests {
     fn the_menu_of_the_line_gets_its_clicks() {
         let stop = StopButton::default();
         stop.set_all(vec![(Press::Mic, [160, 100, 200, 144]), (Press::Field, [0, 100, 200, 144])]);
-        let (mut c, t) = (with(Watch::default(), stop), Instant::now());
+        let (mut c, t) = (with(None, stop), Instant::now());
         let hidden = || Verdict { hide: true, warp: None };
         for (b, at, meant) in [(0, (170, 110), Some(GuardEv::Front(Press::Mic))), (1, (170, 110), Some(GuardEv::Front(Press::Menu))), (0, (170, 200), Some(GuardEv::Takeover(Touch::Button, Some((170, 200)))))] {
             let v = if at.1 < 144 { hidden() } else { Verdict::default() };
@@ -547,14 +590,16 @@ mod tests {
 
     #[test]
     fn the_closing_button_swallows_its_click_and_nothing_else() {
-        use crate::annotate::{Ink, tests::text};
+        use crate::annotate::tests::text;
         let ink = Ink::unseen(|_| ());
         ink.run(text("t1", (100.0, 100.0), "点这里"));
-        let (mut c, t) = (with_marks(ink.watch.clone()), Instant::now());
+        ink.watch.wait_for_mark(115, 125);
+        let (mut c, t) = (with_marks(Some(ink.clone())), Instant::now());
         let (press, release) = (Mouse::Button(0, true), Mouse::Button(0, false));
         let normal = |x, y| (Some(GuardEv::Takeover(Touch::Button, Some((x, y)))), Verdict::default());
-        assert_eq!(c.c.mouse(press, (110, 110), false, t), normal(110, 110), "no button yet, and the text lets the click through");
-        c.c.mouse(release, (110, 110), false, t);
+        let hidden = || Verdict { hide: true, warp: None };
+        assert_eq!(c.c.mouse(press, (50, 50), false, t), normal(50, 50), "outside the text lets clicks through");
+        c.c.mouse(release, (50, 50), false, t);
         // the mouse moves onto the text; the button appears on the corner
         c.c.mouse(Mouse::Move(1, 0), (110, 110), false, t);
         let corner = (0..100).find_map(|_| {
@@ -562,18 +607,92 @@ mod tests {
             (100..400).find(|&x| ink.watch.button_at(x, 100).is_some()).map(|x| (x + 11, 100))
         });
         let corner = corner.expect("a button is shown");
-        assert_eq!(c.c.mouse(press, (110, 125), false, t), normal(110, 125), "the rest of the text still lets clicks through");
-        c.c.mouse(release, (110, 125), false, t);
+        assert_eq!(c.c.mouse(press, (110, 125), false, t), (None, hidden()), "pressing on the text prepares to drag without takeover");
+        assert_eq!(c.c.mouse(release, (110, 125), false, t), (None, hidden()));
         assert_eq!(c.c.mouse(press, corner, true, t), (None, Verdict::default()), "our own clicks never close anything");
         assert_eq!(c.c.mouse(Mouse::Button(1, true), corner, false, t), normal(corner.0, corner.1), "nor does the right button");
         c.c.mouse(Mouse::Button(1, false), corner, false, t);
-        let hidden = || Verdict { hide: true, warp: None };
-        assert_eq!(c.c.mouse(press, corner, false, t), (Some(GuardEv::Close("t1".into())), Verdict { hide: true, warp: None }));
+        assert_eq!(c.c.mouse(press, corner, false, t), (Some(GuardEv::Close("t1".into())), hidden()));
         assert_eq!(c.c.mouse(release, corner, false, t), (None, hidden()), "the program below hears nothing of it");
         assert_eq!(c.c.mouse(release, corner, false, t), (None, Verdict::default()));
         // while the executor has the pointer, the user's press is about something else
         c.c.lease.begin(|| (7, 7), Duration::from_secs(5));
         assert_eq!(c.c.mouse(press, corner, false, t).0, Some(GuardEv::Takeover(Touch::Button, None)));
+    }
+
+    #[test]
+    fn a_text_mark_can_be_dragged_without_taking_over() {
+        use crate::annotate::tests::text;
+        let ink = Ink::unseen(|_| ());
+        ink.run(text("t1", (100.0, 100.0), "拖我走"));
+        ink.watch.wait_for_mark(115, 125);
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Field, [100, 100, 200, 144]), (Press::Ball, [300, 200, 350, 250])]);
+        let (mut c, t) = (with(Some(ink.clone()), stop), Instant::now());
+        let (press, release) = (Mouse::Button(0, true), Mouse::Button(0, false));
+        let hidden = || Verdict { hide: true, warp: None };
+        // small hand tremor does not start a drag
+        assert_eq!(c.c.mouse(press, (115, 115), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(Mouse::Move(2, -1), (117, 114), false, t), (None, Verdict::default()));
+        assert_eq!(c.c.mouse(release, (117, 114), false, t), (None, hidden()));
+        // The first move includes the initial offset. Release keeps the final location.
+        assert_eq!(c.c.mouse(press, (115, 115), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(Mouse::Move(200, 15), (315, 130), false, t), (None, Verdict::default()));
+        assert_eq!(c.c.mouse(Mouse::Move(10, 95), (325, 225), false, t), (None, Verdict::default()));
+        assert_eq!(c.c.mouse(release, (325, 225), false, t), (Some(GuardEv::DropMark("t1".into())), hidden()));
+        ink.watch.wait_for_mark(325, 225);
+        assert!(ink.watch.mark_at(115, 115).is_none());
+        // A fast drag can end without an intermediate move.
+        assert_eq!(c.c.mouse(press, (325, 225), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(release, (445, 325), false, t), (Some(GuardEv::DropMark("t1".into())), hidden()));
+        ink.watch.wait_for_mark(445, 325);
+        let area = ink.watch.seen().marks[0].area;
+        assert_eq!((area[0], area[1]), (430.0, 310.0));
+        assert_eq!(c.c.mouse(press, (115, 115), false, t), (None, Verdict::default()), "the field is uncovered");
+        c.c.mouse(release, (115, 115), false, t);
+        // clicking elsewhere works normally afterwards
+        assert_eq!(c.c.mouse(press, (50, 50), false, t), (Some(GuardEv::Takeover(Touch::Button, Some((50, 50)))), Verdict::default()));
+    }
+
+    #[test]
+    fn a_text_mark_can_be_dragged_onto_a_negative_coordinate_secondary_screen() {
+        use crate::annotate::{Look, Measure, Place, Rf, Shape, Stay};
+        struct Dual([Place; 2]);
+        impl Measure for Dual {
+            fn places(&self) -> Vec<Place> {
+                self.0.to_vec()
+            }
+            fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
+                crate::annotate::Unseen.text(text, font, max_w)
+            }
+        }
+        impl crate::annotate::Painter for Dual {
+            fn show(&mut self, _: &[crate::annotate::Draw], _: Option<Rf>) -> Result<()> {
+                Ok(())
+            }
+        }
+        let left = Place { bounds: [-1920.0, 0.0, 0.0, 1080.0], scale: 1.0 };
+        let main = Place { bounds: [0.0, 0.0, 1920.0, 1080.0], scale: 1.0 };
+        let ink = Ink::start(move || Ok(Box::new(Dual([left, main]))), |_| (), Default::default()).unwrap();
+        ink.run(Cmd::Put {
+            id: "t".into(),
+            shape: Shape::Text((80.0, 200.0)),
+            text: "拖去左屏".into(),
+            more: false,
+            look: Look::default(),
+            stay: Stay::Keep,
+            answer: true,
+            with: None,
+            place: main,
+        });
+        ink.watch.wait_for_mark(95, 215);
+        let (mut c, t) = (with_marks(Some(ink.clone())), Instant::now());
+        let hidden = || Verdict { hide: true, warp: None };
+        assert_eq!(c.c.mouse(Mouse::Button(0, true), (95, 215), false, t), (None, hidden()));
+        assert_eq!(c.c.mouse(Mouse::Move(-600, 30), (-505, 245), false, t), (None, Verdict::default()));
+        assert_eq!(c.c.mouse(Mouse::Button(0, false), (-505, 245), false, t), (Some(GuardEv::DropMark("t".into())), hidden()));
+        assert_eq!(ink.watch.wait_for_mark(-505, 245).id, "t");
+        assert!(ink.watch.mark_at(95, 215).is_none());
     }
 
     #[test]
@@ -685,7 +804,7 @@ mod tests {
     #[test]
     fn tab_is_a_yes_only_while_the_user_is_asked_and_has_seen_it() {
         let stop = StopButton::default();
-        let (mut c, t, ms) = (with(Watch::default(), stop.clone()), Instant::now(), Duration::from_millis);
+        let (mut c, t, ms) = (with(None, stop.clone()), Instant::now(), Duration::from_millis);
         let usual = || (Some(GuardEv::Takeover(Touch::Key, None)), false);
         let long_ago = |c: &Desk| c.c.lease.touched(true, Instant::now() - Duration::from_secs(5));
         let press = |c: &mut Desk, injected, at| {

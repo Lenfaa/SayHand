@@ -187,6 +187,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
                 LRESULT(0)
             }
+            WM_SHOWWINDOW if w.0 != 0 => {
+                crate::annotate_window::controls_raised();
+                DefWindowProcW(h, m, w, l)
+            }
+            WM_ACTIVATE if w.0 as u32 & 0xFFFF != WA_INACTIVE => {
+                crate::annotate_window::controls_raised();
+                DefWindowProcW(h, m, w, l)
+            }
             WM_ACTIVATE if w.0 as u32 & 0xFFFF == WA_INACTIVE && MENU.load(Ordering::Relaxed) => LRESULT(0),
             BACK => {
                 match inner() {

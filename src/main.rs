@@ -564,7 +564,10 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             None => Box::new(annotate_window::Canvas::new()?),
         })
     };
-    let ink = annotate::Ink::start(make, ours(&store), tip.clone()).unwrap_or_else(|e| {
+    let ink = annotate::Ink::start(make, ours(&store), tip.clone());
+    // If the canvas failed, invisible marks must never intercept a click.
+    let interactive = ink.as_ref().ok().cloned();
+    let ink = ink.unwrap_or_else(|e| {
         println!("屏幕标注不可用：{e:#}");
         annotate::Ink::unseen(ours(&store))
     });
@@ -614,7 +617,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let mut _hooks = None;
     if sim.is_none() {
         let (gtx, app) = (tx.clone(), face.clone());
-        let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
+        let core = input_hook::Core::new(toggle, confirm, lease, interactive, stop).talking_with(talk);
         _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
             Some(a) => a.guard(g),
             None => drop(gtx.send(Ev::Guard(g))),

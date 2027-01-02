@@ -225,6 +225,7 @@ impl Agent {
             }
             GuardEv::Takeover(touch, at) => self.takes_over(Some((touch, at))),
             GuardEv::Close(id) => self.on_close(id),
+            GuardEv::DropMark(id) => self.on_drop_mark(id),
         }
     }
 

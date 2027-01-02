@@ -107,6 +107,12 @@ impl StopButton {
         self.0.lock().unwrap().iter().map(|b| b.1[3]).max()
     }
 
+    /// The whole top strip, including the input field when it opens or grows.
+    #[cfg(test)]
+    pub fn strip(&self) -> Option<[i32; 4]> {
+        self.0.lock().unwrap().iter().find(|(p, _)| matches!(p, Press::Field | Press::Ball)).map(|(_, r)| *r)
+    }
+
     pub fn at(&self, x: i32, y: i32) -> Option<Press> {
         self.0.lock().unwrap().iter().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)).map(|b| b.0)
     }

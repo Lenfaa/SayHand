@@ -131,6 +131,14 @@ impl SimPainter {
 }
 
 impl Measure for SimPainter {
+    fn places(&self) -> Vec<crate::annotate::Place> {
+        self.sim
+            .displays
+            .iter()
+            .map(|d| crate::annotate::Place { bounds: [d.x as f32, d.y as f32, (d.x + d.w as i32) as f32, (d.y + d.h as i32) as f32], scale: d.scale as f32 / 100.0 })
+            .collect()
+    }
+
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         self.d2.text(text, font, max_w)
     }

@@ -59,7 +59,7 @@ impl Agent {
             Action::Restyle { id, look } => Some(Cmd::Restyle { which: id.as_str().into(), look: *look }),
             _ => None,
         };
-        // the user may close a text while it is still being written, or while the model thinks about an older picture
+        // A mark can be closed while it is still being drawn or while the model sees an older picture.
         let put = match &cmd {
             Some(Cmd::Put { id, .. }) => Some(id.clone()),
             _ => None,
@@ -275,7 +275,7 @@ impl Agent {
         self.ask(why);
     }
 
-    /// The user pressed the small cross of a text.
+    /// The user pressed the small cross of a mark.
     pub(super) fn on_close(&mut self, id: String) {
         let text = self.ink.watch.seen().marks.into_iter().find(|m| m.id == id).map_or(String::new(), |m| m.text);
         self.ink.run(Cmd::Close { id: id.clone() });
@@ -290,6 +290,13 @@ impl Agent {
         if self.closed.len() > 20 {
             self.closed.remove(0);
         }
+    }
+
+    /// The user finished dragging a mark.
+    pub(super) fn on_drop_mark(&mut self, id: String) {
+        self.placed.retain(|p| p.id != id);
+        self.task.touched = Instant::now();
+        self.log.ev("mark_moved", json!({"id": id}));
     }
 
     /// Texts that stay until they are erased are on the screen while nothing is being done, and may still be looked at.

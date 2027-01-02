@@ -152,10 +152,34 @@ impl Shape {
             Self::Text(p) => go(p),
         }
     }
+
+    fn rescale(&mut self, anchor: P, ratio: f32) {
+        let go = |p: &mut P| *p = rescale_pt(*p, anchor, ratio);
+        match self {
+            Self::Circle(r) | Self::Box(r) => {
+                let (mut a, mut b) = ((r[0], r[1]), (r[2], r[3]));
+                go(&mut a);
+                go(&mut b);
+                *r = [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)];
+            }
+            Self::Arrow(a, b) => {
+                go(a);
+                go(b);
+            }
+            Self::Line(p) => p.iter_mut().for_each(go),
+            Self::Text(p) => go(p),
+        }
+    }
 }
 
 /// Text size and plate measurements come from DirectWrite on the screen and from a simple rule in tests.
 pub trait Measure {
+    /// Desktop pixels available to a text on this display, excluding the taskbar.
+    fn work_area(&self, bounds: Rf) -> Rf { bounds }
+
+    /// Connected displays on the virtual desktop. Empty when only a mark's own `Place` is known.
+    fn places(&self) -> Vec<Place> { vec![] }
+
     /// Width and height of `text` at `font` pixels, wrapped at `max_w`.
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32);
     /// Where each letter stands: in which row, and how far it reaches from where the row begins.
@@ -277,6 +301,9 @@ pub struct Mark {
     ties: [Option<String>; 2],
     /// Texts the ends start from; when one is carried away, its end goes along.
     texts: [Option<String>; 2],
+    /// Stable while a streamed line is extended and its drawing timer restarts.
+    created: Instant,
+    dragged_by: P,
     born: Instant,
     /// How much of the line was already drawn at `born`: a line can get longer while it is being drawn.
     pen0: f32,
@@ -298,7 +325,14 @@ pub struct Mark {
     whole: Instant,
     /// At the edge of the screen a text that gets longer has to make room for itself. So far it has still to go, and since when.
     room: Option<(P, Instant)>,
+    /// Pixels of a tall text above the reading area.
+    scroll: f32,
+    /// Moved across screens by the user, so it is no longer confined to a single display.
+    roams: bool,
+    /// Scrolled vertically during the current drag gesture.
+    scrolled: bool,
     slide: Option<Slide>,
+    dragging: bool,
     gone: Option<Instant>,
     how: How,
     /// Already on the list of texts that are gone.
@@ -311,7 +345,7 @@ pub enum Draw {
     Stroke { points: Vec<P>, width: f32, color: Rgb, alpha: f32 },
     Text { area: Rf, text: String, font: f32, pad: P, center: bool, color: Rgb, plate: Option<Rgb>, alpha: f32 },
     /// A text of its own, from this corner on; its rows end after `wide`.
-    Words { text: String, at: P, font: f32, wide: f32, color: Rgb, plate: Option<Plate>, alpha: f32, upto: Option<Upto>, ball: Option<Ball> },
+    Words { text: String, at: P, font: f32, wide: f32, color: Rgb, plate: Option<Plate>, alpha: f32, upto: Option<Upto>, ball: Option<Ball>, clip: Rf },
 }
 
 /// What is behind a text, with round corners.
@@ -404,7 +438,7 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
 /// Edges of diagram boxes closer than this are meant to line up, and arrow ends this close to a box are meant to touch it.
 const ALIGN: f32 = 14.0;
 const NEAR: f32 = 28.0;
-/// The button that closes a text: its radius, and how long it stays after the mouse has left.
+/// The button that closes a mark: its radius, and how long it stays after the mouse has left.
 const BUTTON: f32 = 11.0;
 const LINGER: Duration = Duration::from_millis(700);
 /// Texts that are gone are remembered this long, and this many of them.
@@ -449,6 +483,192 @@ fn grow(r: Rf, by: f32) -> Rf {
 
 pub fn holds(r: &Rf, p: P) -> bool {
     (r[0]..r[2]).contains(&p.0) && (r[1]..r[3]).contains(&p.1)
+}
+
+pub fn intersection(a: Rf, b: Rf) -> Option<Rf> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
+}
+
+fn rescale_pt(p: P, anchor: P, ratio: f32) -> P {
+    (anchor.0 + (p.0 - anchor.0) * ratio, anchor.1 + (p.1 - anchor.1) * ratio)
+}
+
+fn closest_on_segment(p: P, a: P, b: P) -> P {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 1e-6 {
+        return a;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / d2).clamp(0.0, 1.0);
+    (a.0 + dx * t, a.1 + dy * t)
+}
+
+fn dist2(a: P, b: P) -> f32 {
+    (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)
+}
+
+/// All displays known to `m`, falling back to `current` in single-screen or synthetic-bounds tests.
+fn screens_for(m: &dyn Measure, current: Place) -> Vec<Place> {
+    let all = m.places();
+    if all.is_empty() || cfg!(test) && !all.iter().any(|p| p.bounds == current.bounds) {
+        vec![current]
+    } else {
+        all
+    }
+}
+
+/// The display containing `p`, or the nearest one if `p` lies outside every monitor.
+fn place_at(screens: &[Place], current: Place, p: P) -> Place {
+    if let Some(&s) = screens.iter().find(|s| holds(&s.bounds, p)) {
+        return s;
+    }
+    let away = |b: Rf| {
+        let dx = (b[0] - p.0).max(0.0).max(p.0 - b[2]);
+        let dy = (b[1] - p.1).max(0.0).max(p.1 - b[3]);
+        dx * dx + dy * dy
+    };
+    screens
+        .iter()
+        .copied()
+        .min_by(|a, b| away(a.bounds).total_cmp(&away(b.bounds)).then_with(|| (*b == current).cmp(&(*a == current))))
+        .unwrap_or(current)
+}
+
+/// Clamp the top-left corner `want` of a `(w, h)` box across all connected displays and their shared seams.
+fn clamp_across_screens(screens: &[Place], m: &dyn Measure, text_margin: bool, want: P, (w, h): P) -> P {
+    if screens.is_empty() {
+        return want;
+    }
+    let usable = |s: &Place| -> Rf {
+        if text_margin {
+            let b = m.work_area(s.bounds);
+            let e = BUTTON * s.scale;
+            [b[0] + e, b[1] + e, (b[2] - e).max(b[0] + e), (b[3] - e).max(b[1] + e)]
+        } else {
+            s.bounds
+        }
+    };
+    let units: Vec<(Rf, Rf, Rf)> = screens
+        .iter()
+        .map(|s| {
+            let u = usable(s);
+            (s.bounds, u, [u[0], u[1], (u[2] - w).max(u[0]), (u[3] - h).max(u[1])])
+        })
+        .collect();
+    let clamp_r = |r: Rf, p: P| (p.0.clamp(r[0], r[2]), p.1.clamp(r[1], r[3]));
+    if units.len() == 1 {
+        return clamp_r(units[0].2, want);
+    }
+
+    let mut bridged_x = vec![false; units.len()];
+    let mut bridged_y = vec![false; units.len()];
+    let mut h_pairs = vec![];
+    let mut v_pairs = vec![];
+    for i in 0..units.len() {
+        for j in 0..units.len() {
+            if i == j {
+                continue;
+            }
+            let (ri, ui, _) = units[i];
+            let (rj, uj, _) = units[j];
+            if (-2.0..=64.0).contains(&(rj[0] - ri[2])) && ri[1].max(rj[1]) < ri[3].min(rj[3]) {
+                h_pairs.push((i, j));
+                if uj[2] - ui[0] > ui[2] - ui[0] && ui[2] - ui[0] < w {
+                    bridged_x[i] = true;
+                }
+                if uj[2] - ui[0] > uj[2] - uj[0] && uj[2] - uj[0] < w {
+                    bridged_x[j] = true;
+                }
+            }
+            if (-2.0..=64.0).contains(&(rj[1] - ri[3])) && ri[0].max(rj[0]) < ri[2].min(rj[2]) {
+                v_pairs.push((i, j));
+                if uj[3] - ui[1] > ui[3] - ui[1] && ui[3] - ui[1] < h {
+                    bridged_y[i] = true;
+                }
+                if uj[3] - ui[1] > uj[3] - uj[1] && uj[3] - uj[1] < h {
+                    bridged_y[j] = true;
+                }
+            }
+        }
+    }
+
+    let mut best: Option<P> = None;
+    let mut consider = |c: P| {
+        if best.is_none_or(|b| dist2(c, want) < dist2(b, want)) {
+            best = Some(c);
+        }
+    };
+
+    for (idx, &(_, _, b)) in units.iter().enumerate() {
+        if !bridged_x[idx] && !bridged_y[idx] {
+            let c = clamp_r(b, want);
+            if c == want {
+                return want;
+            }
+            consider(c);
+        }
+    }
+
+    for &(i, j) in &h_pairs {
+        let (_, ui, bi) = units[i];
+        let (_, uj, bj) = units[j];
+        let x0 = if ui[2] - ui[0] < w { ui[0] } else { bi[2] };
+        let x1 = if uj[2] - uj[0] < w { (uj[2] - w).max(ui[0]) } else { bj[0].min((uj[2] - w).max(x0)) };
+        let (x0, x1) = (x0.min(x1), x0.max(x1));
+        if (x0..=x1).contains(&want.0) {
+            let t = if x1 > x0 { (want.0 - x0) / (x1 - x0) } else { 0.5 };
+            let (y0, y1) = (mix(bi[1], bj[1], t), mix(bi[3], bj[3], t));
+            if (y0..=y1).contains(&want.1) {
+                return want;
+            }
+        }
+        consider(closest_on_segment(want, (x0, bi[1]), (x1, bj[1])));
+        consider(closest_on_segment(want, (x0, bi[3]), (x1, bj[3])));
+        consider(closest_on_segment(want, (x0, bi[1]), (x0, bi[3])));
+        consider(closest_on_segment(want, (x1, bj[1]), (x1, bj[3])));
+    }
+
+    for &(i, j) in &v_pairs {
+        let (_, ui, bi) = units[i];
+        let (_, uj, bj) = units[j];
+        let y0 = if ui[3] - ui[1] < h { ui[1] } else { bi[3] };
+        let y1 = if uj[3] - uj[1] < h { (uj[3] - h).max(ui[1]) } else { bj[1].min((uj[3] - h).max(y0)) };
+        let (y0, y1) = (y0.min(y1), y0.max(y1));
+        if (y0..=y1).contains(&want.1) {
+            let t = if y1 > y0 { (want.1 - y0) / (y1 - y0) } else { 0.5 };
+            let (x0, x1) = (mix(bi[0], bj[0], t), mix(bi[2], bj[2], t));
+            if (x0..=x1).contains(&want.0) {
+                return want;
+            }
+        }
+        consider(closest_on_segment(want, (bi[0], y0), (bj[0], y1)));
+        consider(closest_on_segment(want, (bi[2], y0), (bj[2], y1)));
+        consider(closest_on_segment(want, (bi[0], y0), (bi[2], y0)));
+        consider(closest_on_segment(want, (bj[0], y1), (bj[2], y1)));
+    }
+
+    // 4-way corner where two horizontal pairs stack vertically.
+    for &(tl, tr) in &h_pairs {
+        for &(bl, br) in &h_pairs {
+            if v_pairs.contains(&(tl, bl)) && v_pairs.contains(&(tr, br)) {
+                let (btl, btr, bbl, bbr) = (units[tl].2, units[tr].2, units[bl].2, units[br].2);
+                let cx0 = btl[2].min(bbl[2]);
+                let cx1 = btr[0].max(bbr[0]);
+                let cy0 = btl[3].min(btr[3]);
+                let cy1 = bbl[1].max(bbr[1]);
+                if cx0 <= cx1 && cy0 <= cy1 {
+                    let c = clamp_r([cx0, cy0, cx1, cy1], want);
+                    if c == want {
+                        return want;
+                    }
+                    consider(c);
+                }
+            }
+        }
+    }
+
+    best.unwrap_or(want)
 }
 
 /// Points along a-b every `step` pixels, a included, b excluded.
@@ -537,6 +757,8 @@ impl Mark {
             ends,
             ties: [None, None],
             texts: [None, None],
+            created: now,
+            dragged_by: (0.0, 0.0),
             born: now,
             pen0: 0.0,
             was: String::new(),
@@ -549,7 +771,11 @@ impl Mark {
             more: false,
             whole: now,
             room: None,
+            scroll: 0.0,
+            roams: false,
+            scrolled: false,
             slide: None,
+            dragging: false,
             gone: None,
             how: How::Faded,
             noted: false,
@@ -876,8 +1102,49 @@ impl Mark {
     }
 
     /// Where the rows of a text of its own end.
-    fn wide(&self) -> f32 {
-        TEXT_W * self.scale() * self.size.max(1.0)
+    fn wide(&self, m: &dyn Measure) -> f32 {
+        let b = m.work_area(self.place.bounds);
+        let free = b[2] - b[0] - 2.0 * (BUTTON + SIDE * FONT * self.size) * self.scale();
+        (TEXT_W * self.scale() * self.size.max(1.0)).min(free.max(1.0))
+    }
+
+
+    /// A short text slides inside the viewport. For a tall one the two limits
+    /// exchange places: the first row can reach the top and the last row the bottom.
+    fn text_limits(&self, m: &dyn Measure, x: f32, w: f32, h: f32) -> (f32, f32, f32) {
+        let (b, edge) = (m.work_area(self.place.bounds), BUTTON * self.scale());
+        let x = x.clamp(b[0] + edge, (b[2] - edge - w).max(b[0] + edge));
+        (x, b[1] + edge, b[3] - edge - h)
+    }
+
+    fn roaming(&self, now: Instant) -> bool {
+        self.roams || self.slide.as_ref().is_some_and(|s| now < s.end)
+    }
+
+    fn text_box(&self, now: Instant, m: &dyn Measure) -> (P, f32, P) {
+        let font = FONT * self.scale() * self.size;
+        let old = now < self.runs[0].0 && !self.was.is_empty();
+        let wide = self.wide(m);
+        let room = |text: &str| m.letters(text, font, wide).iter().fold((0.0, 1), |r: (f32, usize), l| (r.0.max(l.1), r.1.max(l.0 + 1)));
+        let (new, was) = (room(&self.text), if old { room(&self.was) } else { (0.0, 1) });
+        let pad = (SIDE * font, (HIGH - ROWS) / 2.0 * font);
+        let (w, h) = (new.0.max(was.0).ceil() + 2.0 * pad.0, new.1.max(was.1) as f32 * ROWS * font + 2.0 * pad.1);
+        ((w, h), font, pad)
+    }
+
+    fn text_clip(&self, area: Rf, now: Instant, m: &dyn Measure) -> Rf {
+        let work = m.work_area(self.place.bounds);
+        if !self.roaming(now) {
+            return work;
+        }
+        let screens = screens_for(m, self.place);
+        let all = union(&screens.iter().map(|p| p.bounds).collect::<Vec<_>>()).unwrap_or(work);
+        let edge = BUTTON * self.scale();
+        if work[1] + edge > work[3] - edge - (area[3] - area[1]) {
+            [all[0], work[1], all[2], work[3]]
+        } else {
+            all
+        }
     }
 
     /// Font size and padding of the text, and the place it takes: its own corner, or the middle of its shape.
@@ -891,14 +1158,21 @@ impl Mark {
             (a.0.max(b.0), a.1.max(b.1))
         };
         if let Shape::Text(at) = self.shape {
-            let room = |text: &str| m.letters(text, font, self.wide()).iter().fold((0.0, 1), |r: (f32, usize), l| (r.0.max(l.1), r.1.max(l.0 + 1)));
-            let (new, was) = (room(&self.text), if old { room(&self.was) } else { (0.0, 1) });
-            let pad = (SIDE * font, (HIGH - ROWS) / 2.0 * font);
-            // far enough from the edge of the screen for the closing button on the corner
-            let (w, h) = (new.0.max(was.0).ceil() + 2.0 * pad.0, new.1.max(was.1) as f32 * ROWS * font + 2.0 * pad.1);
-            let (b, edge) = (self.place.bounds, BUTTON * s);
-            let x = at.0.clamp(b[0] + edge, (b[2] - edge - w).max(b[0] + edge));
-            let y = at.1.clamp(b[1] + edge, (b[3] - edge - h).max(b[1] + edge));
+            let ((w, h), font, pad) = self.text_box(now, m);
+            let (x, top, bottom) = self.text_limits(m, at.0, w, h);
+            let (x, y) = if !self.roaming(now) {
+                (x, if top <= bottom { at.1.clamp(top, bottom) } else { (top - self.scroll).max(bottom) })
+            } else {
+                let screens = screens_for(m, self.place);
+                if top <= bottom {
+                    clamp_across_screens(&screens, m, true, at, (w, h))
+                } else {
+                    let b = m.work_area(self.place.bounds);
+                    let view_h = (b[3] - b[1] - 2.0 * BUTTON * s).max(1.0);
+                    let cx = clamp_across_screens(&screens, m, true, (at.0, top), (w, view_h)).0;
+                    (cx, (top - self.scroll).max(bottom))
+                }
+            };
             let (dx, dy) = self.still_to_go(now);
             return Some(([x + dx, y + dy, x + dx + w, y + dy + h], font, pad));
         }
@@ -962,7 +1236,7 @@ impl Mark {
             return None;
         }
         let (area, em, pad) = self.text_area(now, m)?;
-        let (at, wide) = ((area[0] + pad.0, area[1] + pad.1), self.wide());
+        let (at, wide) = ((area[0] + pad.0, area[1] + pad.1), self.wide(m));
         let (text, shown, below) = self.there(now);
         let letters = m.letters(&text, em, wide);
         let n = (shown as usize).min(letters.len().saturating_sub(1));
@@ -999,7 +1273,8 @@ impl Mark {
         let plate = [left, top, right, top + high + down * ROWS * em];
         let round = (high / 2.0).min(mix(1.1, 0.85, down.min(1.0)) * em);
         // beside the words, or below them where the screen ends
-        let (b, free) = (self.place.bounds, 1.05 * em);
+        let screens = screens_for(m, self.place);
+        let (b, free) = (place_at(&screens, self.place, (right, words.1)).bounds, 1.05 * em);
         let beside = if right + free + em <= b[2] {
             (right + free, words.1)
         } else if plate[3] + free + em <= b[3] {
@@ -1030,6 +1305,7 @@ impl Mark {
         let upto = (shown < letters.len() as f32).then(|| Upto { x: pen + 0.04 * em, row: [mid(row) - ROWS / 2.0 * em, mid(row) + ROWS / 2.0 * em], below });
         let there = begun || !fresh;
         Some(Stand {
+            clip: self.text_clip(area, now, m),
             text: if there { text } else { String::new() },
             at,
             em,
@@ -1042,7 +1318,9 @@ impl Mark {
 
     /// What hides the screen below: a text or a filled shape.
     fn covers(&self, now: Instant, m: &dyn Measure) -> Option<Rf> {
-        if self.plate.is_some() && self.outline().is_some() { self.outline() } else { self.text_area(now, m).map(|t| t.0) }
+        if self.plate.is_some() && self.outline().is_some() { return self.outline() }
+        let a = self.text_area(now, m)?.0;
+        if self.is_text() { intersection(a, self.text_clip(a, now, m)) } else { Some(a) }
     }
 
     /// Where the ball that writes it is at this moment, which is no part of the mark, and the plate as far as it is open.
@@ -1051,8 +1329,8 @@ impl Mark {
             // in large steps, because others are told each time this changes
             let (r, step) = ((RING + NECK) * s.em, 16.0);
             let round = |a: Rf| [(a[0] / step).floor() * step, (a[1] / step).floor() * step, (a[2] / step).ceil() * step, (a[3] / step).ceil() * step];
-            out.extend(s.ball.map(|_| round([s.pen.0 - r, s.pen.1 - r, s.pen.0 + r, s.pen.1 + r])));
-            out.extend(s.plate.map(|p| round(p.0)));
+            out.extend(s.ball.and_then(|_| intersection(round([s.pen.0 - r, s.pen.1 - r, s.pen.0 + r, s.pen.1 + r]), s.clip)));
+            out.extend(s.plate.and_then(|p| intersection(round(p.0), s.clip)));
         }
     }
 
@@ -1074,7 +1352,8 @@ impl Mark {
         }
     }
 
-    fn draws(&self, now: Instant, m: &dyn Measure, out: &mut Vec<Draw>) {
+    /// Return the visible part of a standalone text, including one without a background.
+    fn draws(&self, now: Instant, m: &dyn Measure, out: &mut Vec<Draw>) -> Option<Rf> {
         let alpha = self.alpha(now).clamp(0.0, 1.0);
         if let (Some(rect), Some(color)) = (self.outline(), self.plate) {
             let t = now.saturating_duration_since(self.born).as_secs_f32() / self.duration().as_secs_f32();
@@ -1108,8 +1387,8 @@ impl Mark {
             let dark = self.plate.unwrap_or(if brightness(self.color) > 110.0 { PLATE } else { WHITE });
             let ball = s.ball.map(|(ring, white, there)| Ball { at: s.pen, ring, white, neck: NECK * s.em, dark, alpha: there * alpha });
             let plate = s.plate.zip(self.plate).map(|((rect, round), color)| Plate { rect, round, color });
-            out.push(Draw::Words { text: s.text, at: s.at, font: s.em, wide: self.wide(), color: self.color, plate, alpha, upto: s.upto, ball });
-            return;
+            out.push(Draw::Words { text: s.text, at: s.at, font: s.em, wide: self.wide(m), color: self.color, plate, alpha, upto: s.upto, ball, clip: s.clip });
+            return s.plate.and_then(|p| intersection(p.0, s.clip));
         }
         let text = self.visible(now);
         if let Some((area, font, pad)) = self.text_area(now, m).filter(|_| !text.is_empty()) {
@@ -1119,6 +1398,7 @@ impl Mark {
             let color = plate.or(self.plate).map_or(self.color, letters_on);
             out.push(Draw::Text { area, text, font, pad, center: filled, color, plate, alpha });
         }
+        None
     }
 
     /// Where an arrow meets this box or circle: the point asked for, moved onto the outline, with a small gap.
@@ -1188,6 +1468,7 @@ fn attach(m: &mut Mark, a: Option<&Mark>, b: Option<&Mark>) {
 
 /// A text at one moment.
 struct Stand {
+    clip: Rf,
     text: String,
     at: P,
     em: f32,
@@ -1199,10 +1480,11 @@ struct Stand {
     ball: Option<(f32, f32, f32)>,
 }
 
-/// A text the user's mouse is on.
+/// A mark the user's mouse is on. Keep the cross near the first contact on long strokes.
 struct Hover {
     id: String,
     last: Instant,
+    offset: P,
 }
 
 /// Everything on the screen now.
@@ -1212,6 +1494,8 @@ pub struct Scene {
     /// Texts that are gone, newest last, with the time.
     past: VecDeque<(Instant, Mark)>,
     hover: Option<Hover>,
+    mouse_moved: Option<Instant>,
+    hits: Arc<[Region]>,
 }
 
 /// Which marks a command is about.
@@ -1255,7 +1539,35 @@ impl Effect {
 impl Scene {
     /// Add a mark. One with the same id is replaced, but what is already there of it is not drawn or written again.
     pub fn put(&mut self, mut m: Mark, now: Instant) -> Effect {
-        self.tidy(&mut m, now);
+        // Chunks use the original screen coordinates, even after a drag. A freehand
+        // stroke can gain points while the user is holding it.
+        if let Some(old) = self.get(&m.id, now)
+            && old.more && (old.place == m.place || old.roams || old.dragging) && std::mem::discriminant(&old.shape) == std::mem::discriminant(&m.shape)
+        {
+            let from_scale = m.place.scale;
+            m.created = old.created;
+            m.place = old.place;
+            m.roams = old.roams;
+            m.scroll = old.scroll;
+            m.scrolled = old.scrolled;
+            m.dragged_by = old.dragged_by;
+            m.dragging = old.dragging;
+            if m.is_text() {
+                m.shape = old.shape.clone();
+            } else if m.dragged_by != (0.0, 0.0) || m.dragging {
+                if (m.place.scale - from_scale).abs() > 1e-3 {
+                    let c = m.shape.corner();
+                    let ratio = m.place.scale / from_scale;
+                    m.shape.rescale(c, ratio);
+                    m.ends = m.ends.map(|p| rescale_pt(p, c, ratio));
+                }
+                m.shape.shift(m.dragged_by);
+                m.ends = m.ends.map(|p| add(p, m.dragged_by));
+            }
+        }
+        if m.dragged_by == (0.0, 0.0) && !m.dragging {
+            self.tidy(&mut m, now);
+        }
         if let Shape::Text(at) = m.shape {
             // nobody can read two texts in the same place
             let (dx, dy) = (30.0 * m.scale(), 14.0 * m.scale());
@@ -1416,15 +1728,29 @@ impl Scene {
         e
     }
 
+    /// Find loose arrow ends once, before moving. Never pick up another arrow along the way.
+    fn tie_text(&mut self, id: &str, near: Rf, now: Instant) {
+        for o in self.marks.iter_mut().filter(|o| o.live(now) && matches!(o.shape, Shape::Arrow(..))) {
+            for e in 0..2 {
+                if o.ties[e].is_none() && o.texts[e].is_none() && holds(&near, o.ends[e]) {
+                    o.texts[e] = Some(id.into());
+                }
+            }
+        }
+    }
+
     /// Carry a mark until its top left corner is at `corner`. `tip` is where our pointer is now; arrows tied to the mark follow.
     pub fn carry(&mut self, id: &str, corner: P, tip: Option<P>, now: Instant, m: &dyn Measure) -> Effect {
         // one pen: whatever is being carried already comes first
         let before = self.marks.iter().filter_map(|k| k.slide.as_ref()).max_by_key(|s| s.end).filter(|s| s.end > now).cloned();
         let Some(k) = self.get(id, now) else { return Effect::Missing };
+        let screens = screens_for(m, k.place);
+        let target_place = place_at(&screens, k.place, corner);
         let mut corner = corner;
         if k.drawn_thing() {
             // boxes of a diagram line up in their new place as well
             let (mut to, from) = (k.clone(), k.shape.corner());
+            to.place = target_place;
             to.shape.shift((corner.0 - from.0, corner.1 - from.1));
             self.tidy(&mut to, now);
             corner = to.shape.corner();
@@ -1436,13 +1762,7 @@ impl Scene {
             // a text at the edge of the screen may not be where it was asked for
             *at = (a[0], a[1]);
             let near = grow(a, NEAR * k.scale());
-            for o in self.marks.iter_mut().filter(|o| o.live(now) && matches!(o.shape, Shape::Arrow(..))) {
-                for e in 0..2 {
-                    if o.ties[e].is_none() && holds(&near, o.ends[e]) {
-                        o.texts[e] = Some(id.into());
-                    }
-                }
-            }
+            self.tie_text(id, near, now);
         }
         let k = self.get(id, now).expect("found above");
         let area = hold.or(k.outline()).unwrap_or_else(|| {
@@ -1450,20 +1770,202 @@ impl Scene {
             k.areas(now, m, &mut a);
             union(&a).unwrap_or([0.0; 4])
         });
+        let grab = (area[0] + (0.5 * (area[2] - area[0])).min(40.0 * k.scale()), area[3] - 5.0 * k.scale());
+        let old_place = k.place;
+        if target_place != old_place {
+            if !k.is_text() && (target_place.scale - old_place.scale).abs() > 1e-3 {
+                let c = k.shape.corner();
+                let ratio = target_place.scale / old_place.scale;
+                k.shape.rescale(c, ratio);
+                k.ends = k.ends.map(|p| rescale_pt(p, c, ratio));
+            }
+            k.place = target_place;
+            k.roams = false;
+            k.scroll = 0.0;
+        }
+        if k.is_text() {
+            k.roams = false;
+            let ((w, h), ..) = k.text_box(now, m);
+            let (cx, top, bottom) = k.text_limits(m, corner.0, w, h);
+            let cy = if top <= bottom { corner.1.clamp(top, bottom) } else { (top - k.scroll).max(bottom) };
+            corner = (cx, cy);
+        }
         let from = k.shape.corner();
         let by = (corner.0 - from.0, corner.1 - from.1);
-        let grab = (area[0] + (0.5 * (area[2] - area[0])).min(40.0 * k.scale()), area[3] - 5.0 * k.scale());
         let (tip, out) = match before {
             Some(s) => (s.pointer(s.end), s.end),
             None => (tip.unwrap_or(grab), now),
         };
-        let e = self.shift(id, by, now);
+        let mut e = self.shift(id, by, now);
+        if e == Effect::Same && target_place != old_place {
+            self.follow_boxes(now);
+            e = Effect::Changed;
+        }
         if e == Effect::Changed
             && let Some(k) = self.get(id, now)
         {
             let s = Slide::new(by, tip, grab, out);
             k.linger(s.end);
             k.slide = Some(s);
+        }
+        e
+    }
+
+    /// Drag the entire mark. Attached arrows follow a box, but an arrow picked up
+    /// directly comes free of both anchors and keeps its visible endpoints.
+    #[cfg(test)]
+    pub fn drag(&mut self, id: &str, by: P, now: Instant, m: &dyn Measure) -> Effect {
+        self.drag_at(id, by, None, now, m)
+    }
+
+    /// Like `drag`, with the user's cursor `at` on the virtual desktop when known.
+    pub fn drag_at(&mut self, id: &str, by: P, at: Option<P>, now: Instant, m: &dyn Measure) -> Effect {
+        let Some(k) = self.get(id, now) else { return Effect::Missing };
+        if by == (0.0, 0.0) {
+            return Effect::Same;
+        }
+        // A slide stores its destination in the shape. Resume from the displayed position.
+        let offset = k.slide.take().map(|s| s.offset(now)).unwrap_or_default();
+        if offset != (0.0, 0.0) {
+            self.shift(id, offset, now);
+        }
+        let k = self.get(id, now).expect("found above");
+        if !k.dragging {
+            k.scrolled = false;
+        }
+        let screens = screens_for(m, k.place);
+        let old_place = k.place;
+        let corner_before = k.shape.corner();
+        let (a, to) = if k.is_text() {
+            let Some((a, ..)) = k.text_area(now, m) else { return Effect::Same };
+            let (old_w, old_h) = (a[2] - a[0], a[3] - a[1]);
+            let old_work = m.work_area(old_place.bounds);
+            let old_edge = BUTTON * old_place.scale;
+            let (old_top, old_bottom) = (old_work[1] + old_edge, old_work[3] - old_edge - old_h);
+            let was_tall = old_top > old_bottom;
+            let (rx, ry, ref_pt) = match at {
+                Some(hand) => {
+                    let prev = (hand.0 - by.0, hand.1 - by.1);
+                    (((prev.0 - a[0]) / old_w.max(1.0)).clamp(0.0, 1.0), ((prev.1 - a[1]) / old_h.max(1.0)).clamp(0.0, 1.0), hand)
+                }
+                None => {
+                    let vis = intersection(a, old_work).unwrap_or(a);
+                    (0.5, 0.5, ((vis[0] + vis[2]) * 0.5 + by.0, (vis[1] + vis[3]) * 0.5 + by.1))
+                }
+            };
+            k.room = None;
+            k.roams = true;
+            k.shape = Shape::Text((a[0], a[1]));
+
+            let cand = place_at(&screens, old_place, ref_pt);
+            if cand != old_place {
+                if !was_tall {
+                    k.place = cand;
+                } else {
+                    let side_by_side = cand.bounds[0] >= old_place.bounds[2] - 2.0 || cand.bounds[2] <= old_place.bounds[0] + 2.0;
+                    let down_into = by.1 > 0.0 && k.scroll <= 0.5 && cand.bounds[1] >= old_place.bounds[3] - 2.0;
+                    let up_into = by.1 < 0.0 && k.scroll >= (old_top - old_bottom) - 0.5 && cand.bounds[3] <= old_place.bounds[1] + 2.0;
+                    if side_by_side {
+                        k.scroll *= cand.scale / old_place.scale;
+                        k.place = cand;
+                    } else if !k.scrolled && (down_into || up_into) {
+                        k.scroll = if up_into { f32::MAX } else { 0.0 };
+                        k.place = cand;
+                    }
+                }
+            }
+
+            let ((w, h), ..) = k.text_box(now, m);
+            let (want_x, mut want_y) = if (k.place.scale - old_place.scale).abs() > 1e-3 {
+                match at {
+                    Some(hand) => (hand.0 - rx * w, hand.1 - ry * h),
+                    None => ((a[0] + a[2]) * 0.5 + by.0 - 0.5 * w, (a[1] + a[3]) * 0.5 + by.1 - 0.5 * h),
+                }
+            } else {
+                (a[0] + by.0, a[1] + by.1)
+            };
+            let work = m.work_area(k.place.bounds);
+            let edge = BUTTON * k.scale();
+            let (top, bottom) = (work[1] + edge, work[3] - edge - h);
+            if top <= bottom {
+                if was_tall && k.place != old_place && at.is_none() {
+                    want_y = top;
+                }
+                k.scroll = 0.0;
+                (a, clamp_across_screens(&screens, m, true, (want_x, want_y), (w, h)))
+            } else {
+                let view_h = (work[3] - work[1] - 2.0 * edge).max(1.0);
+                let x = clamp_across_screens(&screens, m, true, (want_x, top), (w, view_h)).0;
+                let y = if k.place != old_place {
+                    k.scroll = k.scroll.clamp(0.0, top - bottom);
+                    (top - k.scroll).max(bottom)
+                } else {
+                    let prev_scroll = k.scroll;
+                    let y = want_y.clamp(bottom, top);
+                    k.scroll = (top - y).max(0.0);
+                    if (k.scroll - prev_scroll).abs() > 0.5 {
+                        k.scrolled = true;
+                    }
+                    y
+                };
+                (a, (x, y))
+            }
+        } else {
+            if let Shape::Arrow(start, end) = k.shape {
+                k.ends = [start, end];
+            }
+            let mut areas = vec![];
+            k.areas(now, m, &mut areas);
+            let Some(a0) = union(&areas) else { return Effect::Same };
+            k.roams = true;
+            let ref_pt = at.unwrap_or(((a0[0] + a0[2]) * 0.5 + by.0, (a0[1] + a0[3]) * 0.5 + by.1));
+            let new_place = place_at(&screens, old_place, ref_pt);
+            let mut a = a0;
+            if (new_place.scale - old_place.scale).abs() > 1e-3 {
+                let ratio = new_place.scale / old_place.scale;
+                let anchor = at.map_or(((a0[0] + a0[2]) * 0.5, (a0[1] + a0[3]) * 0.5), |h| (h.0 - by.0, h.1 - by.1));
+                k.shape.rescale(anchor, ratio);
+                k.ends = k.ends.map(|p| rescale_pt(p, anchor, ratio));
+                k.place = new_place;
+                areas.clear();
+                k.areas(now, m, &mut areas);
+                a = union(&areas).unwrap_or(a0);
+                for o in self.marks.iter_mut() {
+                    for e in 0..2 {
+                        if o.ties[e].as_deref() == Some(id) {
+                            o.ends[e] = rescale_pt(o.ends[e], anchor, ratio);
+                        }
+                    }
+                }
+            } else {
+                k.place = new_place;
+            }
+            let (w, h) = (a[2] - a[0], a[3] - a[1]);
+            let to = clamp_across_screens(&screens, m, false, (a[0] + by.0, a[1] + by.1), (w, h));
+            (a, to)
+        };
+        let moved = (to.0 - a[0], to.1 - a[1]);
+        let k = self.get(id, now).expect("found above");
+        let place_changed = k.place != old_place;
+        k.linger(now);
+        if !k.dragging {
+            k.dragging = true;
+            if k.is_text() {
+                let near = grow(a, NEAR * old_place.scale);
+                self.tie_text(id, near, now);
+            }
+            if let Some(i) = self.marks.iter().position(|o| o.live(now) && o.id == id) {
+                self.marks[i..].rotate_left(1);
+            }
+        }
+        let mut e = self.shift(id, moved, now);
+        if let Some(k) = self.get(id, now) {
+            let corner_after = k.shape.corner();
+            k.dragged_by = add(k.dragged_by, (corner_after.0 - corner_before.0, corner_after.1 - corner_before.1));
+        }
+        if e == Effect::Same && place_changed {
+            self.follow_boxes(now);
+            e = Effect::Changed;
         }
         e
     }
@@ -1490,7 +1992,8 @@ impl Scene {
 
     /// What these marks point at has moved, and they go along. An arrow that comes from something that stays keeps that end there.
     pub fn follow(&mut self, ids: &[String], by: P, now: Instant, m: &dyn Measure) -> Effect {
-        let goes = |id: &str| ids.iter().any(|i| i == id);
+        let held = self.marks.iter().find(|k| k.dragging && k.live(now)).map(|k| k.id.clone());
+        let goes = |id: &str| held.as_deref() != Some(id) && ids.iter().any(|i| i == id);
         let stay: Vec<Rf> = self.marks.iter().filter(|k| k.live(now) && k.is_text() && !goes(&k.id)).filter_map(|k| k.text_area(now, m).map(|t| grow(t.0, NEAR * k.scale()))).collect();
         let mut e = Effect::Missing;
         for k in self.marks.iter_mut().filter(|k| k.live(now)) {
@@ -1631,7 +2134,7 @@ impl Scene {
         self.wipe(How::Wiped, now, |m| which.fits(m))
     }
 
-    /// The user closes a text. What belongs to it goes too: the mark it explains, unless another text explains that as well,
+    /// The user closes a mark. What belongs to it goes too: the mark it explains, unless another text explains that as well,
     /// and the arrows tied to what is gone. Everything else stays.
     pub fn close(&mut self, id: &str, now: Instant) -> Effect {
         let Some(m) = self.get(id, now) else { return Effect::Missing };
@@ -1658,9 +2161,34 @@ impl Scene {
         self.sweep(now);
         let marks = self.posed(now);
         let mut out = vec![];
+        let mut hits = vec![];
         for texts in [false, true] {
-            marks.iter().filter(|k| k.is_text() == texts).for_each(|k| k.draws(now, m, &mut out));
+            for k in marks.iter().filter(|k| k.is_text() == texts) {
+                let start = out.len();
+                let words = k.draws(now, m, &mut out);
+                if k.live(now) {
+                    let hit = Hit { id: k.id.clone(), created: k.created };
+                    for draw in &out[start..] {
+                        let shape = match draw {
+                            Draw::Words { .. } => match words {
+                                Some(r) => Body::Rect(r),
+                                None => continue,
+                            },
+                            Draw::Text { area, .. } => Body::Rect(*area),
+                            Draw::Fill { rect, ellipse, alpha, .. } if *alpha > 0.0 => {
+                                if *ellipse { Body::Ellipse(*rect) } else { Body::Rect(*rect) }
+                            }
+                            Draw::Stroke { points, width, .. } if points.len() >= 2 => {
+                                Body::Stroke(points.clone(), width / 2.0 + 4.0 * k.scale())
+                            }
+                            _ => continue,
+                        };
+                        hits.push(Region { hit: hit.clone(), shape });
+                    }
+                }
+            }
         }
+        self.hits = hits.into();
         out
     }
 
@@ -1684,33 +2212,56 @@ impl Scene {
         out
     }
 
-    /// The mark whose text or filled shape is on top at this point.
-    fn topmost(&self, p: P, now: Instant, m: &dyn Measure) -> Option<String> {
-        let marks = self.posed(now);
-        let hit = |texts: bool| marks.iter().rev().filter(|k| k.live(now) && k.is_text() == texts).find(|k| k.covers(now, m).is_some_and(|r| holds(&r, p)));
-        hit(true).or_else(|| hit(false)).map(|k| k.id.clone())
-    }
-
-    /// The user's mouse is at `p`. `moved`: it was somewhere else before, so this is not just a text that appeared under a resting mouse.
+    /// Hover and press use exactly the same painted strokes, in front-to-back order.
     pub fn hover(&mut self, p: P, moved: bool, now: Instant, m: &dyn Measure) {
+        if moved {
+            self.mouse_moved = Some(now);
+        }
+        if self.marks.iter().any(|k| k.dragging && k.live(now)) {
+            self.hover = None;
+            return;
+        }
         let on_button = self.button(now, m).is_some_and(|(_, r)| holds(&r, p));
-        let on = if on_button { self.hover.as_ref().map(|h| h.id.clone()) } else { self.topmost(p, now, m) };
-        match on {
-            Some(id) if moved || self.hover.as_ref().is_some_and(|h| h.id == id) => self.hover = Some(Hover { id, last: now }),
-            _ => {
-                self.hover.take_if(|h| now.saturating_duration_since(h.last) > LINGER);
-            }
+        let on = Region::at(&self.hits, p);
+        if let Some(h) = &mut self.hover && (on_button || on.is_some_and(|hit| hit.id == h.id)) {
+            h.last = now;
+        } else if let Some(hit) = on && self.mouse_moved.is_some_and(|at| at >= hit.created) {
+            let marks = self.posed(now);
+            let Some(k) = marks.iter().find(|k| k.id == hit.id && k.live(now)) else { return };
+            let corner = k.shape.corner();
+            let screens = screens_for(m, k.place);
+            let (b, r) = (place_at(&screens, k.place, p).bounds, BUTTON * k.scale());
+            // Pick the side once, so the cross stays still as the hand approaches.
+            // Avoid covering the stroke itself, especially on diagonal arrows.
+            let d = 1.6 * r;
+            let choices = [(d, -d), (-d, -d), (d, d), (-d, d)].map(|v| add(p, v));
+            let inside = |q: &P| holds(&grow(b, -r), *q);
+            let q = choices.into_iter().filter(inside).find(|&q| Region::at(&self.hits, q).is_none())
+                .or_else(|| choices.into_iter().find(inside)).unwrap_or(p);
+            let offset = (q.0 - corner.0, q.1 - corner.1);
+            drop(marks);
+            self.hover = Some(Hover { id: hit.id.clone(), last: now, offset });
+        } else {
+            self.hover.take_if(|h| now.saturating_duration_since(h.last) > LINGER);
         }
     }
 
-    /// The button that closes the text the mouse is on: the text's id and the place of the button, on its upper right corner.
+    /// At the upper right of a text, or just beside the point where the mouse met a drawing.
     pub fn button(&self, now: Instant, m: &dyn Measure) -> Option<(String, Rf)> {
         let h = self.hover.as_ref()?;
         let marks = self.posed(now);
         let k = marks.iter().find(|k| k.id == h.id && k.live(now))?;
-        let (a, b, r) = (k.covers(now, m)?, k.place.bounds, BUTTON * k.scale());
-        let c = (a[2].clamp(b[0] + r, b[2] - r), a[1].clamp(b[1] + r, b[3] - r));
-        Some((k.id.clone(), [c.0 - r, c.1 - r, c.0 + r, c.1 + r]))
+        let r = BUTTON * k.scale();
+        let screens = screens_for(m, k.place);
+        let (p, bounds) = if k.is_text() {
+            let a = k.covers(now, m)?;
+            let work_places: Vec<Place> = screens.into_iter().map(|s| Place { bounds: m.work_area(s.bounds), scale: s.scale }).collect();
+            ((a[2], a[1]), work_places)
+        } else {
+            (add(k.shape.corner(), h.offset), screens)
+        };
+        let tl = clamp_across_screens(&bounds, m, false, (p.0 - r, p.1 - r), (2.0 * r, 2.0 * r));
+        Some((k.id.clone(), [tl.0, tl.1, tl.0 + 2.0 * r, tl.1 + 2.0 * r]))
     }
 
     fn seen(&self, now: Instant, m: &dyn Measure, rev: u64) -> Seen {
@@ -1732,7 +2283,7 @@ impl Scene {
     }
 }
 
-/// The button that closes a text, drawn at `r`. `hot`: the mouse is on it.
+/// The button that closes a mark, drawn at `r`. `hot`: the mouse is on it.
 pub fn cross(r: Rf, hot: bool) -> Vec<Draw> {
     let (c, k) = (((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0), (r[2] - r[0]) * 0.18);
     let line = |s: f32| Draw::Stroke { points: vec![(c.0 - k, c.1 - k * s), (c.0 + k, c.1 + k * s)], width: (r[2] - r[0]) * 0.09, color: WHITE, alpha: 1.0 };
@@ -1753,7 +2304,7 @@ pub fn union(areas: &[Rf]) -> Option<Rf> {
 pub trait Painter: Measure {
     /// Show `draws`, all inside `area` (desktop pixels); nothing to draw hides the window.
     fn show(&mut self, draws: &[Draw], area: Option<Rf>) -> Result<()>;
-    /// Show the button that closes a text, or hide it. It is for the user only: no picture for the model contains it.
+    /// Show the button that closes a mark, or hide it. It is for the user only: no picture for the model contains it.
     fn button(&mut self, _draws: &[Draw], _area: Option<Rf>) {}
     /// Answer the window messages of this thread.
     fn pump(&mut self) {}
@@ -1856,10 +2407,50 @@ pub struct Seen {
     pub rev: u64,
 }
 
+/// A gesture belongs to one mark even if its name is later reused.
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub id: String,
+    created: Instant,
+}
+
+/// Only the pixels that have actually been drawn can start a drag.
+enum Body {
+    Rect(Rf),
+    Ellipse(Rf),
+    Stroke(Vec<P>, f32),
+}
+
+struct Region {
+    hit: Hit,
+    shape: Body,
+}
+
+impl Region {
+    fn at(regions: &[Self], p: P) -> Option<&Hit> {
+        regions.iter().rev().find(|r| match &r.shape {
+            Body::Rect(a) => holds(a, p),
+            Body::Ellipse([l, t, r, b]) => {
+                let x = (2.0 * p.0 - l - r) / (r - l).max(1.0);
+                let y = (2.0 * p.1 - t - b) / (b - t).max(1.0);
+                x * x + y * y <= 1.0
+            }
+            Body::Stroke(points, radius) => points.windows(2).any(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let along = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-6);
+                let q = lerp(a, b, along.clamp(0.0, 1.0));
+                (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= radius * radius
+            }),
+        }).map(|r| &r.hit)
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     seen: Mutex<Seen>,
-    /// The button that closes a text, while it is shown.
+    hits: Mutex<Arc<[Region]>>,
+    /// The button that closes a mark, while it is shown.
     button: Mutex<Option<(String, Rf)>>,
     /// Where the user's mouse is, both halves in one number, and how often it moved.
     mouse: AtomicU64,
@@ -1896,9 +2487,23 @@ impl Watch {
         (((v >> 32) as u32 as i32 as f32, v as u32 as i32 as f32), n)
     }
 
-    /// The text whose closing button is at this point.
+    /// The mark whose closing button is at this point.
     pub fn button_at(&self, x: i32, y: i32) -> Option<String> {
         self.0.button.lock().unwrap().as_ref().filter(|(_, r)| holds(r, (x as f32, y as f32))).map(|(id, _)| id.clone())
+    }
+
+    /// The topmost visible mark here. Keep the hook independent of font and stroke layout.
+    pub fn mark_at(&self, x: i32, y: i32) -> Option<Hit> {
+        let hits = self.0.hits.lock().unwrap().clone();
+        Region::at(&hits, (x as f32, y as f32)).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_mark(&self, x: i32, y: i32) -> Hit {
+        (0..200).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            self.mark_at(x, y)
+        }).expect("mark visible")
     }
 }
 
@@ -1909,12 +2514,14 @@ pub enum Cmd {
     Restyle { which: Which, look: Look },
     /// Our pointer carries the mark until its top left corner is here.
     Move { id: String, corner: P },
+    /// The user drags a mark by this offset, with the mouse at `at` when known.
+    Drag { hit: Hit, by: P, at: Option<P>, done: bool },
     /// These marks go along with what they point at.
     Follow { ids: Vec<String>, by: P },
     Erase { which: Which },
     /// Take away a mark that was never finished; nobody has to remember it.
     Discard { id: String },
-    /// The user closes a text.
+    /// The user closes a mark.
     Close { id: String },
     /// Everything fades away after this long.
     Fade { after: Duration },
@@ -1947,6 +2554,18 @@ pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measu
         Cmd::Line { id, n, text } => sc.set_line(&id, n, &text, now),
         Cmd::Restyle { which, look } => sc.restyle(&which, look, now),
         Cmd::Move { id, corner } => sc.carry(&id, corner, tip, now, m),
+        Cmd::Drag { hit, by, at, done } => {
+            if sc.get(&hit.id, now).is_none_or(|k| k.created != hit.created) {
+                return Effect::Missing;
+            }
+            let e = sc.drag_at(&hit.id, by, at, now, m);
+            if done && let Some(k) = sc.get(&hit.id, now) {
+                k.dragging = false;
+                k.scrolled = false;
+                k.linger(now);
+            }
+            e
+        }
         Cmd::Follow { ids, by } => sc.follow(&ids, by, now, m),
         Cmd::Erase { which } => sc.erase(&which, now),
         Cmd::Discard { id } => {
@@ -1980,16 +2599,19 @@ fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watc
             }
         };
         let now = Instant::now();
+        p.pump();
         let mut answers = vec![];
+        for k in sc.marks.iter_mut().filter(|k| k.dragging && k.live(now)) {
+            k.linger(now);
+        }
         while let Some((c, done)) = next {
-            // what the user closes or what fades does not make the model's picture wrong
-            let ours = !matches!(c, Cmd::Close { .. } | Cmd::Fade { .. });
+            // what the user closes, drags, or what fades does not make the model's picture wrong
+            let ours = !matches!(c, Cmd::Close { .. } | Cmd::Drag { .. } | Cmd::Fade { .. });
             let e = apply(&mut sc, c, tip.get().map(|p| (p.0 as f32, p.1 as f32)), now, p.as_ref());
             rev += (ours && e == Effect::Changed) as u64;
             answers.push((done, e));
             next = rx.try_recv().ok();
         }
-        p.pump();
         if let Some(t) = sc.tip(now) {
             tip.at(t.0.round() as i32, t.1.round() as i32);
         }
@@ -2011,10 +2633,13 @@ fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watc
                 *watch.0.seen.lock().unwrap() = sc.seen(now, p.as_ref(), rev);
                 alive = live;
             }
+            if p.show(&draws, union(&last_areas)).is_err() {
+                sc.hits = Arc::default();
+            }
+            *watch.0.hits.lock().unwrap() = sc.hits.clone();
             for (done, e) in answers {
                 done.map(|d| d.send(e));
             }
-            let _ = p.show(&draws, union(&last_areas));
         }
         if sc.marks.is_empty() && button.is_none() {
             continue;
@@ -2034,7 +2659,8 @@ fn serve(mut p: Box<dyn Painter>, rx: Receiver<(Cmd, Option<Done>)>, watch: Watc
     }
 }
 
-/// The marks, drawn on a thread of their own until this value is dropped.
+/// The marks, drawn on a thread of their own until the last sender is dropped.
+#[derive(Clone)]
 pub struct Ink {
     tx: Sender<(Cmd, Option<Done>)>,
     pub watch: Watch,
@@ -2072,7 +2698,7 @@ impl Ink {
         got.recv_timeout(Duration::from_millis(500)).unwrap_or(Effect::Missing)
     }
 
-    /// The same without waiting, for a mark that is still growing.
+    /// The same without waiting, for streaming text and mouse movement.
     pub fn post(&self, c: Cmd) {
         let _ = self.tx.send((c, None));
     }
@@ -2435,6 +3061,40 @@ pub mod tests {
     }
 
     #[test]
+    fn tall_text_can_be_read_to_the_end_and_back_on_a_scaled_secondary_display() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        let place = Place { bounds: [-1280.0, -300.0, 0.0, 420.0], scale: 1.25 };
+        let text = "多行内容\n".repeat(60) + "最后一行";
+        sc.put(Mark::new("long", Shape::Text((-900.0, 0.0)), &text, Look::default(), place, now), now);
+        let t = now + MS(3000);
+        let area = |sc: &Scene| sc.marks[0].text_area(t, &Mono).unwrap().0;
+        let edge = BUTTON * place.scale;
+        let start = area(&sc);
+        assert_eq!(start[1], place.bounds[1] + edge);
+        assert!(start[3] > place.bounds[3] + 1000.0);
+        for dy in [-250.0, -250.0, -10000.0, 25.0, 10000.0] {
+            sc.draws(t, &Mono);
+            let at = (-870.0, 40.0);
+            let hit = Region::at(&sc.hits, at).unwrap().clone();
+            let was = area(&sc);
+            let cmd = Cmd::Drag { hit, by: (0.0, dy), at: None, done: true };
+            assert_eq!(apply(&mut sc, cmd, None, t, &Mono), Effect::Changed);
+            let a = area(&sc);
+            if dy == -10000.0 {
+                assert!((a[3] - (place.bounds[3] - edge)).abs() < 0.01, "{a:?}");
+            } else if dy.abs() < 1000.0 {
+                assert!((a[1] - was[1] - dy).abs() < 0.01, "{was:?} -> {a:?}");
+            }
+            sc.draws(t, &Mono);
+            sc.hover(at, true, t, &Mono);
+            let (_, cross) = sc.button(t, &Mono).unwrap();
+            assert!(cross[1] >= place.bounds[1] && cross[3] <= place.bounds[3]);
+            assert!(Region::at(&sc.hits, (-870.0, -301.0)).is_none());
+        }
+        assert_eq!(area(&sc), start);
+    }
+
+    #[test]
     fn texts_stay_on_their_display_and_grow_with_the_size() {
         let now = Instant::now();
         let area = |m: &Mark| m.text_area(now, &Mono).unwrap().0;
@@ -2676,6 +3336,8 @@ pub mod tests {
         put(&mut sc, "low", Shape::Text((100.0, 100.0)), "下面的一段话", now);
         put(&mut sc, "top", Shape::Text((150.0, 110.0)), "上面的一段话", now);
         put(&mut sc, "c", Shape::Circle([600.0, 100.0, 700.0, 140.0]), "", now);
+        let now = now + MS(2000);
+        sc.draws(now, &Mono);
         sc.hover((160.0, 120.0), false, now, &Mono);
         assert!(sc.button(now, &Mono).is_none(), "the text appeared under a resting mouse");
         sc.hover((160.0, 120.0), true, now, &Mono);
@@ -2693,7 +3355,7 @@ pub mod tests {
         sc.hover((900.0, 900.0), false, t + MS(800), &Mono);
         assert!(sc.button(t + MS(800), &Mono).is_none());
         sc.hover((650.0, 120.0), true, t, &Mono);
-        assert!(sc.button(t, &Mono).is_none(), "a circle has no text to close");
+        assert!(sc.button(t, &Mono).is_none(), "the empty center of a circle is transparent");
         assert_eq!(sc.close("top", t), Effect::Changed);
         assert_eq!(ids(&sc, t), ["low", "c"], "the others stay");
         assert_eq!(sc.seen(t, &Mono, 0).past[0].how, How::Closed);
@@ -2709,6 +3371,8 @@ pub mod tests {
         ] {
             let mut sc = Scene::default();
             sc.put(Mark::new("t", Shape::Text(at), "靠边的一段话", Look::default(), place, now), now);
+            let now = now + MS(2000);
+            sc.draws(now, &Mono);
             let (a, _, pad) = sc.marks[0].text_area(now, &Mono).unwrap();
             sc.hover((a[0] + 5.0, a[1] + 5.0), true, now, &Mono);
             let (_, r) = sc.button(now, &Mono).unwrap();
@@ -2792,5 +3456,314 @@ pub mod tests {
         let rev = ink.watch.rev();
         assert_eq!(ink.run(Cmd::Close { id: "t".into() }), Effect::Changed);
         assert_eq!(ink.watch.rev(), rev, "the model's picture is not outdated by it");
+    }
+
+    #[test]
+    fn empty_interiors_pass_through_and_painted_parts_can_be_closed() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        put(&mut sc, "box", Shape::Box([100.0, 100.0, 300.0, 200.0]), "", now);
+        put(&mut sc, "circle", Shape::Circle([400.0, 100.0, 600.0, 200.0]), "", now);
+        put(&mut sc, "filled", Shape::Circle([700.0, 100.0, 900.0, 200.0]), "图示", now);
+        put(&mut sc, "line", Shape::Line(vec![(100.0, 300.0), (500.0, 700.0)]), "", now);
+        let t = now + MS(2000);
+        sc.draws(t, &Mono);
+        for p in [(200.0, 150.0), (500.0, 150.0), (120.0, 680.0)] {
+            assert!(Region::at(&sc.hits, p).is_none(), "{p:?}");
+        }
+        for (p, id) in [((210.0, 94.0), "box"), ((800.0, 150.0), "filled"), ((300.0, 500.0), "line")] {
+            assert_eq!(Region::at(&sc.hits, p).unwrap().id, id);
+            sc.hover(p, true, t, &Mono);
+            let (name, r) = sc.button(t, &Mono).unwrap();
+            assert_eq!(name, id);
+            assert!(!holds(&r, p));
+        }
+    }
+
+    #[test]
+    fn dragging_a_box_takes_its_arrow_but_dragging_the_arrow_frees_it() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        put(&mut sc, "b", Shape::Box([100.0, 100.0, 300.0, 200.0]), "", now);
+        put(&mut sc, "a", Shape::Arrow((300.0, 150.0), (600.0, 150.0)), "", now);
+        let t = now + MS(1500);
+        let (s, e) = arrow(&mut sc, "a", t);
+        sc.drag("b", (50.0, 0.0), t, &Mono);
+        let (s1, e1) = arrow(&mut sc, "a", t);
+        assert_eq!((s1, e1), (add(s, (50.0, 0.0)), e));
+        let by = (0.0, 120.0);
+        sc.drag("a", by, t, &Mono);
+        sc.drag("b", (70.0, 0.0), t, &Mono);
+        assert_eq!(arrow(&mut sc, "a", t), (add(s1, by), add(e1, by)));
+        sc.close("b", t);
+        assert_eq!(ids(&sc, t), ["a"]);
+    }
+
+    #[test]
+    fn a_line_can_grow_mid_drag_but_a_replacement_is_not_grabbed() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        let mut line = mark("l", Shape::Line(vec![(100.0, 100.0), (200.0, 100.0)]), "", now);
+        line.more = true;
+        sc.put(line, now);
+        let t = now + MS(1000);
+        sc.draws(t, &Mono);
+        let hit = Region::at(&sc.hits, (150.0, 100.0)).unwrap().clone();
+        let drag = |done| Cmd::Drag { hit: hit.clone(), by: (10.0, 20.0), at: None, done };
+        assert_eq!(apply(&mut sc, drag(false), None, t, &Mono), Effect::Changed);
+        put(&mut sc, "l", Shape::Line(vec![(100.0, 100.0), (200.0, 100.0), (300.0, 200.0)]), "", t);
+        assert_eq!(apply(&mut sc, drag(true), None, t, &Mono), Effect::Changed);
+        assert_eq!(sc.marks[0].shape, Shape::Line(vec![(120.0, 140.0), (220.0, 140.0), (320.0, 240.0)]));
+        sc.close("l", t);
+        put(&mut sc, "l", Shape::Text((400.0, 300.0)), "新的", t);
+        assert_eq!(apply(&mut sc, drag(true), None, t, &Mono), Effect::Missing);
+    }
+
+    #[test]
+    fn a_dragged_reply_stays_put_as_the_rest_arrives() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        let reply = |words: &str, more| Cmd::Put {
+            id: "r".into(), shape: Shape::Text((100.0, 100.0)), text: words.into(), more,
+            look: Look::default(), stay: Stay::Keep, answer: true, with: None, place: SCREEN,
+        };
+        apply(&mut sc, reply("开头", true), None, now, &Mono);
+        let t = now + MS(800);
+        sc.drag("r", (200.0, 150.0), t, &Mono);
+        for (words, more) in [("开头和中间", true), ("开头和中间和结尾", false)] {
+            apply(&mut sc, reply(words, more), None, t, &Mono);
+            let k = sc.get("r", t).unwrap();
+            assert_eq!(k.shape, Shape::Text((300.0, 250.0)));
+            assert_eq!(k.text, words);
+        }
+        assert!(sc.past.is_empty());
+    }
+
+    #[test]
+    fn dragging_past_an_arrow_does_not_pick_it_up() {
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        put(&mut sc, "t", Shape::Text((100.0, 100.0)), "拖动", now);
+        put(&mut sc, "a", Shape::Arrow((400.0, 120.0), (800.0, 120.0)), "", now);
+        let t = now + MS(1000);
+        let before = arrow(&mut sc, "a", t);
+        sc.drag("t", (300.0, 0.0), t, &Mono);
+        sc.drag("t", (300.0, 0.0), t, &Mono);
+        assert_eq!(arrow(&mut sc, "a", t), before);
+    }
+
+    #[test]
+    fn a_text_can_be_dragged_within_its_display_and_arrows_follow() {
+        let now = Instant::now();
+        let mut sc = Scene::default();
+        put(&mut sc, "c", Shape::Circle([300.0, 300.0, 380.0, 340.0]), "", now);
+        put(&mut sc, "a", Shape::Arrow((790.0, 505.0), (390.0, 320.0)), "", now);
+        let mut m = mark("t1", Shape::Text((800.0, 500.0)), "拖我看看", now);
+        m.stay = Stay::Short;
+        sc.put(m, now);
+        put(&mut sc, "t2", Shape::Text((840.0, 510.0)), "另一个标注", now);
+        let t = now + MS(2000);
+        let (_, tip) = arrow(&mut sc, "a", t);
+        let before = sc.get("t1", t).unwrap().text_area(t, &Mono).unwrap().0;
+        assert_eq!(sc.drag("t1", (120.0, -80.0), t, &Mono), Effect::Changed);
+        let after = sc.get("t1", t).unwrap().text_area(t, &Mono).unwrap().0;
+        assert_eq!((after[0] - before[0], after[1] - before[1]), (120.0, -80.0));
+        assert_eq!(sc.marks.last().unwrap().id, "t1", "dragged text is brought to front");
+        let (s, e) = arrow(&mut sc, "a", t);
+        assert_eq!(s, (910.0, 425.0), "arrow start moves along with the dragged text");
+        assert!(dist(e, tip) < 15.0, "arrow head stays at the circle");
+        // clamped cleanly at the screen edge, with no dead zone when dragged back
+        assert_eq!(sc.drag("t1", (5000.0, 5000.0), t, &Mono), Effect::Changed);
+        let edge = sc.get("t1", t).unwrap().text_area(t, &Mono).unwrap().0;
+        assert!(edge[2] <= 1920.0 - BUTTON + 0.1 && edge[3] <= 1080.0 - BUTTON + 0.1, "{edge:?}");
+        assert_eq!(sc.drag("t1", (-30.0, -20.0), t, &Mono), Effect::Changed);
+        let back = sc.get("t1", t).unwrap().text_area(t, &Mono).unwrap().0;
+        assert!((back[0] - (edge[0] - 30.0)).abs() < 0.1 && (back[1] - (edge[1] - 20.0)).abs() < 0.1, "{edge:?} -> {back:?}");
+        // dragging through Ink updates Watch without bumping rev
+        let ink = Ink::unseen(|_| ());
+        ink.run(text("m", (100.0, 100.0), "可拖动"));
+        let rev = ink.watch.rev();
+        let hit = ink.watch.wait_for_mark(110, 115);
+        assert_eq!(hit.id, "m");
+        assert_eq!(ink.run(Cmd::Drag { hit, by: (200.0, 150.0), at: None, done: true }), Effect::Changed);
+        assert_eq!(ink.watch.rev(), rev);
+        assert!(ink.watch.mark_at(110, 115).is_none());
+        assert_eq!(ink.watch.wait_for_mark(310, 265).id, "m");
+    }
+
+    struct Multi(Vec<(Place, Rf)>);
+
+    impl Measure for Multi {
+        fn places(&self) -> Vec<Place> {
+            self.0.iter().map(|(p, _)| *p).collect()
+        }
+
+        fn work_area(&self, bounds: Rf) -> Rf {
+            self.0.iter().find(|(p, _)| p.bounds == bounds).map_or(bounds, |(_, w)| *w)
+        }
+
+        fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
+            Mono.text(text, font, max_w)
+        }
+    }
+
+    fn desk() -> (Place, Place, Place, Multi) {
+        let left = Place { bounds: [-1920.0, 200.0, 0.0, 1280.0], scale: 1.0 };
+        let main = Place { bounds: [0.0, 0.0, 2560.0, 1440.0], scale: 1.5 };
+        let low = Place { bounds: [0.0, 1440.0, 1920.0, 2520.0], scale: 1.0 };
+        let m = Multi(vec![
+            (left, [-1920.0, 200.0, 0.0, 1240.0]),
+            (main, [0.0, 0.0, 2560.0, 1392.0]),
+            (low, [0.0, 1440.0, 1920.0, 2480.0]),
+        ]);
+        (left, main, low, m)
+    }
+
+    #[test]
+    fn text_and_shapes_cross_screens_straddle_seams_and_adapt_to_scaling() {
+        let (left, main, low, m) = desk();
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        let t = now + MS(2500);
+
+        // Fresh marks placed by the model stay on their own display until dragged.
+        sc.put(Mark::new("edge", Shape::Text((10.0, 20.0)), "靠左边的说明", Look::default(), main, now), now);
+        let initial = sc.get("edge", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(initial[0] >= 0.0, "{initial:?}");
+
+        // Drag across x = 0 so the text straddles the left and primary displays without clipping.
+        sc.put(Mark::new("r", Shape::Text((120.0, 400.0)), "跨屏幕的文字标注", Look::default(), main, now), now);
+        let before = sc.get("r", t).unwrap().text_area(t, &m).unwrap().0;
+        let mut hand = (before[0] + 60.0, before[1] + 20.0);
+        let mut step = |sc: &mut Scene, id: &str, dx: f32, dy: f32| {
+            hand = (hand.0 + dx, hand.1 + dy);
+            (sc.drag_at(id, (dx, dy), Some(hand), t, &m), hand)
+        };
+        assert_eq!(step(&mut sc, "r", -220.0, 0.0).0, Effect::Changed);
+        let seam = sc.get("r", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(seam[0] < -40.0 && seam[2] > 40.0, "straddles x=0: {seam:?}");
+        let draws = sc.draws(t, &m);
+        let Some(Draw::Words { clip, .. }) = draws.iter().find(|d| matches!(d, Draw::Words { text, .. } if text == "跨屏幕的文字标注")) else {
+            panic!("missing straddling words");
+        };
+        assert!(clip[0] <= -1920.0 && clip[2] >= 2560.0, "unclipped across seam: {clip:?}");
+        assert_eq!(Region::at(&sc.hits, (-25.0, seam[1] + 15.0)).unwrap().id, "r");
+        assert_eq!(Region::at(&sc.hits, (25.0, seam[1] + 15.0)).unwrap().id, "r");
+        sc.get("r", t).unwrap().dragging = false;
+        sc.hover((-25.0, seam[1] + 15.0), true, t, &m);
+        let (_, cross) = sc.button(t, &m).unwrap();
+        assert!(((cross[0] + cross[2]) * 0.5 - seam[2]).abs() < 1.0, "close button stays on upper-right corner on primary: {cross:?} vs {seam:?}");
+
+        // Continue dragging onto the 100 % left display: scaling drops from 1.5 to 1.0 without cursor slip or boundary flutter.
+        for dx in [-40.0, -40.0, -3.0, 2.0, -2.0, 3.0, -300.0] {
+            let (_, cur) = step(&mut sc, "r", dx, 0.0);
+            let a = sc.get("r", t).unwrap().text_area(t, &m).unwrap().0;
+            assert!(holds(&grow(a, 1.0), cur), "cursor {cur:?} stayed on text {a:?}");
+        }
+        let on_left = sc.get("r", t).unwrap();
+        assert_eq!(on_left.place, left);
+        let (a_left, font_left, _) = on_left.text_area(t, &m).unwrap();
+        assert!((font_left - FONT).abs() < 0.01 && a_left[2] < 0.0, "{a_left:?} {font_left}");
+        // Respects the left display's outer edge and taskbar.
+        step(&mut sc, "r", -5000.0, 5000.0);
+        let clamped = sc.get("r", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(clamped[0] >= -1920.0 + BUTTON - 0.1 && clamped[3] <= 1240.0 - BUTTON + 0.1, "{clamped:?}");
+
+        // Dragging at the top of primary (above the staggered left screen) glides smoothly down the bridge ramp into the left screen.
+        for _ in 0..30 {
+            sc.drag("edge", (-30.0, 0.0), t, &m);
+        }
+        let ramped = sc.get("edge", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(ramped[0] < -100.0 && ramped[1] >= 200.0 + BUTTON - 0.1, "entered staggered left display cleanly: {ramped:?}");
+
+        // Short text can also straddle a vertical seam (between primary and the bottom display).
+        sc.put(Mark::new("v", Shape::Text((300.0, 1300.0)), "上下接缝", Look::default(), main, now), now);
+        sc.drag("v", (0.0, 110.0), t, &m);
+        let v_seam = sc.get("v", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(v_seam[1] < 1440.0 && v_seam[3] > 1440.0, "straddles y=1440: {v_seam:?}");
+
+        // Shapes and attached arrows also cross screens and rescale cleanly.
+        for k in &mut sc.marks {
+            k.dragging = false;
+        }
+        sc.put(Mark::new("b1", Shape::Box([400.0, 500.0, 640.0, 590.0]), "主屏节点", Look::default(), main, now), now);
+        sc.put(Mark::new("b2", Shape::Box([200.0, 500.0, 440.0, 590.0]), "跨屏节点", Look::default(), main, now), now);
+        sc.put(Mark::new("ab", Shape::Arrow((520.0, 545.0), (320.0, 545.0)), "", Look::default(), main, now), now);
+        sc.drag_at("b2", (-900.0, 0.0), Some((-600.0, 545.0)), t, &m);
+        sc.get("b2", t).unwrap().dragging = false;
+        let b2 = sc.get("b2", t).unwrap();
+        assert_eq!(b2.place, left);
+        let Shape::Box(r2) = b2.shape else { panic!() };
+        assert!(((r2[2] - r2[0]) - 240.0 / 1.5).abs() < 2.0 && r2[2] < 0.0, "box rescaled to 100 % on left display: {r2:?}");
+        let (a_start, a_end) = arrow(&mut sc, "ab", t);
+        assert!(a_start.0 > 350.0 && a_end.0 < -400.0, "arrow spans from primary to left display: {a_start:?} -> {a_end:?}");
+        sc.draws(t, &m);
+        let on_shaft = lerp(a_start, a_end, 0.85);
+        sc.hover(on_shaft, true, t, &m);
+        let (closed_id, cross_ab) = sc.button(t, &m).unwrap();
+        assert!(closed_id == "ab" && cross_ab[2] < 0.0, "arrow close button appears on the left display beside mouse: {cross_ab:?}");
+
+        // Model move_mark (`carry`) slides smoothly across displays and updates `place`.
+        sc.put(Mark::new("mv", Shape::Text((300.0, 500.0)), "挪到副屏", Look::default(), main, now), now);
+        assert_eq!(sc.carry("mv", (-800.0, 500.0), Some((400.0, 400.0)), t, &m), Effect::Changed);
+        let slide = sc.get("mv", t).unwrap().slide.clone().unwrap();
+        let mid_t = slide.start + (slide.end - slide.start) / 2;
+        let mid_x = sc.posed(mid_t).into_iter().find(|k| k.id == "mv").unwrap().text_area(mid_t, &m).unwrap().0[0];
+        assert!(mid_x < 300.0 && mid_x > -800.0, "slides across border without jumping: {mid_x}");
+        let landed = sc.get("mv", slide.end).unwrap();
+        assert_eq!(landed.place, left);
+        assert!((landed.text_area(slide.end, &m).unwrap().0[0] - -800.0).abs() < 1.0);
+        let _ = low;
+    }
+
+    #[test]
+    fn streaming_and_tall_texts_keep_working_across_displays() {
+        let (left, main, low, m) = desk();
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        let reply = |words: &str, more| Cmd::Put {
+            id: "stream".into(),
+            shape: Shape::Text((200.0, 400.0)),
+            text: words.into(),
+            more,
+            look: Look::default(),
+            stay: Stay::Keep,
+            answer: true,
+            with: None,
+            place: main,
+        };
+        apply(&mut sc, reply("第一句", true), None, now, &m);
+        let t = now + MS(1000);
+        sc.drag_at("stream", (-900.0, 50.0), Some((-650.0, 460.0)), t, &m);
+        for (words, more) in [("第一句，继续在副屏写", true), ("第一句，继续在副屏写完。", false)] {
+            apply(&mut sc, reply(words, more), None, t + MS(100), &m);
+            let k = sc.get("stream", t + MS(100)).unwrap();
+            assert_eq!(k.place, left);
+            assert!(k.text_area(t + MS(100), &m).unwrap().0[2] < 0.0);
+            assert_eq!(k.text, words);
+        }
+
+        // A tall text scrolls vertically without spilling onto the monitor below, crosses horizontally unclipped,
+        // and crosses downward onto the lower monitor when pulled down from line 1.
+        let tall_words = "长标注内容\n".repeat(70) + "末尾行";
+        sc.put(Mark::new("tall", Shape::Text((300.0, 100.0)), &tall_words, Look::default(), main, now), now);
+        let t = now + MS(3000);
+        sc.drag_at("tall", (0.0, -300.0), Some((400.0, 200.0)), t, &m);
+        let draws = sc.draws(t, &m);
+        let Some(Draw::Words { clip, .. }) = draws.iter().find(|d| matches!(d, Draw::Words { text, .. } if text.ends_with("末尾行"))) else {
+            panic!("missing tall words");
+        };
+        assert_eq!(clip[3], 1392.0, "never spills onto the monitor below");
+        assert!(sc.get("tall", t).unwrap().scroll > 250.0);
+
+        // Drag sideways across the left seam onto the 100 % left display.
+        sc.drag_at("tall", (-420.0, 0.0), Some((20.0, 500.0)), t, &m);
+        let seam_area = sc.get("tall", t).unwrap().text_area(t, &m).unwrap().0;
+        assert!(seam_area[0] < 0.0 && seam_area[2] > 0.0, "tall text straddles horizontal seam: {seam_area:?}");
+        sc.drag_at("tall", (-700.0, 0.0), Some((-680.0, 500.0)), t, &m);
+        let on_left = sc.get("tall", t).unwrap();
+        assert_eq!(on_left.place, left);
+        assert!((on_left.scroll - 300.0 / 1.5).abs() < 2.0, "scroll scaled proportionally: {}", on_left.scroll);
+
+        // Move back to primary, scroll back to top, release, then pull down onto the bottom display.
+        sc.drag_at("tall", (1100.0, 0.0), Some((400.0, 500.0)), t, &m);
+        sc.drag_at("tall", (0.0, 5000.0), Some((400.0, 900.0)), t, &m);
+        sc.get("tall", t).unwrap().dragging = false;
+        assert_eq!(sc.get("tall", t).unwrap().scroll, 0.0);
+        sc.drag_at("tall", (0.0, 700.0), Some((400.0, 1600.0)), t, &m);
+        assert_eq!(sc.get("tall", t).unwrap().place, low);
     }
 }

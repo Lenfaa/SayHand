@@ -1,12 +1,13 @@
 //! Puts the marks of `annotate` on the screen: Direct2D and DirectWrite paint into a picture that a layered window shows.
 //! The window lets clicks through and never takes the focus, but unlike the second pointer it is captured,
 //! so the model sees what it drew.
-use crate::annotate::{Ball, Draw, Layer, Measure, P, Painter, Plate, ROWS, Rf, Rgb, brightness};
-use crate::overlay::Bar;
+use crate::annotate::{Ball, Draw, Layer, Measure, P, Painter, Place, Plate, ROWS, Rf, Rgb, brightness};
+use crate::overlay::{Bar, free_part};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -16,8 +17,9 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
+use windows::core::{BOOL, HSTRING, w};
 use windows_numerics::Vector2;
 
 const FONT: &str = "Microsoft YaHei UI";
@@ -294,7 +296,11 @@ impl D2 {
                         let at = (x0 + pad.0, y0 + pad.1);
                         self.words(&brush, &layout, at, *font, *color, *alpha, plate.is_none() && !center);
                     }
-                    Draw::Words { text, at, font, wide, color, plate, alpha, upto, ball } => {
+                    Draw::Words { text, at, font, wide, color, plate, alpha, upto, ball, clip } => {
+                        // The sheet may also contain marks on other monitors. Clip this text
+                        // independently, including the background and the moving pen.
+                        let [left, top, right, bottom] = *clip;
+                        t.PushAxisAlignedClip(&D2D_RECT_F { left, top, right, bottom }, D2D1_ANTIALIAS_MODE_ALIASED);
                         if let Some(Plate { rect: [x0, y0, x1, y1], round, color }) = plate {
                             brush.SetColor(&rgba(*color, *alpha));
                             let rect = D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 };
@@ -321,6 +327,7 @@ impl D2 {
                             brush.SetColor(&rgba(*color, b.alpha));
                             t.FillEllipse(&D2D1_ELLIPSE { point: v(b.at), radiusX: b.white, radiusY: b.white }, &brush);
                         }
+                        t.PopAxisAlignedClip();
                     }
                     Draw::Stroke { .. } => {}
                 }
@@ -414,12 +421,44 @@ impl Drop for Sheet {
     }
 }
 
-/// The marks, and in a window of its own the button that closes a text. The button also lets clicks through as far as Windows
+// The ball and the native edit are topmost windows on other UI threads. When
+// either comes forward, restore the stack once on the canvas thread, even if
+// the marks are idle. Never take keyboard focus or change a mark's position.
+static FRONT_CHANGE: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn controls_raised() {
+    FRONT_CHANGE.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "system" fn each_screen(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+    let out = unsafe { &mut *(out.0 as *mut Vec<(Place, Rf)>) };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
+        let (r, w) = (info.rcMonitor, info.rcWork);
+        let (mut dx, mut dy) = (96, 96);
+        let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        let bounds = [r.left, r.top, r.right, r.bottom].map(|n| n as f32);
+        let work = crate::annotate::intersection(bounds, [w.left, w.top, w.right, w.bottom].map(|n| n as f32)).unwrap_or(bounds);
+        out.push((Place { bounds, scale: dx as f32 / 96.0 }, work));
+    }
+    true.into()
+}
+
+fn list_screens() -> Vec<(Place, Rf)> {
+    let mut out = Vec::new();
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each_screen), LPARAM(&raw mut out as isize)) };
+    out
+}
+
+/// The marks, and in a window of its own the button that closes a mark. The button also lets clicks through as far as Windows
 /// is concerned: the mouse hook takes the click before it gets anywhere. It is left out of captures, since the model has no use for it.
 pub struct Canvas {
     d2: D2,
     marks: Sheet,
     button: Sheet,
+    front_change: usize,
+    screens: RefCell<Option<Vec<(Place, Rf)>>>,
+    work: std::cell::Cell<Option<(Rf, Rf)>>,
 }
 
 impl Canvas {
@@ -427,11 +466,58 @@ impl Canvas {
         let (marks, button) = (Sheet::new()?, Sheet::new()?);
         // if this is refused, the model sees a small cross now and then
         let _ = unsafe { SetWindowDisplayAffinity(button.hwnd, WDA_EXCLUDEFROMCAPTURE) };
-        Ok(Self { d2: D2::new()?, marks, button })
+        Ok(Self { d2: D2::new()?, marks, button, front_change: 0, screens: Default::default(), work: Default::default() })
+    }
+
+    fn screens(&self) -> Vec<(Place, Rf)> {
+        if let Some(s) = self.screens.borrow().as_ref() {
+            return s.clone();
+        }
+        let s = list_screens();
+        *self.screens.borrow_mut() = Some(s.clone());
+        s
+    }
+
+    fn stack(&self) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            for sheet in [&self.marks, &self.button] {
+                if sheet.shown {
+                    let _ = SetWindowPos(sheet.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                }
+            }
+            // Only the assistant's own second pointer belongs above the cross.
+            let mut pid = 0;
+            if let Ok(pointer) = FindWindowW(w!("sayhand pointer"), None)
+                && IsWindowVisible(pointer).as_bool()
+                && GetWindowThreadProcessId(pointer, Some(&mut pid)) != 0
+                && pid == std::process::id()
+            {
+                let _ = SetWindowPos(pointer, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
+            }
+        }
     }
 }
 
 impl Measure for Canvas {
+    fn places(&self) -> Vec<Place> {
+        self.screens().into_iter().map(|(p, _)| p).collect()
+    }
+
+    fn work_area(&self, bounds: Rf) -> Rf {
+        if let Some((_, work)) = self.screens().into_iter().find(|(p, _)| p.bounds == bounds) {
+            return work;
+        }
+        if let Some((screen, work)) = self.work.get() && screen == bounds {
+            return work;
+        }
+        let [l, t, r, b] = bounds;
+        let [x, y, w, h] = free_part((((l + r) / 2.0) as i32, ((t + b) / 2.0) as i32));
+        let work = crate::annotate::intersection(bounds, [x, y, x + w, y + h].map(|n| n as f32)).unwrap_or(bounds);
+        self.work.set(Some((bounds, work)));
+        work
+    }
+
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         self.d2.text(text, font, max_w)
     }
@@ -443,14 +529,32 @@ impl Measure for Canvas {
 
 impl Painter for Canvas {
     fn show(&mut self, draws: &[Draw], area: Option<Rf>) -> Result<()> {
-        self.marks.show(&mut self.d2, draws, area)
+        let shown = self.marks.shown;
+        self.marks.show(&mut self.d2, draws, area)?;
+        if !shown && self.marks.shown {
+            self.stack();
+        }
+        Ok(())
     }
 
     fn button(&mut self, draws: &[Draw], area: Option<Rf>) {
+        let shown = self.button.shown;
         let _ = self.button.show(&mut self.d2, draws, area);
+        if !shown && self.button.shown {
+            self.stack();
+        }
     }
 
     fn pump(&mut self) {
+        *self.screens.borrow_mut() = None;
+        self.work.set(None);
+        let change = FRONT_CHANGE.load(Ordering::Relaxed);
+        if change != self.front_change {
+            self.front_change = change;
+            if self.marks.shown || self.button.shown {
+                self.stack();
+            }
+        }
         let mut m = MSG::default();
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&m) };
@@ -594,6 +698,45 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_reply_paints_the_last_row_and_keeps_its_vertical_position() {
+        use crate::annotate::Place;
+        std::thread::spawn(|| unsafe {
+            let desk = CreateDesktopW(w!("sayhand-ink-overflow"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
+            SetThreadDesktop(desk).unwrap();
+            let mut c = Canvas::new().unwrap();
+            let (mut sc, now) = (Scene::default(), Instant::now());
+            let place = Place { bounds: [0.0, 0.0, 800.0, 500.0], scale: 1.0 };
+            let text = "开头一行\n".to_owned() + &"\n".repeat(40) + "最后一行";
+            sc.put(Mark::new("reply", Shape::Text((180.0, 0.0)), &text, Look::default(), place, now), now);
+            let t = now + Duration::from_secs(3);
+            let region = |sc: &Scene, c: &Canvas| union(&sc.areas(t, c)).unwrap();
+            let area = region(&sc, &c);
+            assert!(area[1] < 50.0 && area[3] <= 500.0, "{area:?}");
+            let words_y = |sc: &mut Scene| match &sc.draws(t, &c)[0] {
+                Draw::Words { at, clip, .. } => at.1 - clip[1],
+                _ => panic!("missing reply"),
+            };
+            sc.drag("reply", (0.0, -170.0), t, &c);
+            let reading = words_y(&mut sc);
+            sc.drag("reply", (300.0, 0.0), t, &c);
+            assert!((words_y(&mut sc) - reading).abs() < 0.01);
+            sc.drag("reply", (-300.0, 0.0), t, &c);
+            assert!((words_y(&mut sc) - reading).abs() < 0.01);
+            sc.drag("reply", (0.0, -5000.0), t, &c);
+            let draws = sc.draws(t, &c);
+            let a = region(&sc, &c);
+            assert!(a[3] < 500.0);
+            // Render a larger layer too, as when a second mark spans the same part of the screen.
+            let layer = c.d2.layer(&draws, [0.0, 0.0, 800.0, 560.0]).unwrap();
+            let rows = |lo: usize, hi: usize| &layer.px[lo * 800 * 4..hi * 800 * 4];
+            assert!(rows(500, 560).iter().all(|v| *v == 0), "no spill to the screen below");
+            assert!(rows(452, 489).chunks_exact(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200), "last line visible");
+            sc.drag("reply", (0.0, 5000.0), t, &c);
+            assert_eq!(region(&sc, &c), area);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn the_closing_button_is_a_cross() {
         let mut d = D2::new().unwrap();
         let r = [10.0, 10.0, 32.0, 32.0];
@@ -670,6 +813,159 @@ mod tests {
         .unwrap();
     }
 
+    /// Like the other input-window tests, run the test process on a private desktop.
+    #[test]
+    #[ignore]
+    fn an_idle_reply_stays_above_the_real_input_field_when_it_opens() {
+        use crate::annotate::{Cmd, Ink, Place, Stay};
+        use crate::ball::{Ball, Engine, Slot};
+        use crate::overlay::{Press, StopButton, display, scaling};
+        use crate::ui::{Face, Front};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let mut name = [0u16; 64];
+        unsafe {
+            let desk = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            GetUserObjectInformationW(HANDLE(desk.0), UOI_NAME, Some(name.as_mut_ptr().cast()), 128, None).unwrap();
+        }
+        assert!(!String::from_utf16_lossy(&name).starts_with("Default"));
+        let buttons = StopButton::default();
+        let ball = Ball::start(buttons.clone(), Slot::Left, |_| ()).unwrap();
+        ball.engine(Engine::Starting);
+        ball.told(Front::Face(Face { live: true, open: true, up: true, ..Default::default() }));
+        let wait = |f: &dyn Fn() -> bool| (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            f()
+        });
+        assert!(wait(&|| buttons.strip().is_some()));
+        let [x, y, right, _] = buttons.strip().unwrap();
+        let scale = scaling((x, y));
+        let place = Place { bounds: display((x, y)).map(|v| v as f32), scale };
+        // Just past the idle strip but still inside the native edit control once it opens.
+        let left = right as f32 + 5.0 * scale;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ink = Ink::start(move || {
+            let c = Canvas::new()?;
+            tx.send(c.marks.hwnd.0 as usize).unwrap();
+            Ok(Box::new(c))
+        }, |_| (), Default::default()).unwrap();
+        let marks = HWND(rx.recv().unwrap() as _);
+        ink.run(Cmd::Put { id: "reply".into(), shape: Shape::Text((left, place.bounds[1])), text: "已经写完的标注".into(),
+            more: false, look: Look::default(), stay: Stay::Keep, answer: true, with: None, place });
+        let at = || ink.watch.seen().marks[0].area;
+        let before = at();
+        std::thread::sleep(Duration::from_millis(1500));
+        ball.pressed(Press::Ball);
+        assert!(wait(&|| buttons.at(x + 8, y + 8) == Some(Press::Field)));
+        let field = unsafe { FindWindowW(w!("sayhand line"), None).unwrap() };
+        let mut r = RECT::default();
+        assert!(wait(&|| unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(field, &mut r).is_ok() && r.right > left as i32 && IsWindowVisible(field).as_bool()
+        }));
+        unsafe { GetWindowRect(field, &mut r).unwrap() };
+        let after = at();
+        println!("input {r:?}, reply {before:?} -> {after:?}");
+        assert!(r.right as f32 > before[0] && r.bottom as f32 > before[1]);
+        assert_eq!(before, after);
+        assert!(ink.watch.mark_at(left as i32 + 2, r.top + 1).is_some());
+        assert!(wait(&|| unsafe {
+            let mut h = field;
+            for _ in 0..100 {
+                let Ok(prev) = GetWindow(h, GW_HWNDPREV) else { break };
+                if prev == marks { return true }
+                h = prev;
+            }
+            false
+        }));
+        ball.quit();
+    }
+
+    /// Exercise the hook's decision path and the real layered window without moving the user's mouse.
+    #[test]
+    fn dragging_moves_the_painted_window_before_release() {
+        use crate::annotate::{Cmd, Effect, Ink, Stay, tests::text};
+        use crate::input_hook::{Core, GuardEv, Mouse};
+        use crate::keys::Combo;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ink = Ink::start(move || {
+            unsafe {
+                let desk = CreateDesktopW(w!("sayhand-drag-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None)?;
+                SetThreadDesktop(desk)?;
+            }
+            let c = Canvas::new()?;
+            tx.send((c.marks.hwnd.0 as usize, c.button.hwnd.0 as usize)).unwrap();
+            Ok(Box::new(c))
+        }, |_| (), Default::default()).unwrap();
+        let (marks, button) = rx.recv().unwrap();
+        let (hwnd, button) = (HWND(marks as _), HWND(button as _));
+        let corner = || unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).unwrap();
+            (r.left, r.top)
+        };
+        let mut core = Core::new(Combo::parse("ctrl+f9").unwrap(), Combo::parse("ctrl+enter").unwrap(),
+            Default::default(), Some(ink.clone()), Default::default());
+        let mut mouse = |m, at| core.mouse(m, at, false, Instant::now());
+        ink.run(text("t", (100.0, 100.0), "拖动窗口"));
+        ink.watch.wait_for_mark(120, 120);
+        // During writing the pen temporarily expands the window to 16-pixel tiles.
+        assert!((0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            corner() == (100, 100)
+        }));
+        let start = corner();
+        assert!(mouse(Mouse::Button(0, true), (120, 120)).1.hide);
+        assert!(mouse(Mouse::Move(300, 200), (420, 320)).0.is_none());
+        ink.watch.wait_for_mark(420, 320);
+        assert_eq!(corner(), (start.0 + 300, start.1 + 200));
+        assert!(ink.watch.mark_at(120, 120).is_none());
+        let (ev, verdict) = mouse(Mouse::Button(0, false), (520, 420));
+        assert_eq!(ev, Some(GuardEv::DropMark("t".into())));
+        assert!(verdict.hide);
+        ink.watch.wait_for_mark(520, 420);
+        assert_eq!(corner(), (start.0 + 400, start.1 + 300));
+        ink.run(Cmd::Close { id: "t".into() });
+
+        // Pick up the painted edge, then reach and press the cross next to it.
+        for (id, shape) in [
+            ("box", Shape::Box([160.0, 160.0, 300.0, 240.0])),
+            ("circle", Shape::Circle([160.0, 160.0, 300.0, 240.0])),
+            ("line", Shape::Line(vec![(150.0, 200.0), (200.0, 180.0), (300.0, 220.0)])),
+            ("arrow", Shape::Arrow((150.0, 220.0), (310.0, 150.0))),
+        ] {
+            let strokes = Mark::new(id, shape.clone(), "", Look::default(), SCREEN, Instant::now()).strokes();
+            let stroke = strokes.last().unwrap();
+            let (x, y) = stroke[stroke.len() / 2];
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            ink.run(Cmd::Put { id: id.into(), shape, text: String::new(), more: false, look: Look::default(),
+                stay: Stay::Keep, answer: false, with: None, place: SCREEN });
+            assert_eq!(ink.watch.wait_for_mark(x, y).id, id);
+            assert!(mouse(Mouse::Button(0, true), (x, y)).1.hide);
+            let to = (x + 350, y + 200);
+            mouse(Mouse::Move(350, 200), to);
+            assert_eq!(ink.watch.wait_for_mark(to.0, to.1).id, id);
+            assert!(ink.watch.mark_at(x, y).is_none());
+            assert!(mouse(Mouse::Button(0, false), to).1.hide);
+            mouse(Mouse::Move(1, 0), (to.0 + 1, to.1));
+            let cross = (0..100).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                let mut r = RECT::default();
+                unsafe {
+                    if !IsWindowVisible(button).as_bool() { return None }
+                    GetWindowRect(button, &mut r).unwrap();
+                }
+                let p = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                (ink.watch.button_at(p.0, p.1).as_deref() == Some(id)).then_some(p)
+            }).unwrap_or_else(|| panic!("no visible close control on {id}"));
+            mouse(Mouse::Move(cross.0 - to.0 - 1, cross.1 - to.1), cross);
+            let (ev, verdict) = mouse(Mouse::Button(0, true), cross);
+            assert_eq!(ev, Some(GuardEv::Close(id.into())));
+            assert!(verdict.hide && mouse(Mouse::Button(0, false), cross).1.hide);
+            assert_eq!(ink.run(Cmd::Close { id: id.into() }), Effect::Changed);
+            assert!(ink.watch.mark_at(to.0, to.1).is_none());
+        }
+    }
+
     /// How many pictures a second there are of a text while it is written, and how long each takes; on a desktop of its own.
     #[test]
     #[ignore]
@@ -741,5 +1037,39 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_straddling_text_paints_both_halves_across_the_monitor_seam() {
+        use crate::annotate::Place;
+        struct Two(D2, [Place; 2]);
+        impl Measure for Two {
+            fn places(&self) -> Vec<Place> {
+                self.1.to_vec()
+            }
+            fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
+                self.0.text(text, font, max_w)
+            }
+            fn letters(&self, text: &str, font: f32, max_w: f32) -> Rc<[(usize, f32)]> {
+                self.0.letters(text, font, max_w)
+            }
+        }
+        let left = Place { bounds: [-400.0, 0.0, 0.0, 300.0], scale: 1.0 };
+        let right = Place { bounds: [0.0, 0.0, 400.0, 300.0], scale: 1.0 };
+        let mut two = Two(D2::new().unwrap(), [left, right]);
+        let (mut sc, now) = (Scene::default(), Instant::now());
+        sc.put(Mark::new("seam", Shape::Text((40.0, 100.0)), "横跨左右两块屏幕的标注", Look::default(), right, now), now);
+        let t = now + Duration::from_secs(3);
+        sc.drag_at("seam", (-120.0, 0.0), Some((-40.0, 120.0)), t, &two);
+        let draws = sc.draws(t, &two);
+        let area = union(&sc.areas(t, &two)).unwrap();
+        assert!(area[0] < -50.0 && area[2] > 50.0, "{area:?}");
+        let mut under = vec![255u8; 400 * 300 * 4];
+        two.0.layer(&draws, [-200.0, 0.0, 200.0, 300.0]).unwrap().onto(&mut under, 400, (-200, 0));
+        let dark_at = |x: i32| {
+            let ux = (x + 200) as usize;
+            (95..145).any(|y| under[(y * 400 + ux) * 4] < 90)
+        };
+        assert!(dark_at(-30) && dark_at(-1) && dark_at(1) && dark_at(30), "painted seamlessly across x=0 without cutoff");
     }
 }
